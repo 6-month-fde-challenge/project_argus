@@ -95,6 +95,21 @@ class Container:
         return GitHub(self.settings.github_api, repo, env.get("ARGUS_GITHUB_TOKEN", ""), self.github_transport)
 
     @cached_property
+    def approvals(self):
+        """Pending two-person approvals of the signed-in console (core/access.py)."""
+        from .access import ApprovalQueue
+        return ApprovalQueue(self.settings.platform_dir / "approvals.json")
+
+    @cached_property
+    def verifier(self):
+        """ALB + Cognito sign-in verification (ARGUS_AUTH=alb-cognito); None without a login."""
+        if self.settings.auth != "alb-cognito":
+            return None
+        from .auth import AlbCognitoVerifier
+        s = self.settings
+        return AlbCognitoVerifier(s.aws_region, s.alb_arn, s.cognito_user_pool_id, s.cognito_client_id)
+
+    @cached_property
     def live(self):
         from ..features.runs.live import LiveStateCache
         return LiveStateCache(self.runs)

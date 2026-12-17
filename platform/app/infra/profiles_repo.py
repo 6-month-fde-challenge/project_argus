@@ -15,7 +15,9 @@ from .fs import write_atomic
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_]{1,40}$")
 # shipped with the repository: editable (changes show in git), never deleted from the UI
-BUILT_IN = ("base", "local_demo", "smoke", "demo_hybrid", "demo_llm_scorer", "prod_a100")
+BUILT_IN = ("base", "smoke", "prod_a100")
+# Keys an earlier build accepted (argus_ft/config.py REMOVED_KEYS): a profile that still sets one is refused
+REMOVED_KEYS = ("reuse_from", "gate.mode", "api.allow_forced_runs", "api.token", "api.admin_token")
 
 
 def deep_merge(base: dict, over: dict) -> dict:
@@ -23,6 +25,19 @@ def deep_merge(base: dict, over: dict) -> dict:
     for k, v in over.items():
         out[k] = deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
     return out
+
+
+def removed_keys(cfg: dict) -> list[str]:
+    found = []
+    for dotted in REMOVED_KEYS:
+        node = cfg
+        for part in dotted.split("."):
+            node = node.get(part) if isinstance(node, dict) and part in node else KeyError
+            if node is KeyError:
+                break
+        if node is not KeyError:
+            found.append(dotted)
+    return found
 
 
 def set_dotted(cfg: dict, key: str, value) -> None:
@@ -62,6 +77,8 @@ class ProfileRepository:
             if not sep or not key:
                 raise BadRequest(f"override '{item}' must look like key=value")
             set_dotted(cfg, key.strip(), yaml.safe_load(value))
+        if not _seen and (removed := removed_keys(cfg)):  # the trainer refuses these too (argus_ft/config.py)
+            raise BadRequest(f"profile '{name}': these settings were removed: {', '.join(removed)}")
         return cfg
 
     def check_text(self, name: str, text: str) -> dict:
@@ -92,8 +109,10 @@ class ProfileRepository:
         for key in ("run_name", "stages", "gate"):
             if key not in cfg:
                 raise BadRequest(f"the resolved profile has no '{key}'")
-        if (cfg.get("gate") or {}).get("mode", "auto") not in ("auto", "hybrid", "llm"):
-            raise BadRequest("gate.mode: auto, hybrid or llm")
+        if removed := removed_keys(cfg):
+            raise BadRequest(f"these settings were removed: {', '.join(removed)}")
+        if not isinstance(cfg.get("test_run", False), bool):
+            raise BadRequest("test_run: true or false")
         if not isinstance(cfg.get("stages"), list) or not cfg["stages"]:
             raise BadRequest("stages: a non-empty list")
         if not re.match(r"^[a-z0-9][a-z0-9_-]{1,62}$", str(cfg.get("run_name"))):
@@ -166,9 +185,7 @@ class ProfileRepository:
         doc = yaml.safe_load(self.raw(name)) or {}
         first = next((line.lstrip("# ").strip() for line in self.raw(name).splitlines() if line.startswith("#")), "")
         cfg = self.resolve(name)
-        api = cfg.get("api") or {}
         return {"name": name, "extends": doc.get("extends"), "description": first, "run_name": cfg.get("run_name"),
-                "stages": cfg.get("stages", []), "gate_mode": (cfg.get("gate") or {}).get("mode"),
-                "reuse_from": cfg.get("reuse_from"), "built_in": name in BUILT_IN,
-                "serving_mode": "demo" if api.get("allow_forced_runs", False) else "production",
+                "stages": cfg.get("stages", []), "built_in": name in BUILT_IN,
+                "test_run": bool(cfg.get("test_run")),  # the test profile: its runs are tagged test, never served live
                 "models": cfg.get("models") or {}}

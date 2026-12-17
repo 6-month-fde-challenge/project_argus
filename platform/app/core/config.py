@@ -4,6 +4,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,8 +23,8 @@ class Settings(BaseSettings):
     mlflow_url: str = "http://mlflow:5000"
     mlflow_public_url: str = "http://localhost:5000"   # what the browser opens / embeds
     explainer_url: str = "http://explainer:8000"
-    scoring_token: str = "demo-service-token"
-    scoring_admin_token: str = "demo-admin-token"
+    scoring_token: str = ""                         # ARGUS_SCORING_TOKEN (.env): required, shown as missing on Settings
+    scoring_admin_token: str = ""                   # ARGUS_SCORING_ADMIN_TOKEN (.env): required
     stream_url: str = "http://stream:8003"          # stream service: local compose, or the AWS load balancer URL
     stream_control_key: str = "local-control-key"   # X-Control-Key for traffic start / stop (stays server-side)
 
@@ -32,7 +33,7 @@ class Settings(BaseSettings):
     job_container_prefix: str = "argus-job-"
     job_shm_size: str = "8g"
     job_poll_seconds: float = 2.0
-    gpu_service_names: tuple[str, ...] = ("scoring", "explainer")  # compose services that hold the GPU
+    gpu_service_names: tuple[str, ...] = ("scoring", "explainer", "vllm-scorer")  # compose services that hold the GPU
     passthrough_env: tuple[str, ...] = ("SUPABASE_URL", "SUPABASE_KEY", "HF_TOKEN")
 
     cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
@@ -43,10 +44,29 @@ class Settings(BaseSettings):
     agent_stale_s: float = 15.0                       # no heartbeat for this long: the agent is offline
     github_api: str = "https://api.github.com"        # AWS page: deploy / destroy run the repository's workflows
 
+    # where the console runs: local (docker compose on a PC / VM: jobs through Docker, .env editable) or aws (the
+    # admin console on ECS behind the ALB + Cognito: training starts through the retrain Lambda on Hyperstack, run
+    # reports are synced read-only from the S3 model bucket, settings live in Terraform / Secrets Manager)
+    deployment: str = "local"
+    auth: str = "none"                                # none | alb-cognito (core/auth.py)
+    aws_region: str = Field(default="ap-south-1", validation_alias=AliasChoices("ARGUS_AWS_REGION", "AWS_REGION"))
+    alb_arn: str = ""                                 # the signer the ALB puts in x-amzn-oidc-data
+    cognito_user_pool_id: str = ""
+    cognito_client_id: str = ""
+    cognito_domain: str = ""                          # <prefix>.auth.<region>.amazoncognito.com (sign-out)
+    public_url: str = ""                              # https://<console domain> (sign-out returns here)
+    retrain_function: str = ""                        # the retrain Lambda (start / status / stop a training VM)
+    # platform state outside the outputs folder (AWS: its own writable volume; the run reports are read-only there)
+    state_dir: Path | None = Field(default=None, validation_alias=AliasChoices("ARGUS_PLATFORM_STATE_DIR",
+                                                                               "ARGUS_STATE_DIR"))
+    active_run_param: str = ""                        # SSM parameter: the run the GPU host serves (survives restarts)
+    gpu_instance_id: str = ""                         # the GPU host (SSM SendCommand: install a newly activated run)
+    model_bucket: str = ""                            # S3 bucket of registered bundles (models/<run>/)
+
     @property
     def platform_dir(self) -> Path:
         """Platform-owned state (job registry) lives next to the runs, outside any run folder."""
-        return self.outputs_dir / "_platform"
+        return self.state_dir or self.outputs_dir / "_platform"
 
     @property
     def env_path(self) -> Path:

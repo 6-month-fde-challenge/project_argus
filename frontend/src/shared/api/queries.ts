@@ -1,7 +1,7 @@
 /** Query keys + shared queries used by more than one feature (one place: no stringly-typed cache keys). */
 import { useQuery } from "@tanstack/react-query";
 import { api } from "./client";
-import type { GpuSnapshot, Job, RunSummary, ServicesStatus } from "./types";
+import type { GpuSnapshot, Job, Me, RunSummary, ServicesStatus } from "./types";
 
 export const keys = {
   runs: ["runs"] as const,
@@ -38,6 +38,10 @@ export const keys = {
   opsActions: ["ops", "actions"] as const,
   opsAction: (id: string) => ["ops", "actions", id] as const,
   aws: ["aws"] as const,
+  me: ["auth", "me"] as const,
+  approvals: ["approvals"] as const,
+  trainingVm: ["training-vm"] as const,
+  drift: ["scoring", "drift"] as const,
 };
 
 export const useRuns = () =>
@@ -51,3 +55,7 @@ export const useServices = () =>
 
 export const useGpu = (interval = 2000) =>
   useQuery({ queryKey: keys.gpu, queryFn: () => api.get<GpuSnapshot>("/system/gpu"), refetchInterval: interval });
+
+/** Who is signed in (AWS console); auth "none" on the local UI. Rarely changes: cached for a minute. */
+export const useMe = () =>
+  useQuery({ queryKey: keys.me, queryFn: () => api.get<Me>("/auth/me"), staleTime: 60000 });

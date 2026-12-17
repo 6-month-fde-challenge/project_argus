@@ -7,6 +7,7 @@ scorer's reason codes. If either check rejects it, vLLM is unreachable or the de
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 import httpx
 
@@ -33,11 +34,16 @@ def consistent(llm_codes: list[str], scorer_codes: list[str]) -> bool:
     return not scorer_codes or bool(set(llm_codes) & set(scorer_codes))
 
 
+def gold_train(data_dir: str, val_rows: int) -> list[dict]:
+    """The gold explanations the explainer learned from (data/raw/training/gold/train, synced to the GPU host with the
+    serving data), without the latest `val_rows` held out: the split training uses (Ctx.gold)."""
+    return D.split_latest(D.read_jsonl_gz(Path(data_dir) / "training" / "gold" / "train"), val_rows)[0]
+
+
 class Explainer:
     def __init__(self, url: str, data_dir: str, val_rows: int, max_tokens: int, max_in_flight: int = 4):
         self.url, self.max_tokens = url.rstrip("/"), max_tokens
-        gold_train, _ = D.load_gold(data_dir, val_rows)
-        self.guard = ExplanationGuard(gold_train)
+        self.guard = ExplanationGuard(gold_train(data_dir, val_rows))
         self.client = httpx.AsyncClient(limits=httpx.Limits(max_connections=max_in_flight))
         self._open_until = 0.0  # circuit breaker: while open, explanations come straight from templates
         # vLLM shares the GPU with the scorer: at most `max_in_flight` explanation calls at once; past that the

@@ -59,6 +59,10 @@ describe("stages", () => {
     const ids = STAGES.map((s) => s.id);
     expect(new Set(ids).size).toBe(ids.length);
     expect(ids).toContain("xgboost");
+    // the training ladder, in order (training/argus_ft/stages/__init__.py LADDER)
+    expect(ids).toEqual(["data_checks", "features", "redact", "xgboost", "pilot", "gate", "cpt", "sft_scorer",
+      "sft_explainer", "dpo", "distill_scorer", "distill_explainer", "quantize", "memorisation", "calibrate",
+      "acceptance", "registry"]);
     expect(stageLabel("unknown_stage")).toBe("unknown_stage");
   });
 });

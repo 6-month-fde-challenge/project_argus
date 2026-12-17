@@ -3,12 +3,12 @@ import { History, KeyRound, Lock, RotateCcw, Save, Settings2, Sparkles, Triangle
 import { useMemo, useState } from "react";
 import { Link } from "react-router";
 import { toast } from "sonner";
-import { api, errorMessage } from "@/shared/api/client";
+import { api, showError } from "@/shared/api/client";
 import { keys } from "@/shared/api/queries";
 import type { Approval, ChangeEntry, OpsAction, SettingItem, SettingsResponse } from "@/shared/api/types";
 import { cn, fmt } from "@/shared/lib/utils";
 import { Badge, Button, Card, CardBody, CardHeader, EmptyState, ErrorState, Input, Label, NativeSelect, PageHeader, Skeleton } from "@/shared/ui/core";
-import { AgentNote, ApprovalFields, approvalReady, CommandLine, emptyApproval, ServingModeBadge } from "@/shared/ui/governance";
+import { AgentNote, ApprovalFields, approvalReady, CommandLine, emptyApproval, ServingBadge } from "@/shared/ui/governance";
 import { Tip } from "@/shared/ui/overlays";
 
 const GENERATE = "@generate";
@@ -104,25 +104,25 @@ export default function SettingsPage() {
       toast.success(r.saved.length ? `Saved ${r.saved.join(", ")}${r.action ? " · applying" : ""}` : r.message ?? "Nothing changed");
       qc.invalidateQueries({ queryKey: keys.settings }); qc.invalidateQueries({ queryKey: keys.changes() });
     },
-    onError: (e) => toast.error(errorMessage(e)),
+    onError: (e) => showError(e),
   });
   const applyNow = useMutation({
     mutationFn: (services: string[]) => api.post<OpsAction>("/settings/apply", { services }),
     onSuccess: (a) => { toast.success("Apply queued"); setResult((r) => (r ? { ...r, action: a } : r)); },
-    onError: (e) => toast.error(errorMessage(e)),
+    onError: (e) => showError(e),
   });
   const os = data?.agent.os ?? "linux";
   return (
     <>
       <PageHeader eyebrow="Operate" title="Settings"
         subtitle={<>The repository's <code>.env</code>: the same file docker compose, the GPU VM scripts, argus.ps1 and deploy/ops.py read. Change it here or by hand; both stay in step. Saving writes the file; applying restarts what reads it.</>}
-        actions={<div className="flex items-center gap-2"><ServingModeBadge mode={data?.serving.mode} demoModel={data?.serving.active_run_forced} reason={data?.serving.active_run_forced_reason} /><AgentNote agent={data?.agent} /></div>} />
+        actions={<div className="flex items-center gap-2"><ServingBadge serving={data?.serving} /><AgentNote agent={data?.agent} /></div>} />
       {error ? <ErrorState error={error} /> : isLoading ? <Skeleton className="h-96" /> : data && (
         <div className="grid gap-5 2xl:grid-cols-[1.6fr_1fr]">
           <div className="space-y-5 pb-28">
             {data.serving.mismatch && (
               <div className="flex items-start gap-2 rounded-xl border border-warn/30 bg-warn/10 p-3 text-xs text-warn"><TriangleAlert className="h-4 w-4 shrink-0" />
-                The running API is in {data.serving.live_mode} mode but .env says {data.serving.configured.mode} ({data.serving.configured.config}): apply the scoring service to align them.</div>)}
+                The running API runs the {data.serving.live_setup} setup but .env says {data.serving.configured.setup} ({data.serving.configured.config}): apply the scoring service to align them.</div>)}
             {result && result.saved.length > 0 && (
               <Card className="border-brand/30 p-4">
                 <div className="mb-2 text-sm font-medium">Saved {result.saved.join(", ")}</div>

@@ -1,4 +1,4 @@
-"""Rehearse the AWS deployment on this machine, without an AWS account (full guide: deploy/README.md, section 4).
+"""Rehearse the AWS deployment on this machine, without an AWS account (guide: deploy/README.md, section 8).
 
 USAGE
     python deploy/local/rehearse.py up       # build the rehearsal and run every check (about 5 minutes)
@@ -13,18 +13,26 @@ BEFORE `up`
     3. A run is served:           .\\argus.ps1 serve <run>   (else the "Fraud Model API reached" check fails)
 
 WHAT `up` DOES
-    1. Starts Moto (motoserver/moto), an open-source AWS emulator, as host "aws" on the compose network.
-    2. Copies deploy/terraform + deploy/local/moto_override.tf into the Docker volume argus-aws-local and applies it
+    1. Starts Floci (floci/floci, MIT), an open-source AWS emulator, as host "aws" on the compose network. It gets
+       the Docker socket: ECS tasks, RDS and Lambda functions run as real containers (removed again by `down`).
+    2. Copies deploy/terraform + deploy/local/floci_override.tf into the Docker volume argus-aws-local and applies it
        there: every AWS endpoint goes to the emulator, the state stays in the volume. The repository is not modified.
     3. Runs the stream image (argus-stream:latest, the same Dockerfile as the ECR image) with the environment of the
        ECS task definition Terraform created and the secrets resolved from SSM, as ECS would inject them.
     4. Sends traffic: holdout replay from S3, synthetic payments, an attack wave, one payment from a blocklisted device.
     5. Prints PASS / FAIL per check and exits 1 on any FAIL.
 
-WHAT THE EMULATOR CANNOT SHOW (confirm on the first real deployment)
-    IAM enforcement, networking and the load balancer, Fargate itself, Firehose delivery to S3, and CloudWatch alarms
-    and the dashboard (Moto does not speak the CloudWatch protocol of the Terraform AWS provider; each alarm's metric is
-    checked against what the stream publishes instead).
+    Every resource of the stack is applied (nothing skipped), a second `terraform plan` must change nothing, the
+    alarms, dashboard, schedules and the S3 -> registrar trigger must exist, and the weekly-report Lambda is invoked.
+
+WHAT THE EMULATOR CANNOT SHOW (confirm on the first real deployment: deploy/README.md, section 9)
+    IAM enforcement, real networking (the load balancer, security groups), Fargate capacity, the GPU host (EC2 +
+    user_data; the rehearsal uses the local Fraud Model API instead: gpu_host_enabled=false), the Cognito login page,
+    and account quotas. The ECS services stay at 0 running tasks (their images are not pushed to the emulator's ECR);
+    the stream task is started from its task definition by this script instead.
+
+`down` removes the emulator, the stream task, every container the emulator started for the rehearsal (RDS, ECR,
+Lambda) and the state volume. Only the Terraform provider cache (volume argus-tf-plugins) is kept.
 """
 from __future__ import annotations
 
@@ -37,19 +45,48 @@ import time
 import urllib.request
 from pathlib import Path
 
+sys.dont_write_bytecode = True                             # no __pycache__ left in the checkout
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # dockerclean, next to this file
+
 ROOT = Path(__file__).resolve().parents[2]
 # the compose network (where `scoring` runs): <project>_default, the project being the folder name unless overridden
 NETWORK = os.environ.get("COMPOSE_PROJECT_NAME", ROOT.name).lower() + "_default"
-MOTO_IMAGE = "motoserver/moto:5.2.5"
+FLOCI_IMAGE = "floci/floci:2.7.0"
 TF_IMAGE = "hashicorp/terraform:1.14.0"
+# the console task's sidecar image (var.aws_cli_image): Floci's ECS pulls it when it starts that task
+AWS_CLI_IMAGE = next(l.split('"')[1] for l in (Path(__file__).resolve().parents[1] / "terraform" / "variables.tf")
+                     .read_text(encoding="utf-8").split('variable "aws_cli_image"', 1)[1].splitlines() if "default" in l)
 STREAM_IMAGE = "argus-stream:latest"
-VOLUME, MOTO, STREAM = "argus-aws-local", "argus-aws-local", "argus-aws-stream"
+VOLUME, EMULATOR, STREAM = "argus-aws-local", "argus-aws-local", "argus-aws-stream"
+EMULATOR_PORT = 4566
+PLUGINS = "argus-tf-plugins"      # the Terraform provider cache (kept between rehearsals; `clean` removes it)
 STREAM_PORT = 8013
-# resource types the emulator cannot create (Moto vs the AWS provider's CloudWatch protocol): checked another way
-EMULATOR_SKIPS = ("aws_cloudwatch_metric_alarm", "aws_cloudwatch_dashboard")
-TF_VARS = {"environment": "local", "allowed_cidrs": '["127.0.0.1/32"]', "scoring_host": "scoring", "scoring_port": "8080",
-           "scoring_scheme": "http", "image_tag": "local"}
-EMULATOR_ENV = {"AWS_ENDPOINT_URL": "http://aws:5000", "KINESIS_ENDPOINT": "http://aws:5000",
+# Known emulator quirks a second plan shows that real AWS does not: (resource type, attribute, normaliser). Floci
+# reports a same-account security group reference as "<account>/sg-..."; AWS returns "sg-...".
+# what Floci reports differently from AWS, so a second plan shows a change AWS would not: (resource type, attribute,
+# "is this difference only the emulator's?" given what the emulator returned and what Terraform wants)
+EMULATOR_QUIRKS = (
+    # a same-account security group reference comes back as "<account>/sg-..."
+    ("aws_vpc_security_group_ingress_rule", "referenced_security_group_id",
+     lambda got, want: str(got).split("/")[-1] == str(want).split("/")[-1]),
+    # an anomaly-band alarm comes back without its ThresholdMetricId (AWS requires and returns it)
+    ("aws_cloudwatch_metric_alarm", "threshold_metric_id", lambda got, want: got in (None, "")),
+)
+# the stack with the local Fraud Model API (compose service `scoring`) instead of the GPU host, no login
+TF_VARS = {"environment": "local", "allowed_cidrs": '["127.0.0.1/32"]', "image_tag": "local", "gpu_host_enabled": "false",
+           "scoring_url_override": "http://scoring:8080", "enable_login": "false"}
+# the emulator: our region, its own host name in the URLs it returns (queue URLs), containers it starts on our network
+# and names for the containers it starts, so `down` removes exactly the rehearsal's (and Lambda containers are thrown
+# away after each call)
+FLOCI_ENV = {"FLOCI_DEFAULT_REGION": "ap-south-1", "FLOCI_HOSTNAME": "aws", "FLOCI_SERVICES_UI_ENABLED": "false",
+             "FLOCI_SERVICES_LAMBDA_DOCKER_NETWORK": NETWORK, "FLOCI_SERVICES_LAMBDA_EPHEMERAL": "true",
+             "FLOCI_SERVICES_LAMBDA_CONTAINER_NAME_PREFIX": f"{EMULATOR}-lambda-",
+             "FLOCI_SERVICES_ECR_REGISTRY_CONTAINER_NAME": f"{EMULATOR}-ecr"}
+# what Floci puts in front of the container names it is given (the ECR registry runs as floci-aws-<name>)
+FLOCI_PREFIX = "floci-aws-"
+# the names Terraform gives this stack's resources (environment "local"): RDS containers carry them as resource id
+STACK_PREFIX = "argus-local"
+EMULATOR_ENV = {"AWS_ENDPOINT_URL": "http://aws:4566", "KINESIS_ENDPOINT": "http://aws:4566",
                 "AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test"}
 
 
@@ -69,25 +106,27 @@ def docker(*args: str, check: bool = True, capture: bool = False, quiet: bool = 
 
 
 def scoring_token() -> str:
-    """The token the local Fraud Model API accepts: ARGUS_SCORING_TOKEN from .env, else compose's default."""
+    """The token the local Fraud Model API accepts: ARGUS_SCORING_TOKEN from .env ('' when there is none)."""
     env = ROOT / ".env"
     if env.exists():
         for line in env.read_text(encoding="utf-8", errors="replace").splitlines():
             if line.strip().startswith("ARGUS_SCORING_TOKEN="):
                 return line.split("=", 1)[1].strip().strip('"').strip("'")
-    return "demo-service-token"
+    return ""
 
 
 def terraform(*args: str, capture: bool = False) -> str:
-    return docker("run", "--rm", "--network", NETWORK, "-v", f"{VOLUME}:/work", "-v", "argus-tf-plugins:/plugins",
+    return docker("run", "--rm", "--network", NETWORK, "-v", f"{VOLUME}:/work", "-v", f"{PLUGINS}:/plugins",
                   "-e", "TF_PLUGIN_CACHE_DIR=/plugins", "-w", "/work/stack", TF_IMAGE, *args, capture=capture)
 
 
-def inside(*args: str, mounts: tuple[str, ...] = (), capture: bool = False, check: bool = True) -> str:
+def inside(*args: str, mounts: tuple[str, ...] = (), capture: bool = False, check: bool = True,
+           env: dict | None = None) -> str:
     extra = [x for m in mounts for x in ("-v", m)]
     return docker("run", "--rm", "--network", NETWORK, "-v", f"{VOLUME}:/work:ro", "-v",
                   f"{ROOT / 'deploy' / 'local' / 'inside.py'}:/inside.py:ro", *extra,
-                  *[x for k, v in {**EMULATOR_ENV, "AWS_REGION": "ap-south-1"}.items() for x in ("-e", f"{k}={v}")],
+                  *[x for k, v in {**EMULATOR_ENV, "AWS_REGION": "ap-south-1", **(env or {})}.items()
+                    for x in ("-e", f"{k}={v}")],
                   "--entrypoint", "python", STREAM_IMAGE, "/inside.py", *args, capture=capture, check=check)
 
 
@@ -107,12 +146,30 @@ def control(path: str, body: dict, key: str) -> dict:
     return json.load(urllib.request.urlopen(req, timeout=30))
 
 
-def split_plan(plan: dict) -> tuple[list[str], list[str]]:
-    """-> (addresses to apply on the emulator, addresses it cannot create). Every created resource is one or the other."""
-    created = [c["address"] for c in plan["resource_changes"]
-               if c["mode"] == "managed" and "create" in c["change"]["actions"]]
-    skip = [a for a in created if a.split(".")[0] in EMULATOR_SKIPS]
-    return [a for a in created if a not in skip], skip
+def drift(plan: dict) -> list[str]:
+    """A plan taken right after apply -> the addresses it would still change (a perpetual diff: it would show on AWS on
+    every deploy too). Known emulator quirks are not drift."""
+    out = []
+    for c in plan.get("resource_changes", []):
+        if c["mode"] != "managed" or c["change"]["actions"] in (["no-op"], ["read"]):
+            continue
+        before, after = c["change"].get("before") or {}, c["change"].get("after") or {}
+        changed = {k for k in set(before) | set(after) if before.get(k) != after.get(k)}
+        quirks = {attr for typ, attr, emulator_only in EMULATOR_QUIRKS if c["type"] == typ and attr in changed
+                  and emulator_only(before.get(attr), after.get(attr))}
+        if c["change"]["actions"] != ["update"] or changed - quirks:
+            out.append(c["address"])
+    return out
+
+
+def leftovers() -> list[str]:
+    """Containers the emulator started for this rehearsal: named after it (ECR registry, Lambda; Floci puts
+    "floci-aws-" in front of the names FLOCI_ENV gives) or carrying this stack's resource names (RDS, ECS tasks).
+    Nothing else on the machine matches."""
+    rows = docker("ps", "-a", "--filter", "label=floci=true", "--format", '{{.Names}}\t{{.Label "io.floci.resource-id"}}',
+                  capture=True, quiet=True, check=False)
+    return [name for name, _, rid in (r.partition("\t") for r in rows.splitlines() if r)
+            if name.removeprefix(FLOCI_PREFIX).startswith(EMULATOR) or rid.startswith(STACK_PREFIX)]
 
 
 # ------------------------------------------------------------------ steps
@@ -130,11 +187,13 @@ def preflight() -> None:
 
 
 def start_emulator() -> None:
-    log(f"AWS emulator ({MOTO_IMAGE}) as 'aws' on {NETWORK}")
-    docker("rm", "-f", MOTO, check=False, capture=True, quiet=True)
-    docker("run", "-d", "--name", MOTO, "--network", NETWORK, "--network-alias", "aws", "-p", "127.0.0.1:4599:5000",
-           "-e", "MOTO_IAM_LOAD_MANAGED_POLICIES=true", MOTO_IMAGE, capture=True)
-    wait_http("http://127.0.0.1:4599/moto-api/", 60, "the emulator")
+    log(f"AWS emulator ({FLOCI_IMAGE}) as 'aws' on {NETWORK}")
+    from dockerclean import remove_containers               # a previous rehearsal's emulator, with its volumes
+    remove_containers([EMULATOR, *leftovers()], lambda *a: docker(*a, check=False, capture=True, quiet=True))
+    docker("run", "-d", "--name", EMULATOR, "--network", NETWORK, "--network-alias", "aws",
+           "-p", f"127.0.0.1:{EMULATOR_PORT}:4566", "-v", "/var/run/docker.sock:/var/run/docker.sock",
+           *[x for k, v in FLOCI_ENV.items() for x in ("-e", f"{k}={v}")], FLOCI_IMAGE, capture=True)
+    wait_http(f"http://127.0.0.1:{EMULATOR_PORT}/_localstack/health", 60, "the emulator")
 
 
 def apply_stack() -> None:
@@ -142,24 +201,32 @@ def apply_stack() -> None:
     docker("volume", "create", VOLUME, capture=True, quiet=True)
     src = ROOT / "deploy"
     docker("run", "--rm", "-v", f"{VOLUME}:/work", "-v", f"{src}:/src:ro", "--entrypoint", "sh", TF_IMAGE, "-c",
-           "rm -rf /work/stack /work/state && mkdir -p /work/stack /work/state && cp /src/terraform/*.tf "
-           "/src/terraform/.terraform.lock.hcl /work/stack/ && cp /src/local/moto_override.tf /work/stack/")
+           "rm -rf /work/stack /work/state /work/hyperstack && mkdir -p /work/stack /work/state /work/hyperstack && "
+           "cp /src/terraform/*.tf /src/terraform/.terraform.lock.hcl /work/stack/ && "
+           "cp -r /src/terraform/templates /src/terraform/lambda /work/stack/ && "
+           "cp /src/hyperstack/hyperstack_api.py /work/hyperstack/ && cp /src/local/floci_override.tf /work/stack/")
     terraform("init", "-input=false", "-no-color")
-    var_args = [x for k, v in {**TF_VARS, "scoring_token": scoring_token()}.items() for x in ("-var", f"{k}={v}")]
+    var_args = [x for k, v in TF_VARS.items() for x in ("-var", f"{k}={v}")]
     terraform("plan", "-input=false", "-no-color", "-out=/work/plan.out", *var_args)
     plan = json.loads(terraform("show", "-json", "/work/plan.out", capture=True))
-    targets, skipped = split_plan(plan)
-    print(f"{len(targets) + len(skipped)} resources planned; {len(targets)} applied here, {len(skipped)} checked another way")
-    # keep the plan (alarm definitions) and the skip list for the checks
-    for name, data in (("plan.json", plan), ("skipped.json", skipped)):     # via stdin: no command-line size limit
+    print(f"{sum(c['mode'] == 'managed' for c in plan['resource_changes'])} resources planned: all applied")
+    terraform("apply", "-input=false", "-no-color", "/work/plan.out")
+    log("Terraform: a second plan must change nothing")
+    terraform("plan", "-input=false", "-no-color", "-out=/work/replan.out", *var_args)
+    changes = drift(json.loads(terraform("show", "-json", "/work/replan.out", capture=True)))
+    print("no changes" if not changes else f"would change again: {changes}")
+    # the plan (alarms, schedules, ...) and the drift for the checks; via stdin: no command-line size limit
+    for name, data in (("plan.json", plan), ("drift.json", changes)):
         docker("run", "--rm", "-i", "-v", f"{VOLUME}:/work", "--entrypoint", "sh", TF_IMAGE, "-c",
                f"cat > /work/{name}", stdin=json.dumps(data), quiet=True)
-    print("(Terraform will warn that -target is in effect: expected here, it is how the resources above are left out)")
-    terraform("apply", "-auto-approve", "-input=false", "-no-color", *[f"-target={t}" for t in targets], *var_args)
 
 
 def run_stream() -> dict:
     log("The stream task, as ECS would start it from the task definition")
+    if token := scoring_token():
+        inside("token", env={"REHEARSAL_SCORING_TOKEN": token})
+    else:
+        print("no ARGUS_SCORING_TOKEN in .env: the local Fraud Model API will reject the stream (401)")
     desc = json.loads(inside("describe", capture=True))
     env = {**desc["env"], **EMULATOR_ENV}
     print("task image (on AWS):", desc["image"])
@@ -203,10 +270,23 @@ def verify() -> int:
 
 
 def down() -> None:
-    log("Removing the rehearsal (emulator, stream task, Terraform state)")
-    docker("rm", "-f", STREAM, MOTO, check=False, capture=True)
-    docker("volume", "rm", VOLUME, check=False, capture=True)
-    print("removed; the Terraform provider cache (volume argus-tf-plugins) is kept for the next rehearsal")
+    """Everything `up` created: the stream task, the emulator, the containers it started (RDS, ECR, Lambda), every
+    volume they used (named and anonymous) and the Terraform state. Fails if anything is left."""
+    from dockerclean import exists, remove_containers, remove_floci_networks
+    log("Removing the rehearsal (emulator, the containers it started, their volumes, stream task, Terraform state)")
+    run = lambda *a: docker(*a, check=False, capture=True, quiet=True)  # noqa: E731
+    started = leftovers()
+    since = run("inspect", "--format", "{{.Created}}", EMULATOR).strip() or None
+    left = remove_containers([STREAM, EMULATOR, *started], run)
+    if since:                                                       # the VPC networks of EC2 instances it ran
+        left += remove_floci_networks(since, run)
+    if exists(VOLUME, run):
+        run("volume", "rm", VOLUME)
+    left += [f"volume {VOLUME}"] if exists(VOLUME, run) else []
+    if left:
+        sys.exit(f"could not remove: {left}")
+    print(f"removed ({len(started)} emulator-started containers, with their volumes); the Terraform provider cache "
+          f"(volume {PLUGINS}) is kept for the next rehearsal: `.\\argus.ps1 clean` removes it")
 
 
 def main(argv=None) -> None:
@@ -228,7 +308,7 @@ def main(argv=None) -> None:
     print(f"\nRehearsal {'PASSED' if code == 0 else 'FAILED (see deploy/README.md, section 10)'}.\n"
           f"Still running, for inspection:\n"
           f"  stream task API   http://127.0.0.1:{STREAM_PORT}/live/docs\n"
-          f"  AWS emulator      http://127.0.0.1:4599/moto-api/\n"
+          f"  AWS emulator      http://127.0.0.1:{EMULATOR_PORT}/_localstack/health\n"
           f"  checks again      python deploy/local/rehearse.py verify\n"
           f"  remove it         python deploy/local/rehearse.py down")
     sys.exit(code)

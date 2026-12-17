@@ -1,5 +1,6 @@
 /** The feature registry. Adding a feature = create src/features/<name>/index.ts and add it here. */
 import type { FeatureDef } from "./feature";
+import { approvalsFeature } from "@/features/approvals";
 import { awsFeature } from "@/features/aws";
 import { compareFeature } from "@/features/compare";
 import { dataFeature } from "@/features/data";
@@ -20,5 +21,5 @@ import { systemFeature } from "@/features/system";
 export const FEATURES: FeatureDef[] = [
   overviewFeature, pipelineFeature, launchFeature, runsFeature, compareFeature,
   registryFeature, scoringFeature, streamFeature, rulesFeature, systemFeature, dataFeature, docsFeature,
-  opsFeature, settingsFeature, profilesFeature, awsFeature,
+  opsFeature, settingsFeature, profilesFeature, awsFeature, approvalsFeature,
 ];

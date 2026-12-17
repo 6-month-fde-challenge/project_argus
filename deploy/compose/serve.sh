@@ -1,19 +1,18 @@
 #!/usr/bin/env bash
-# Run ON the VM. Starts the ARGUS stack and serves a finished run:
-#   UI :3000, platform :8090, MLflow :5000 (127.0.0.1 only: SSH tunnel)  +  Fraud Model API :8080 (public, bearer
-#   token) with the vLLM explainer :8000 (127.0.0.1); defaults, ARGUS_*_PORT in .env changes them. Containers restart
-#   by themselves (restart: unless-stopped).
+# Run on a Linux Docker host with an NVIDIA GPU (a workstation; Windows: .\argus.ps1 serve). Starts the ARGUS stack
+# and serves a finished run: UI :3000, platform :8090, MLflow :5000 + the Fraud Model API :8080 with its live feature
+# store (redis), the run's FP8 scorer on vLLM (vllm-scorer, when the run has one) and the vLLM explainer :8000 (all on 127.0.0.1 unless ARGUS_BIND / ARGUS_SCORING_BIND say otherwise; ARGUS_*_PORT in .env changes the ports).
+# Containers restart by themselves (restart: unless-stopped). On AWS the GPU host serves instead (deploy/terraform).
 #
-#   bash deploy/hyperstack/serve.sh argus_prod_a100     # a run under training/outputs/
-#   bash deploy/hyperstack/serve.sh                     # the newest run that has a servable scorer
-#   bash deploy/hyperstack/serve.sh stop                # stop serving (frees the GPU for training)
-#   FORCE=1 bash deploy/hyperstack/serve.sh <run>       # serve even while a training session (tmux 'train') runs
-# Hyperstack firewall: inbound TCP 22 and 8080 only.
+#   bash deploy/compose/serve.sh argus_prod_a100     # a run under training/outputs/
+#   bash deploy/compose/serve.sh                     # the newest run that has a servable scorer
+#   bash deploy/compose/serve.sh stop                # stop serving (frees the GPU for training)
+#   FORCE=1 bash deploy/compose/serve.sh <run>       # serve even while a training session (tmux 'train') runs
 set -euo pipefail
-source "$(dirname "$0")/_common.sh"
+source "$(dirname "$0")/../common.sh"
 
 if [ "${1:-}" = "stop" ]; then
-  compose --profile serve stop scoring explainer
+  compose --profile serve stop scoring vllm-scorer explainer   # redis keeps the live features (no GPU)
   exit 0
 fi
 
@@ -31,7 +30,7 @@ if [ -z "$RUN" ]; then
     servable "$n" && { RUN="$n"; break; }
   done
 fi
-[ -n "$RUN" ] || die "no finished run with a servable scorer in training/outputs (train first: deploy/hyperstack/train.sh)"
+[ -n "$RUN" ] || die "no finished run with a servable scorer in training/outputs (train first, or download one: deploy/hyperstack/bundle.sh download <run>)"
 servable "$RUN" || die "run '$RUN' has no servable scorer (needs pilot, calibration and an FP8 student or XGBoost)"
 SERVICES="scoring explainer"
 if [ ! -d "training/outputs/$RUN/explainer_student/awq" ]; then
@@ -47,9 +46,20 @@ fi
 # reboot the restarting containers keep serving the same run.
 env_set RUN_NAME "$RUN"
 env_set EXPLAINER_RUN "$RUN"
+# required secrets (the scoring API, the stream and Redis refuse to start without them): generated once, never printed
+env_ensure_secret ARGUS_SCORING_TOKEN
+env_ensure_secret ARGUS_SCORING_ADMIN_TOKEN
+env_ensure_secret REDIS_PASSWORD
 compose up -d
 [ "$SERVICES" = "scoring" ] && compose --profile serve stop explainer 2>/dev/null || true
-# The scorer first and on its own: payments need it. The explainer is optional (the API explains with templates
+compose --profile serve up -d redis
+# the LLM branch's FP8 scorer on vLLM (micro-batched); an XGBoost run needs none (vLLM would restart forever)
+if [ -d "training/outputs/$RUN/scorer_student/fp8" ]; then
+  compose --profile serve up -d --force-recreate vllm-scorer
+else
+  compose --profile serve stop vllm-scorer 2>/dev/null || true
+fi
+# The Fraud Model API next: payments need it. The explainer is optional (the API explains with templates
 # without it), so a vLLM image that cannot be pulled or a model that does not fit never blocks scoring.
 compose --profile serve up -d --force-recreate scoring
 if [ "$SERVICES" != "scoring" ]; then
@@ -66,8 +76,7 @@ echo
 curl -fs "$HEALTH" | grep -q '"scorer":"ok"' \
   || { compose --profile serve logs --tail 40 scoring; die "the Fraud Model API did not come up with $RUN"; }
 
-IP="${PUBLIC_IP:-$(public_ip)}"
 echo "Serving $RUN -> $(curl -s "$HEALTH")"
-echo "  Fraud Model API : http://$IP:$SCORING_PORT/docs   (Authorization: Bearer \$ARGUS_SCORING_TOKEN from .env)"
-echo "  UI / platform   : bash deploy/hyperstack/remote.sh tunnel   (on your PC), then http://localhost:$UI_PORT"
-echo "  Stop            : bash deploy/hyperstack/serve.sh stop"
+echo "  Fraud Model API : http://localhost:$SCORING_PORT/docs   (Authorization: Bearer \$ARGUS_SCORING_TOKEN from .env)"
+echo "  UI              : http://localhost:$UI_PORT"
+echo "  Stop            : bash deploy/compose/serve.sh stop"

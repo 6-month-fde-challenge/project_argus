@@ -16,7 +16,7 @@ from pathlib import Path
 RUN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,62}$")
 PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$")
 CONFIG_RE = re.compile(r"^configs/[A-Za-z0-9][A-Za-z0-9_-]{0,62}\.yaml$")
-VM_PROFILES = ("prod", "demo", "smoke")          # deploy/hyperstack/_common.sh runs_for_profile
+VM_PROFILES = ("prod", "smoke")                 # deploy/common.sh config_for_profile
 RESERVED_RUNS = ("mlruns",)                      # and every name starting with "_" (platform / scoring state)
 PLACEHOLDER = re.compile(r"\{(\w+)(\*|\?[^}]*)?\}")
 POWERSHELL = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "argus.ps1"]
@@ -76,12 +76,15 @@ def _check(name: str, spec: dict, value, repo: Path):
     elif t == "run":
         if not run_exists(repo, value):
             raise ActionError(f"{name}: no trained run '{value}' in training/outputs")
+    elif t == "run_name":                         # a run that may exist elsewhere only (on the training VM)
+        if not RUN_RE.match(value) or value.startswith("_") or value in RESERVED_RUNS:
+            raise ActionError(f"{name}: a run name (lower-case letters, digits, _ and -)")
     elif t == "profile":
         if not profile_exists(repo, value):
             raise ActionError(f"{name}: no profile training/configs/{value}.yaml")
-    elif t == "vm_profile":
-        if value not in VM_PROFILES and not profile_exists(repo, value):
-            raise ActionError(f"{name}: {', '.join(VM_PROFILES)} or a training/configs/<name>.yaml")
+    elif t == "vm_profile":                       # prod = configs/prod_a100.yaml, smoke = the test profile
+        if value not in VM_PROFILES:
+            raise ActionError(f"{name}: one of {', '.join(VM_PROFILES)}")
     elif t == "serving_config":
         if not CONFIG_RE.match(value) or not (Path(repo) / "training" / value).is_file():
             raise ActionError(f"{name}: configs/<profile>.yaml of an existing profile")
@@ -136,7 +139,7 @@ def render(actions: dict, action: str, params: dict, os_name: str) -> tuple[list
     spec = actions[action]
     template = spec.get(os_name)
     if not template:
-        raise ActionError(f"'{spec['label']}' runs on the Linux GPU VM only (deploy/hyperstack), not on {os_name}")
+        raise ActionError(f"'{spec['label']}' cannot run on {os_name}")
     argv = [t for tok in template for t in _render_token(tok, params)]
     env = {}
     for key, tok in (spec.get("env") or {}).items():

@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
+import urllib.request
+import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -17,7 +21,7 @@ run_name: argus
 seed: 42
 max_length: 384
 stages: [data_checks, xgboost, pilot, gate]
-gate: {mode: auto, min_uplift: 0.03}
+gate: {min_uplift: 0.03}
 pilot: {max_steps: 60, lr: 0.0003}
 """
 SMOKE_YAML = """# Smoke profile: tiny sizes
@@ -87,7 +91,7 @@ def tree(tmp_path: Path) -> dict[str, Path]:
     (data / "raw" / "quality_report.json").write_text(json.dumps({"main_fraud_rate": 0.006, "observed": {"splits": {}}}))
     (data / "raw" / "DATA_CARD.md").write_text("# card")
 
-    run = outputs / "demo_run"
+    run = outputs / "sample_run"
     run.mkdir()
     (run / "report.json").write_text(json.dumps({
         "profile": "configs/smoke.yaml", "gpu": "Fake GPU", "total_minutes": 12.5, "overrides": [],
@@ -96,10 +100,10 @@ def tree(tmp_path: Path) -> dict[str, Path]:
             "data_checks": {"status": "ok", "minutes": 0.2},
             "xgboost": {"status": "ok", "minutes": 0.1, "validation": {"pr_auc": 0.27}},
             "pilot": {"status": "ok", "minutes": 4.0, "selected": {"teacher": "org/model-a", "format": "fmt-v1", "pr_auc": 0.3}},
-            "gate": {"status": "ok", "minutes": 0.1, "decision": "HYBRID", "mode": "auto", "branch": "HYBRID", "uplift": 0.01,
+            "gate": {"status": "ok", "minutes": 0.1, "decision": "HYBRID", "branch": "HYBRID", "uplift": 0.01,
                      "llm_pr_auc": 0.28, "xgboost_pr_auc": 0.27, "skip_stages": []},
         }}))
-    (run / "report.md").write_text("# Run demo_run")
+    (run / "report.md").write_text("# Run sample_run")
     write_events(run / "events.jsonl", [
         ev("run_start", stages=["data_checks", "xgboost", "pilot", "gate"], profile="configs/smoke.yaml"),
         ev("stage_start", "pilot", index=3, total=4),
@@ -130,3 +134,43 @@ def container(tree, runner) -> Container:
 def client(container) -> TestClient:
     with TestClient(create_app(container, run_scheduler=False)) as c:
         yield c
+
+
+# ------------------------------------------------------------------ AWS: always Floci (CLAUDE.md), never a fake
+FLOCI_HELP = ("AWS tests run against Floci: .\\argus.ps1 test starts it; or docker run -d -p 4566:4566 "
+              "floci/floci:2.7.0 and set ARGUS_FLOCI_URL=http://localhost:4566")
+FLOCI_ENV = {"AWS_ACCESS_KEY_ID": "test", "AWS_SECRET_ACCESS_KEY": "test", "AWS_REGION": "ap-south-1",
+             "AWS_DEFAULT_REGION": "ap-south-1"}
+
+
+def floci_url() -> str:
+    """ARGUS_FLOCI_URL, checked: the test fails (never skips) when Floci is not there."""
+    url = os.environ.get("ARGUS_FLOCI_URL", "").rstrip("/")
+    if not url:
+        pytest.fail(FLOCI_HELP)
+    try:
+        urllib.request.urlopen(f"{url}/_localstack/health", timeout=5)
+    except OSError as e:
+        pytest.fail(f"Floci at {url} does not answer ({e}). {FLOCI_HELP}")
+    return url
+
+
+def floci_client(service: str):
+    """A boto3 client on Floci, for fixtures that outlive one test (module scope)."""
+    import boto3
+    return boto3.client(service, endpoint_url=floci_url(), region_name="ap-south-1", aws_access_key_id="test",
+                        aws_secret_access_key="test")
+
+
+def unique(prefix: str = "argus-test") -> str:
+    return f"{prefix}-{uuid.uuid4().hex[:10]}"
+
+
+@pytest.fixture
+def floci(monkeypatch):
+    """Every boto3 client the code under test creates goes to Floci (AWS_ENDPOINT_URL, test credentials)."""
+    url = floci_url()
+    monkeypatch.setenv("AWS_ENDPOINT_URL", url)
+    for k, v in FLOCI_ENV.items():
+        monkeypatch.setenv(k, v)
+    return SimpleNamespace(url=url, name=unique, client=floci_client)

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Shared by every deploy/hyperstack script: run from the repository root (argus_solution/), print helpers, .env access.
+# Shared by the deploy shell scripts (deploy/compose/*.sh on a Linux Docker host, deploy/hyperstack/*.sh on the
+# training VM): run from the repository root (argus_solution/), print helpers, .env access, the profile choice.
 # Sourced, never run on its own.
 
-cd "$(dirname "${BASH_SOURCE[0]}")/../.." || exit 1
+cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 # shellcheck disable=SC2034  # ROOT is used by the scripts that source this file
 ROOT="$(pwd)"
-LOGS="training/outputs/_logs"            # same place as the UI-era console logs (README section 17)
-DEPLOY_OUT="training/outputs/_deploy"    # what the VM hands to the PC (aws.env)
+LOGS="training/outputs/_logs"            # same place as the UI's console logs
+DEPLOY_OUT="training/outputs/_deploy"    # state the scripts hand to each other (the Hyperstack VM record, ...)
 mkdir -p "$LOGS" "$DEPLOY_OUT"
 
 ok()   { echo -e "  \033[32mOK\033[0m   $*"; }
@@ -40,42 +41,35 @@ SCORING_PORT="$(env_get ARGUS_SCORING_PORT)";     SCORING_PORT="${SCORING_PORT:-
 EXPLAINER_PORT="$(env_get ARGUS_EXPLAINER_PORT)"; EXPLAINER_PORT="${EXPLAINER_PORT:-8000}"
 STREAM_PORT="$(env_get ARGUS_STREAM_PORT)";       STREAM_PORT="${STREAM_PORT:-8003}"
 
-public_ip() { curl -fs --max-time 3 https://api.ipify.org || echo "<VM_PUBLIC_IP>"; }
-
-# profile -> the runs it trains, and the run that gets served
-runs_for_profile() {
+# profile -> its training config (training/configs/<config>.yaml) and the run it produces
+config_for_profile() {
   case "$1" in
-    demo)  echo "demo_hybrid demo_llm_scorer" ;;
     prod)  echo "prod_a100" ;;
     smoke) echo "smoke" ;;
-    *)     echo "$1" ;;  # any configs/<name>.yaml
+    *)     echo "$1" ;;  # any training/configs/<name>.yaml
   esac
 }
-serve_run_for_profile() {
-  case "$1" in
-    demo)  echo "argus_demo_llm_scorer" ;;
-    prod)  echo "argus_prod_a100" ;;
-    smoke) echo "smoke" ;;
-    *)     grep -E '^run_name:' "training/configs/$1.yaml" 2>/dev/null | awk '{print $2}' ;;
-  esac
-}
-scoring_config_for_profile() {  # the api: budgets the Fraud Model API runs with
-  case "$1" in prod) echo "configs/prod_a100.yaml" ;; *) echo "configs/local_demo.yaml" ;; esac
+run_for_profile() {
+  local cfg; cfg="$(config_for_profile "$1")"
+  local run; run="$(grep -E '^run_name:' "training/configs/$cfg.yaml" 2>/dev/null | awk '{print $2}' | tr -d '\r')"
+  # a profile that extends another inherits its run_name
+  if [ -z "$run" ]; then
+    local parent; parent="$(grep -E '^extends:' "training/configs/$cfg.yaml" 2>/dev/null | awk '{print $2}' | tr -d '\r')"
+    [ -n "$parent" ] && run="$(run_for_profile "${parent%.yaml}")"
+  fi
+  echo "$run"
 }
 
-# The VM profile is never assumed: PROFILE on the command line (one run), else ARGUS_PROFILE in .env (the UI's
-# Settings page sets it), else stop. A silent "demo" default could put a forced demo model behind live traffic.
+# The profile is never assumed: PROFILE on the command line (one run), else ARGUS_PROFILE in .env (the UI's Settings
+# page sets it), else stop. prod trains the production run; smoke is the test profile (its runs are never served).
 resolve_profile() {
   local p="${PROFILE:-$(env_get ARGUS_PROFILE)}"
   if [ -z "$p" ]; then
-    echo -e "\033[31mChoose a profile: PROFILE=prod|demo|smoke bash $0   (or ARGUS_PROFILE in .env / the UI's Settings page)\033[0m" >&2
-    echo "  prod   prod_a100 on an A100 80GB, measured gate: the only profile for live traffic (needs HF_TOKEN)" >&2
-    echo "  demo   demo_hybrid + demo_llm_scorer: forced branches for demonstrations, never behind live traffic" >&2
-    echo "  smoke  every stage with tiny sizes: is the VM healthy? (~20 min)" >&2
+    echo -e "\033[31mChoose a profile: PROFILE=prod|smoke bash $0   (or ARGUS_PROFILE in .env / the UI's Settings page)\033[0m" >&2
+    echo "  prod   prod_a100 on an A100 80GB: the production run (needs HF_TOKEN for the gated pilot models)" >&2
+    echo "  smoke  the test profile: every stage with tiny models (~20 min); its runs are tagged test, never served" >&2
     return 1
   fi
-  case "$p" in prod|demo|smoke) ;; *)
-    [ -f "training/configs/$p.yaml" ] || { echo "unknown profile '$p': prod, demo, smoke or a training/configs/<name>.yaml" >&2; return 1; } ;;
-  esac
+  case "$p" in prod|smoke) ;; *) echo "unknown profile '$p': prod or smoke" >&2; return 1 ;; esac
   echo "$p"
 }

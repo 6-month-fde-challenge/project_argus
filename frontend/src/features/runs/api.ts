@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useRef, useState } from "react";
 import { toast } from "sonner";
-import { api, errorMessage } from "@/shared/api/client";
+import { api, showError } from "@/shared/api/client";
 import { keys } from "@/shared/api/queries";
 import type { Job, LossPoint, Progress, RunDetail, TrainEvent } from "@/shared/api/types";
 import { useEventStream } from "@/shared/api/useEventStream";
@@ -31,7 +31,7 @@ export function useCancelJob() {
   return useMutation({
     mutationFn: (id: string) => api.post<Job>(`/jobs/${id}/cancel`),
     onSuccess: (j) => { toast.success(`Cancelled ${j.run_name}`); qc.invalidateQueries({ queryKey: keys.jobs }); qc.invalidateQueries({ queryKey: keys.runs }); },
-    onError: (e) => toast.error(errorMessage(e)),
+    onError: (e) => showError(e),
   });
 }
 

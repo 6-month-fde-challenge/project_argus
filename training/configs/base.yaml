@@ -1,45 +1,73 @@
 # ARGUS-LM model ladder - full pipeline definition (Part 3, Section 5 / Figure 4).
-# Defaults are the LOCAL DEMO on a 4 GB RTX 3050: small models, 1 epoch / few steps per stage.
-# Profiles (smoke / local_demo / prod_a100) `extends:` this file and override only what differs.
+# Defaults are the PRODUCTION values of the client documents (LLD 5.4 training steps, LLD 6.3 serving config).
+# Profiles `extends:` this file and override only what differs:
+#   prod_a100.yaml - the production run on one A100 80 GB (batch sizes, data-loader workers)
+#   smoke.yaml     - the test profile: tiny models and sizes, every stage, runs tagged `test` (never served live)
 
-run_name: argus
+run_name: argus_prod
 data_dir: data/raw          # Supabase bucket cache
 db_dir: data/db             # Supabase table snapshots (parquet)
 output_dir: outputs
 seed: 42
-max_length: 384             # transaction prompt token cap; oldest [HIST] entries trimmed first (FR-FE-05)
+max_length: 1024            # CRD FR-FE-05: transaction prompt token cap; oldest [HIST] entries trimmed first
 gpu_memory_fraction: 0.95   # hard VRAM cap: fail with OOM instead of spilling into shared system RAM
+test_run: false             # true only in the test profile (smoke.yaml); see argus_ft/run_status.py
 
-stages: [data_checks, xgboost, pilot, gate, cpt, sft_scorer, sft_explainer, dpo,
-         distill_scorer, distill_explainer, quantize, calibrate, acceptance, registry]
+stages: [data_checks, features, redact, xgboost, pilot, gate, cpt, sft_scorer, sft_explainer, dpo,
+         distill_scorer, distill_explainer, quantize, memorisation, calibrate, acceptance, registry]
 
 efficiency:                 # applied to every Trainer run (stages/common.py)
   liger: true               # Liger kernels: fused RMSNorm/SwiGLU/RoPE + linear-cross-entropy (big-vocab memory)
   tf32: true                # TF32 matmuls for fp32 maths (Ampere+)
   group_by_length: true     # similar-length batches -> less padding
-  dataloader_workers: 2
+  dataloader_workers: 4
 
-models:                     # all Apache-2.0, ungated
-  teacher: Qwen/Qwen2.5-0.5B-Instruct            # fallback teacher if the pilot is skipped
-  student_scorer: HuggingFaceTB/SmolLM2-135M     # 6a -> FP8   ("0.5B scorer" in prod)
-  student_explainer: HuggingFaceTB/SmolLM2-135M-Instruct  # 6b -> AWQ ("1.5B explainer" in prod)
+models:                     # TR-LLM-01; Llama 3.2 and Gemma 2 (pilot) are gated on Hugging Face: HF_TOKEN in .env
+  teacher: Qwen/Qwen2.5-7B-Instruct              # fallback teacher if the pilot is skipped
+  student_scorer: Qwen/Qwen2.5-0.5B              # 6a "~0.5B scorer"    -> FP8 on the L4 serving GPU
+  student_explainer: Qwen/Qwen2.5-1.5B-Instruct  # 6b "~1.5B explainer" -> AWQ 4-bit
 
-lora:
-  r: 16
-  alpha: 32
+lora:                       # LLD 5.4 step 7: LoRA r=64, alpha=128 on attention + MLP
+  r: 64
+  alpha: 128
   dropout: 0.05
-  target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]  # Qwen, Llama, Gemma, Danube
+  target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]  # Qwen, Llama, Gemma
 
 eval:
   batch_size: 32
-  max_rows: 5000            # random validation / holdout sample, ~32 fraud (inference ~25 rows/s on a 3050); prod: all
+  max_rows: null            # null = every validation / holdout row
 
 label_maturity:             # labels mature 60 days after the transaction (CRD); see data_checks.label_maturity
   eligible_only: false      # true: train scorers only on rows whose label was known when validation starts (strict
                             #   backtest; drops 14,265 train rows incl. 96 of 438 frauds on this dataset)
 
+# Shared by the five Trainer stages (cpt, sft_scorer, sft_explainer, dpo, distillation): a held-out slice is
+# evaluated during training, the best checkpoint is kept and training stops early when it stops improving.
+checkpoints:
+  eval_fraction: 0.05       # of each stage's training rows, held out for the in-training evaluation
+  eval_steps: 50            # evaluate (and checkpoint) every N optimiser steps
+  patience: 3               # evaluations without improvement before stopping early; null = never stop early
+
 # 0 ------------------------------------------------------------- data checks (no settings)
 data_checks: {}
+
+# 0b ------------------------------------------------------------ features: event replay through argus_features
+features:
+  answer_key:               # replayed features vs the dataset's `features` table, replayed prompts vs the SFT files
+    float_abs_tol: 1.0e-6   # numeric equality tolerance (None == NaN; booleans by truth)
+    max_mismatch_rate: 0.0001  # share of rows that may differ (features and prompts each) before the run fails
+
+# 0c ------------------------------------------------------------ redact: PII, de-duplication, audit (DR-01, DR-03)
+redact:
+  entities: [PERSON, EMAIL_ADDRESS, IN_UPI_ID, IN_PAN, IN_AADHAAR, IN_IFSC, IN_PHONE, CARD_NUMBER, ACCOUNT_NUMBER]
+  score_threshold: 0.5      # Presidio score for NER findings (PERSON); every identifier pattern match is redacted
+  spacy_model: en_core_web_lg  # installed in the trainer image (Dockerfile)
+  allow_list: []            # exact strings never redacted (e.g. a product name NER mistakes for a person)
+  audit_docs: 1000          # redacted texts re-scanned; any leak fails the run
+  dedup:                    # CPT corpus near-duplicates (MinHash LSH)
+    threshold: 0.85         # Jaccard similarity at which a document is a duplicate
+    shingle_words: 5
+    num_perm: 128
 
 # 1 ------------------------------------------------------------- XGBoost baseline (DB features)
 xgboost:
@@ -52,40 +80,39 @@ xgboost:
 
 # 2 ------------------------------------------------------------- pilot: 3 models x 2 formats, LoRA
 pilot:
-  candidates:               # three model families, ~0.4-0.5B, chat-capable (winner is also the explainer)
-    - Qwen/Qwen2.5-0.5B-Instruct
-    - HuggingFaceTB/SmolLM2-360M-Instruct
-    - h2oai/h2o-danube3-500m-chat
+  candidates:               # Part 3 Section 5: "Qwen 2.5, Llama 3.2, Gemma 2" (1B-8B, commercial licences)
+    - Qwen/Qwen2.5-7B-Instruct
+    - meta-llama/Llama-3.2-3B-Instruct
+    - google/gemma-2-2b-it
   formats: [fmt-v1, fmt-v2]
-  neg_per_pos: 4            # 438 fraud + 1,752 genuine rows
-  max_steps: 60             # same short budget for every pair
-  val_rows: 2000            # validation rows (from the eval sample) used to rank the 6 pairs
+  neg_per_pos: 20           # TR-DATA-09: genuine down-sampled 1:20
+  max_steps: 300            # same budget for every pair
+  val_rows: null            # null = every validation row ranks the 6 pairs
   batch_size: 8
   grad_accum: 1
   lr: 3.0e-4
   gradient_checkpointing: true
 
-#   ------------------------------------------------------------- week-8 gate
+#   ------------------------------------------------------------- week-8 gate (always follows its measurement)
 gate:
-  min_uplift: 0.03          # PR-AUC uplift over XGBoost required (OBJ-04)
-  mode: auto                # auto: follow the measured decision (Figure 4) | hybrid / llm: force a branch (demos)
+  min_uplift: 0.03          # PR-AUC uplift over XGBoost required (OBJ-04); below it the run takes the HYBRID branch
 
-# 3 ------------------------------------------------------------- continued pre-training
+# 3 ------------------------------------------------------------- continued pre-training (LLD 5.4 step 6)
 cpt:
-  method: lora
-  max_docs: 300             # of 4,069 corpus documents
-  block_size: 384
-  epochs: 1
-  batch_size: 4
-  grad_accum: 2
-  lr: 2.0e-4
+  method: lora              # LLD: full fine-tune; LoRA on one A100 (documented deviation)
+  max_docs: 4069            # upper bound: every document left after redact de-duplication (~1,000 of 4,069)
+  block_size: 2048          # LLD: sequence length 2,048, packed
+  epochs: 2
+  batch_size: 2
+  grad_accum: 8
+  lr: 2.0e-5                # LLD: 2e-5, cosine
   gradient_checkpointing: true
 
 # 4a ------------------------------------------------------------ SFT teacher scorer: fraud + 8 reason heads
 sft_scorer:
-  method: qlora             # 4-bit base + LoRA
-  neg_per_pos: 6            # 438 fraud + 2,628 genuine rows
-  epochs: 1
+  method: lora
+  neg_per_pos: 20           # TR-DATA-09: 1:20
+  epochs: 2
   batch_size: 8
   grad_accum: 2
   lr: 3.0e-4
@@ -95,9 +122,9 @@ sft_scorer:
 # 4b ------------------------------------------------------------ SFT teacher explainer: JSON output
 sft_explainer:
   method: lora
-  max_rows: 4000            # of 7,600 gold cases: 250 steps (1,000 = 63 steps only learned the majority answer)
+  max_rows: 7600            # every training gold case
   val_rows: 400             # latest gold cases held out
-  eval_rows: 64             # generations scored for JSON validity / reason F1 / guard
+  eval_rows: 200            # generations scored for JSON validity / reason F1 / guard
   answer_budget: 128        # max answer tokens (train and generate)
   epochs: 1
   batch_size: 4
@@ -105,49 +132,60 @@ sft_explainer:
   lr: 2.0e-4
   gradient_checkpointing: true
 
-# 5 ------------------------------------------------------------- DPO on the explainer
+# 5 ------------------------------------------------------------- DPO on the explainer (LLD 5.4 step 8)
 dpo:
   method: lora
-  max_pairs: 300            # of 5,000 preference pairs
+  max_pairs: 4900           # every training preference pair
   eval_pairs: 100           # latest pairs held out
   epochs: 1
   batch_size: 2
-  grad_accum: 4
+  grad_accum: 8
   beta: 0.1
   rpo_alpha: 1.0            # + NLL on the chosen answer: stops easy pairs collapsing the policy (TRL rpo_alpha)
   lr: 1.0e-5
 
-# 6a ------------------------------------------------------------ distil scorer: teacher -> student
+# 6a ------------------------------------------------------------ distil scorer: teacher -> student (LLD 5.4 step 9)
 distill_scorer:
-  neg_per_pos: 8
+  neg_per_pos: 20
   seed_offset: 1            # different genuine rows than the teacher saw
-  epochs: 1
+  epochs: 2
   batch_size: 16
   grad_accum: 1
   lr: 5.0e-4
   alpha: 0.5                # weight on hard labels; (1 - alpha) on teacher soft targets
-  temperature: 2.0
+  temperature: 2.0          # LLD: T = 2
   gradient_checkpointing: true
-  lora: {r: 32, alpha: 64}
+  lora: {r: 128, alpha: 256}
 
 # 6b ------------------------------------------------------------ distil explainer: DPO teacher -> student
 distill_explainer:
   method: lora
-  max_rows: 1000            # gold-training prompts the teacher answers
+  max_rows: 4000            # gold-training prompts the teacher answers
   epochs: 1
   batch_size: 8
-  grad_accum: 2
+  grad_accum: 4
   lr: 3.0e-4
   gradient_checkpointing: true
-  lora: {r: 32, alpha: 64}
+  lora: {r: 64, alpha: 128}
 
-# 7 ------------------------------------------------------------- quantise (llm-compressor)
+# 7 ------------------------------------------------------------- quantise (llm-compressor, LLD 5.4 step 10)
 quantize:
-  calibration_samples: 64   # AWQ calibration conversations
-  awq_group_size: 64        # must divide the student's hidden size (SmolLM2-135M: 576)
+  calibration_samples: 512  # LLD: 512 calibration prompts from validation
+  awq_group_size: 128       # must divide the student's hidden size (Qwen2.5-1.5B: 1536 = 12 x 128)
+
+# 7b ------------------------------------------------------------ memorisation test (FR-ML-13)
+memorisation:
+  corpora: [investigator_notes, chargeback_narratives]  # CPT source kinds the prefixes come from
+  samples: 200              # prefixes per model (teacher explainer, explainer student)
+  prefix_tokens: 32
+  continuation_tokens: 32   # greedy continuation compared with the training corpus
+  min_run: 8                # FR-ML-13: >= 8 consecutive tokens of training text = a leak
+  max_doc_frequency: 1      # only n-grams found in at most this many documents count (not shared boilerplate)
+  max_leak_rate: 0.0        # leaking probes allowed per model; above it acceptance is NO-GO
+  batch_size: 8
 
 # 8 ------------------------------------------------------------- calibration + evaluation
-calibrate: {}
+calibrate: {}               # temperature / Platt vs isotonic, lower ECE wins; cut-offs 0.05 - 0.95 (FR-ML-12)
 
 # 9 ------------------------------------------------------------- acceptance on the holdout (GO / NO-GO)
 acceptance:
@@ -164,10 +202,10 @@ acceptance:
 #   ------------------------------------------------------------- registry (MLflow, outputs/mlruns)
 registry: {}
 
-# ---------------------------------------------------------------- online scoring API (argus_api, CRD 10 / LLD 4-6)
+# ---------------------------------------------------------------- online scoring API (CRD 10, LLD 4-6)
+# The service and admin bearer tokens are NOT here: ARGUS_SCORING_TOKEN / ARGUS_SCORING_ADMIN_TOKEN (.env) are
+# required and the services refuse to start without them.
 api:
-  token: demo-service-token       # Authorization: Bearer <token> (prod: mTLS + 15-min JWT)
-  admin_token: demo-admin-token   # admin API (prod: SSO + MFA)
   vllm_url: http://explainer:8000 # explainer service (docker compose --profile serve)
   deadline_ms: 250                # LLD 6.3 deadline.total_ms; X-Request-Deadline-Ms may lower it
   max_deadline_ms: 280
@@ -175,4 +213,7 @@ api:
   async_explain_timeout_s: 5      # FR-API-05: async explanations in the audit log within 5 s
   time_window_minutes: 15         # LLD 4.1: transaction_time within +-15 min of server time
   max_concurrent_scoring: 4       # admission control: more waiting than this and the deadline passes -> 503 (fail-open)
-  allow_forced_runs: false        # production: a run that forced the week-8 branch (demo) is never activated
+  feature_timeout_ms: 15          # LLD 6.3: Redis feature read budget; slower -> FEATURES_DEGRADED (request fields only)
+  scorer_batch_window_ms: 10      # item 56: vLLM scorer micro-batching window ...
+  scorer_max_batch: 64            # ... and batch size
+  scorer_timeout_ms: 200          # a vLLM scorer call slower than this -> 503 (fail-open, FR-API-01)

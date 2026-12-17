@@ -2,7 +2,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Cpu, Play, Power, Server, Thermometer, Zap } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
-import { api, errorMessage } from "@/shared/api/client";
+import { api, showError } from "@/shared/api/client";
 import { keys, useGpu, useJobs, useServices } from "@/shared/api/queries";
 import { axisStyle, baseOption, EChart } from "@/shared/charts/EChart";
 import { cn, fmt } from "@/shared/lib/utils";
@@ -13,7 +13,7 @@ function ServiceControl({ name, label, port, status, container }: { name?: "scor
   const act = useMutation({
     mutationFn: (action: "start" | "stop") => api.post(`/services/${name}/${action}`),
     onSuccess: (_, a) => { toast.success(`${label}: ${a} requested`); setTimeout(() => qc.invalidateQueries({ queryKey: keys.services }), 1500); },
-    onError: (e) => toast.error(errorMessage(e)),
+    onError: (e) => showError(e),
   });
   return (
     <Card className="p-5">

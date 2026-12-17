@@ -1,12 +1,14 @@
-"""Load the pre-serialised ARGUS files and turn them into tokenised datasets.
+"""Load the ARGUS training files and turn them into tokenised datasets.
 
-  scorer    training/sft/{train,validation} -> fraud_label + 8 reason codes (classification heads)
-  explainer training/gold/train -> JSON {reason_codes, explanation}
-  dpo       training/dpo/train -> chosen / rejected JSON answers
-  cpt       training/cpt/train -> raw domain text, packed into fixed blocks
+  scorer    training/sft/{train,validation,holdout} -> fraud_label + 8 reason codes (classification heads)
+  explainer gold rows (redacted by the `redact` stage) -> JSON {reason_codes, explanation}
+  dpo       preference pairs (redacted) -> chosen / rejected JSON answers
+  cpt       domain documents (redacted and de-duplicated) -> raw text, packed into fixed blocks
 
-Prompts arrive in fmt-v1 (CRD 8.2). fmt-v2 is derived from it exactly (verified against all 1,030 rows of
-training/format_comparison), so the pilot can compare both formats on the same rows (FR-FE-07).
+The labels and targets come from these files; every prompt is rebuilt by the `features` stage (event replay through
+argus_features, the same serialiser live scoring uses) and substituted by transaction id (context.Ctx).
+fmt-v2 is derived from fmt-v1 exactly (argus_features.serialise.to_format), so the pilot compares both formats on the
+same rows (FR-FE-07).
 """
 from __future__ import annotations
 
@@ -18,6 +20,8 @@ from pathlib import Path
 from datasets import Dataset
 from jinja2 import TemplateError
 
+from argus_features.serialise import NO_HISTORY, PROMPT_FORMATS, fit_prompt, to_format  # noqa: F401 (re-exported)
+
 REASON_CODES = [
     "R01_NEW_DEVICE", "R02_GEO_MISMATCH", "R03_ODD_HOUR", "R04_FAILED_ATTEMPTS",
     "R05_AMOUNT_SPIKE", "R06_NEW_ACCOUNT", "R07_VELOCITY", "R08_HIGH_RISK_MCC",
@@ -27,8 +31,6 @@ SYSTEM_PROMPT = (
     "You are ARGUS-LM, VKPayments' fraud analyst model. Read the transaction context and reply with JSON only: "
     '{"reason_codes": [...], "explanation": "..."}. Cite only facts present in the input.'
 )
-PROMPT_FORMATS = ("fmt-v1", "fmt-v2")
-NO_HISTORY = "none observed"  # the dataset's marker for an empty [HIST] block
 
 
 def read_jsonl_gz(folder: Path) -> list[dict]:
@@ -42,50 +44,14 @@ def read_jsonl_gz(folder: Path) -> list[dict]:
     return rows
 
 
-# ---------------------------------------------------------------- prompt formats and length
-
-def _history(line: str) -> list[str]:
-    body = line[len("[HIST] "):]
-    return [] if body == NO_HISTORY else body.split(" | ")
-
-
-def to_format(prompt_v1: str, fmt: str) -> str:
-    """fmt-v2 = fmt-v1 + a [SUMMARY] line (history count, distinct known cities) and history entries
-    without their city."""
-    if fmt not in PROMPT_FORMATS:
-        raise ValueError(f"unknown prompt format {fmt!r}; expected one of {PROMPT_FORMATS}")
-    if fmt == "fmt-v1":
-        return prompt_v1
-    out = []
-    for line in prompt_v1.split("\n"):
-        if not line.startswith("[HIST]"):
-            out.append(line)
-            continue
-        entries = _history(line)
-        cities = {e.rsplit(" ", 1)[1] for e in entries} - {"unk"}
-        out.append(f"[SUMMARY] hist_n={len(entries)} hist_cities={len(cities)}")
-        out.append("[HIST] " + (" | ".join(e.rsplit(" ", 1)[0] for e in entries) if entries else NO_HISTORY))
-    return "\n".join(out)
-
+# ---------------------------------------------------------------- prompt length
 
 def fit_prompts(tokenizer, prompts: list[str], max_tokens: int) -> list[str]:
-    """Drop the oldest [HIST] entries until each prompt fits (FR-FE-05). Entries are newest-first."""
+    """Drop the oldest [HIST] entries until each prompt fits (FR-FE-05); one batched tokenizer call for the common
+    case where it already fits."""
     lengths = [len(ids) for ids in tokenizer(prompts, add_special_tokens=False)["input_ids"]]
-    return [p if n <= max_tokens else _trim_history(tokenizer, p, max_tokens) for p, n in zip(prompts, lengths)]
-
-
-def _trim_history(tokenizer, prompt: str, max_tokens: int) -> str:
-    lines = prompt.split("\n")
-    idx = next((i for i, line in enumerate(lines) if line.startswith("[HIST]")), None)
-    if idx is None:
-        return prompt
-    entries = _history(lines[idx])
-    while entries:
-        entries.pop()
-        lines[idx] = "[HIST] " + (" | ".join(entries) if entries else NO_HISTORY)
-        if len(tokenizer("\n".join(lines), add_special_tokens=False)["input_ids"]) <= max_tokens:
-            break
-    return "\n".join(lines)
+    count = lambda text: len(tokenizer(text, add_special_tokens=False)["input_ids"])  # noqa: E731
+    return [p if n <= max_tokens else fit_prompt(p, count, max_tokens) for p, n in zip(prompts, lengths)]
 
 
 # ---------------------------------------------------------------- row selection
@@ -175,10 +141,12 @@ def encode_prompt_answer(tokenizer, prompt: str, answer: str, max_length: int) -
     return {"input_ids": input_ids, "attention_mask": [1] * len(input_ids), "labels": labels}
 
 
-def load_gold(data_dir: str, val_rows: int) -> tuple[list[dict], list[dict]]:
-    """Time-ordered: the latest `val_rows` gold transactions are held out for validation."""
-    rows = sorted(read_jsonl_gz(Path(data_dir) / "training" / "gold" / "train"), key=lambda r: r["transaction_id"])
-    return rows[:-val_rows], rows[-val_rows:]
+def split_latest(rows: list[dict], n_latest: int) -> tuple[list[dict], list[dict]]:
+    """Time-ordered (transaction ids are time-ordered): the latest `n_latest` rows are held out."""
+    rows = sorted(rows, key=lambda r: r["transaction_id"])
+    if n_latest <= 0:                       # rows[:-0] would be empty: nothing held out means everything is training
+        return rows, []
+    return rows[:-n_latest], rows[-n_latest:]
 
 
 def build_explainer_dataset(rows: list[dict], tokenizer, max_length: int, answer_key: str = "target") -> Dataset:
@@ -189,22 +157,31 @@ def build_explainer_dataset(rows: list[dict], tokenizer, max_length: int, answer
     return Dataset.from_list([encode_prompt_answer(tokenizer, r["prompt"], answer(r), max_length) for r in rows])
 
 
-def load_dpo(data_dir: str, eval_pairs: int) -> tuple[list[dict], list[dict]]:
-    """Time-ordered: the latest `eval_pairs` preference pairs are held out."""
-    rows = sorted(read_jsonl_gz(Path(data_dir) / "training" / "dpo" / "train"), key=lambda r: r["transaction_id"])
-    return rows[:-eval_pairs], rows[-eval_pairs:]
+def holdout_fraction(rows: list, fraction: float, seed: int) -> tuple[list, list]:
+    """(train, eval): a seeded random `fraction` of `rows` (at least 1 row when fraction > 0) held out for the
+    in-training evaluation that picks the best checkpoint (stages/common.py)."""
+    if not fraction or len(rows) < 2:
+        return list(rows), []
+    n_eval = min(len(rows) - 1, max(1, round(len(rows) * fraction)))
+    order = list(range(len(rows)))
+    random.Random(seed).shuffle(order)
+    held = set(order[:n_eval])
+    return [r for i, r in enumerate(rows) if i not in held], [r for i, r in enumerate(rows) if i in held]
 
 
 # ---------------------------------------------------------------- CPT
 
-def build_cpt_dataset(data_dir: str, tokenizer, max_docs: int, block_size: int, seed: int) -> tuple[Dataset, Dataset]:
-    """Concatenate documents (eos-separated) and cut into fixed blocks; last 5% of blocks for perplexity eval."""
-    docs = read_jsonl_gz(Path(data_dir) / "training" / "cpt" / "train")
+def build_cpt_dataset(docs: list[dict], tokenizer, max_docs: int, block_size: int, seed: int,
+                      eval_fraction: float = 0.05) -> tuple[Dataset, Dataset]:
+    """Concatenate documents (eos-separated) and cut into fixed blocks; the last `eval_fraction` of the blocks (at
+    least one) are held out for perplexity and the best-checkpoint evaluation."""
     docs = random.Random(seed).sample(docs, min(max_docs, len(docs)))
     ids = []
     for ids_doc in tokenizer([d["text"] for d in docs], add_special_tokens=False)["input_ids"]:
         ids += ids_doc + [tokenizer.eos_token_id]
     blocks = [ids[i : i + block_size] for i in range(0, len(ids) - block_size + 1, block_size)]
-    n_eval = max(1, len(blocks) // 20)
+    if len(blocks) < 2:
+        raise ValueError(f"{len(blocks)} CPT block(s) of {block_size} tokens: too little text (raise cpt.max_docs)")
+    n_eval = min(len(blocks) - 1, max(1, round(len(blocks) * (eval_fraction or 0.05))))
     to_ds = lambda bs: Dataset.from_dict({"input_ids": bs, "attention_mask": [[1] * block_size for _ in bs]})
     return to_ds(blocks[:-n_eval]), to_ds(blocks[-n_eval:])

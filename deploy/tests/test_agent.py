@@ -17,10 +17,10 @@ import ops_catalog as cat  # noqa: E402
 def repo(tmp_path):
     """A repository layout with two runs and two profiles."""
     (tmp_path / "deploy").mkdir()
-    for run in ("argus_prod_a100", "argus_demo_hybrid", "_scoring", "mlruns"):
+    for run in ("argus_prod_a100", "argus_smoke", "_scoring", "mlruns"):
         (tmp_path / "training" / "outputs" / run).mkdir(parents=True)
     (tmp_path / "training" / "configs").mkdir(parents=True)
-    for name in ("prod_a100", "local_demo"):
+    for name in ("prod_a100", "smoke"):
         (tmp_path / "training" / "configs" / f"{name}.yaml").write_text("run_name: x\n")
     return tmp_path
 
@@ -31,7 +31,8 @@ def real_actions():
 
 # ------------------------------------------------------------------ catalogue
 def test_every_action_of_the_catalogue_is_well_formed():
-    known_types = {"run", "runs", "profile", "vm_profile", "serving_config", "int", "bool", "services", "choice"}
+    known_types = {"run", "runs", "run_name", "profile", "vm_profile", "serving_config", "int", "bool", "services",
+                   "choice"}
     for name, a in real_actions().items():
         assert a["label"] and a["group"] and a["description"], name
         assert a.get("approval") in (None, "production"), name
@@ -65,22 +66,30 @@ def test_validation_rejects_anything_the_catalogue_does_not_allow(repo):
         cat.validate(actions, "loadtest", {"run": "argus_prod_a100", "config": "../../etc/passwd", "rps": 5, "duration": 30}, repo)
     with pytest.raises(cat.ActionError):
         cat.validate(actions, "check", {"full": "yes"}, repo)  # a bool must be a bool
-    with pytest.raises(cat.ActionError):
-        cat.validate(actions, "pipeline", {"profile": "nope"}, repo)
-    assert cat.validate(actions, "pipeline", {"profile": "prod"}, repo)["profile"] == "prod"
-    assert cat.validate(actions, "pipeline", {"profile": "local_demo"}, repo)["skip_train"] is False
+    for bad in ("nope", "prod_a100", "smoke; id"):       # Hyperstack trains prod or smoke, nothing else
+        with pytest.raises(cat.ActionError):
+            cat.validate(actions, "pipeline", {"profile": bad}, repo)
+    assert cat.validate(actions, "pipeline", {"profile": "prod"}, repo) == {"profile": "prod", "keep_vm": False}
+    # a run that exists only on the training VM / in S3: a valid name is enough, never a path or a reserved name
+    assert cat.validate(actions, "hs_download", {"run": "argus_202612"}, repo)["run"] == "argus_202612"
+    assert cat.validate(actions, "aws_serve", {"run": "argus_202612"}, repo)["run"] == "argus_202612"
+    for bad in ("../x", "_scoring", "mlruns", "Bad", "a b"):
+        with pytest.raises(cat.ActionError):
+            cat.validate(actions, "aws_serve", {"run": bad}, repo)
+    assert actions["aws_serve"]["approval"] == "production"
 
 
 def test_commands_are_rendered_the_same_way_the_ui_shows_them(repo):
     actions = real_actions()
-    p = cat.validate(actions, "pipeline", {"profile": "prod", "skip_train": True}, repo)
+    p = cat.validate(actions, "pipeline", {"profile": "prod"}, repo)
     argv, env = cat.render(actions, "pipeline", p, "linux")
-    assert argv == ["bash", "deploy/hyperstack/pipeline.sh"]
-    assert env == {"PROFILE": "prod", "SKIP_TRAIN": "1", "ARGUS_PIPELINE_INSIDE": "1"}  # empty SERVE_RUN not set
-    assert cat.preview(argv, env, "linux") == "PROFILE=prod SKIP_TRAIN=1 ARGUS_PIPELINE_INSIDE=1 bash deploy/hyperstack/pipeline.sh"
-    with pytest.raises(cat.ActionError, match="Linux GPU VM only"):
-        cat.render(actions, "pipeline", p, "windows")
+    assert argv == ["python3", "deploy/hyperstack/hs.py", "pipeline", "--profile", "prod"] and env == {}
+    assert cat.preview(argv, env, "linux") == "python3 deploy/hyperstack/hs.py pipeline --profile prod"
+    p = cat.validate(actions, "pipeline", {"profile": "smoke", "keep_vm": True}, repo)
+    argv, _ = cat.render(actions, "pipeline", p, "windows")   # Hyperstack runs from the laptop too (API + SSH)
+    assert argv == ["python", "deploy/hyperstack/hs.py", "pipeline", "--profile", "smoke", "--keep-vm"]
 
+    assert cat.validate(actions, "apply", {"services": ["vllm-scorer", "redis"]}, repo)["services"] == ["vllm-scorer", "redis"]
     p = cat.validate(actions, "apply", {"services": ["scoring", "platform", "scoring"]}, repo)
     assert p["services"] == ["scoring", "platform"]  # de-duplicated, order kept
     argv, _ = cat.render(actions, "apply", p, "windows")
@@ -88,7 +97,12 @@ def test_commands_are_rendered_the_same_way_the_ui_shows_them(repo):
     assert cat.preview(argv, {}, "windows") == ".\\argus.ps1 apply scoring platform"
 
     p = cat.validate(actions, "check", {}, repo)
-    assert cat.render(actions, "check", p, "linux")[0] == ["bash", "deploy/hyperstack/check.sh"]  # no --full
+    assert cat.render(actions, "check", p, "linux")[0] == ["bash", "deploy/compose/check.sh"]  # no --full
+    p = cat.validate(actions, "hs_check", {"full": True}, repo)
+    assert cat.render(actions, "hs_check", p, "linux")[0] == ["python3", "deploy/hyperstack/hs.py", "check", "--full"]
+    p = cat.validate(actions, "scenarios", {"config": "configs/prod_a100.yaml"}, repo)
+    argv = cat.render(actions, "scenarios", p, "linux")[0]
+    assert argv[-4:] == ["--config", "configs/prod_a100.yaml", "--url", "http://localhost:8080"] and "--run" not in argv
     p = cat.validate(actions, "prefetch", {"profile": "prod_a100"}, repo)
     assert "configs/prod_a100.yaml" in cat.render(actions, "prefetch", p, "linux")[0]
 
@@ -128,7 +142,7 @@ def test_the_agent_runs_the_queue_in_order_and_reports_each_result(repo):
     a = queue(ops, "000000000001aaaa", "hello", {"run": "argus_prod_a100"}, "2026-01-01T00:00:01Z")
     b = queue(ops, "000000000002bbbb", "fail", {}, "2026-01-01T00:00:02Z")
     c = queue(ops, "000000000003cccc", "hello", {"run": "../etc"}, "2026-01-01T00:00:03Z")   # refused by the agent
-    d = queue(ops, "000000000004dddd", "hello", {"run": "argus_demo_hybrid"}, "2026-01-01T00:00:04Z")
+    d = queue(ops, "000000000004dddd", "hello", {"run": "argus_smoke"}, "2026-01-01T00:00:04Z")
     d.with_suffix(".cancel").write_text("x")                                                    # cancelled before it ran
     ag = agent_mod.Agent(ops, repo)
     while item := ag.next_queued():

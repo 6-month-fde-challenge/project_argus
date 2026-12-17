@@ -4,65 +4,97 @@
     "the platform validates parameters and shows the command). Nothing else can be run through the UI.",
     "Tokens: \"{p}\" = the value of param p (token dropped when empty); \"{p?TEXT}\" = TEXT when p is true;",
     "\"{p*}\" = one token per item of list p; \"x{p}y\" = p inside a token. A command starting with \"argus.ps1\" runs",
-    "through Windows PowerShell. approval: \"production\" = two named people and a reason while the API runs in",
-    "production mode. timeout_min: null = no limit (long jobs)."
+    "through Windows PowerShell. approval: \"production\" = two named people and a reason while the API runs the",
+    "production setup. timeout_min: null = no limit (long jobs). Hyperstack actions run on this machine and drive the",
+    "training VM through the Hyperstack API and SSH (deploy/hyperstack/hs.py)."
   ],
   "actions": {
     "serve": {
       "label": "Serve a run", "group": "Serving", "approval": "production", "timeout_min": 30,
-      "description": "Starts the UI stack, the Fraud Model API and the vLLM explainer with this run (scoring only when the run has no AWQ explainer).",
+      "description": "Starts the UI stack, the Fraud Model API and the vLLM explainer on this machine with this run (scoring only when the run has no AWQ explainer). On AWS the GPU host serves instead.",
       "params": {"run": {"type": "run", "required": true, "label": "run"}},
-      "linux": ["bash", "deploy/hyperstack/serve.sh", "{run}"],
+      "linux": ["bash", "deploy/compose/serve.sh", "{run}"],
       "windows": ["argus.ps1", "serve", "{run}"]
     },
     "unserve": {
       "label": "Stop serving", "group": "Serving", "approval": "production", "timeout_min": 10,
-      "description": "Stops the Fraud Model API and vLLM (frees the GPU for training). Live traffic falls back to the fail-open rule.",
+      "description": "Stops the Fraud Model API and vLLM on this machine (frees the GPU for training).",
       "params": {},
-      "linux": ["bash", "deploy/hyperstack/serve.sh", "stop"],
+      "linux": ["bash", "deploy/compose/serve.sh", "stop"],
       "windows": ["argus.ps1", "unserve"]
     },
     "apply": {
       "label": "Apply settings", "group": "Serving", "approval": null, "timeout_min": 20,
       "description": "Recreates services so they pick up changed settings (.env). Serving and stream services only if they run now.",
       "params": {"services": {"type": "services", "required": true, "label": "services",
-                              "options": ["frontend", "platform", "mlflow", "scoring", "explainer", "stream", "kinesis"]}},
-      "linux": ["bash", "deploy/hyperstack/apply.sh", "{services*}"],
+                              "options": ["frontend", "platform", "mlflow", "scoring", "vllm-scorer", "explainer", "redis", "stream", "floci"]}},
+      "linux": ["bash", "deploy/compose/apply.sh", "{services*}"],
       "windows": ["argus.ps1", "apply", "{services*}"]
     },
     "pipeline": {
-      "label": "Run the whole pipeline", "group": "Pipeline", "approval": "production", "timeout_min": null,
-      "description": "setup -> health check -> train the profile's runs -> reports -> serve -> API scenarios + load test -> aws.env (deploy/hyperstack/pipeline.sh).",
+      "label": "Train on Hyperstack (whole run)", "group": "Hyperstack", "approval": null, "timeout_min": null,
+      "description": "Creates the training VM (Hyperstack API), copies the code and the training settings, sets it up, trains the profile, uploads the bundle to the AWS hand-over (when set), downloads a laptop copy and deletes the VM (deploy/hyperstack/hs.py pipeline).",
       "params": {"profile": {"type": "vm_profile", "required": true, "label": "profile"},
-                 "skip_train": {"type": "bool", "label": "skip training (models already trained)"},
-                 "serve_run": {"type": "run", "label": "serve another run (optional)"}},
-      "env": {"PROFILE": "{profile}", "SKIP_TRAIN": "{skip_train?1}", "SERVE_RUN": "{serve_run}", "ARGUS_PIPELINE_INSIDE": "1"},
-      "linux": ["bash", "deploy/hyperstack/pipeline.sh"],
-      "windows": null
+                 "keep_vm": {"type": "bool", "label": "keep the VM afterwards"}},
+      "linux": ["python3", "deploy/hyperstack/hs.py", "pipeline", "--profile", "{profile}", "{keep_vm?--keep-vm}"],
+      "windows": ["python", "deploy/hyperstack/hs.py", "pipeline", "--profile", "{profile}", "{keep_vm?--keep-vm}"]
     },
-    "setup": {
-      "label": "Set up / update the VM", "group": "Pipeline", "approval": null, "timeout_min": null,
-      "description": "deploy/hyperstack/setup_vm.sh: Docker + NVIDIA toolkit (if missing), .env secrets, images, data and the profile's models. Safe to re-run.",
-      "params": {"profile": {"type": "vm_profile", "required": true, "label": "profile"}},
-      "env": {"PROFILE": "{profile}"},
-      "linux": ["bash", "deploy/hyperstack/setup_vm.sh"],
-      "windows": null
+    "hs_status": {
+      "label": "Training VM status", "group": "Hyperstack", "approval": null, "timeout_min": 5,
+      "description": "The Hyperstack training VM this machine created: status, IP, flavour and hours up (it bills until deleted).",
+      "params": {},
+      "linux": ["python3", "deploy/hyperstack/hs.py", "status"],
+      "windows": ["python", "deploy/hyperstack/hs.py", "status"]
+    },
+    "hs_check": {
+      "label": "Training VM health check", "group": "Hyperstack", "approval": null, "timeout_min": 45,
+      "description": "deploy/hyperstack/check.sh on the VM: GPU, disk, Docker, .env, data, image, runs (full: a GPU forward pass in the training image, model access, the training tests).",
+      "params": {"full": {"type": "bool", "label": "full check"}},
+      "linux": ["python3", "deploy/hyperstack/hs.py", "check", "{full?--full}"],
+      "windows": ["python", "deploy/hyperstack/hs.py", "check", "{full?--full}"]
+    },
+    "hs_download": {
+      "label": "Download a run from the VM", "group": "Hyperstack", "approval": null, "timeout_min": 120,
+      "description": "The run's bundle (models, calibrators, reports; no checkpoints) from the training VM to training/outputs/<run> here, every file checked against bundle.json.",
+      "params": {"run": {"type": "run_name", "required": true, "label": "run on the VM"}},
+      "linux": ["python3", "deploy/hyperstack/hs.py", "download", "{run}"],
+      "windows": ["python", "deploy/hyperstack/hs.py", "download", "{run}"]
+    },
+    "hs_upload": {
+      "label": "Upload a run from the VM to AWS", "group": "Hyperstack", "approval": null, "timeout_min": 120,
+      "description": "Upload-only: the run's bundle from the training VM to the AWS hand-over (s3://<model bucket>/handover/<run>/); the registrar registers it in MLflow.",
+      "params": {"run": {"type": "run_name", "required": true, "label": "run on the VM"}},
+      "linux": ["python3", "deploy/hyperstack/hs.py", "upload", "{run}"],
+      "windows": ["python", "deploy/hyperstack/hs.py", "upload", "{run}"]
+    },
+    "handover": {
+      "label": "Hand a laptop copy over to AWS", "group": "Hyperstack", "approval": null, "timeout_min": 120,
+      "description": "This machine's copy of a run -> the AWS hand-over (no VM, no retraining): e.g. after a full destroy and a new deploy.",
+      "params": {"run": {"type": "run", "required": true, "label": "run"}},
+      "linux": ["python3", "deploy/hyperstack/hs.py", "handover", "{run}"],
+      "windows": ["python", "deploy/hyperstack/hs.py", "handover", "{run}"]
+    },
+    "hs_delete": {
+      "label": "Delete the training VM", "group": "Hyperstack", "approval": null, "timeout_min": 10,
+      "description": "Deletes the training VM this machine created: billing stops; everything on it is lost (download or upload a run first).",
+      "params": {},
+      "linux": ["python3", "deploy/hyperstack/hs.py", "delete", "-y"],
+      "windows": ["python", "deploy/hyperstack/hs.py", "delete", "-y"]
     },
     "check": {
       "label": "Health check", "group": "Health", "approval": null, "timeout_min": 45,
-      "description": "deploy/hyperstack/check.sh: GPU, disk, Docker, .env, data, images, runs and services (full: also CUDA in the image, model access and the test suites).",
+      "description": "This machine: GPU, disk, Docker, .env, data, images, runs and services (Linux full: also CUDA in the image, model access and the test suites).",
       "params": {"full": {"type": "bool", "label": "full check"}},
-      "linux": ["bash", "deploy/hyperstack/check.sh", "{full?--full}"],
+      "linux": ["bash", "deploy/compose/check.sh", "{full?--full}"],
       "windows": ["argus.ps1", "status"]
     },
-    "demo": {
+    "scenarios": {
       "label": "API scenarios (CRD 10 / LLD 6)", "group": "Health", "approval": null, "timeout_min": 20,
-      "description": "Replays the CRD / LLD scenarios against the running Fraud Model API; results in training/outputs/<run>/api/demo_results.json.",
-      "params": {"run": {"type": "run", "required": true, "label": "active run"},
-                 "config": {"type": "serving_config", "required": true, "label": "serving profile"}},
-      "linux": ["docker", "compose", "--profile", "serve", "exec", "-T", "scoring", "python", "-m", "argus_api.demo",
-                "--config", "{config}", "--run", "{run}", "--url", "http://localhost:8080"],
-      "windows": ["argus.ps1", "demo"]
+      "description": "Checks the running Fraud Model API against the CRD / LLD scenarios, each with its expected outcome (stamped with the current time); fails on any mismatch. Results in training/outputs/_scoring/scenarios/.",
+      "params": {"config": {"type": "serving_config", "required": true, "label": "serving profile"}},
+      "linux": ["docker", "compose", "--profile", "serve", "exec", "-T", "scoring", "python", "-m", "argus_api.scenarios",
+                "--config", "{config}", "--url", "http://localhost:8080"],
+      "windows": ["argus.ps1", "scenarios"]
     },
     "loadtest": {
       "label": "Load test (OBJ-10)", "group": "Health", "approval": "production", "timeout_min": 30,
@@ -73,29 +105,64 @@
                  "duration": {"type": "int", "required": true, "min": 5, "max": 600, "default": 30, "label": "seconds"}},
       "linux": ["docker", "compose", "--profile", "serve", "exec", "-T", "scoring", "python", "-m", "argus_api.loadtest",
                 "--config", "{config}", "--run", "{run}", "--url", "http://localhost:8080", "--rps", "{rps}",
-                "--duration", "{duration}", "--fresh-time"],
+                "--duration", "{duration}"],
       "windows": ["argus.ps1", "loadtest", "{rps}", "{duration}"]
     },
     "stream_start": {
       "label": "Start the local stream", "group": "Stream", "approval": null, "timeout_min": 10,
-      "description": "Kinesis emulator + stream scorer on this machine (the Live stream page). On AWS the stream runs on Fargate.",
+      "description": "AWS emulator (Floci: Kinesis) + stream scorer on this machine (the Live stream page). On AWS the stream runs on Fargate.",
       "params": {},
-      "linux": ["docker", "compose", "--profile", "stream", "up", "-d", "kinesis", "stream"],
+      "linux": ["docker", "compose", "--profile", "stream", "up", "-d", "floci", "stream"],
       "windows": ["argus.ps1", "stream"]
     },
     "stream_stop": {
       "label": "Stop the local stream", "group": "Stream", "approval": null, "timeout_min": 10,
-      "description": "Stops the local Kinesis emulator and stream scorer.",
+      "description": "Stops the local AWS emulator (Floci) and stream scorer.",
       "params": {},
-      "linux": ["docker", "compose", "--profile", "stream", "stop", "stream", "kinesis"],
+      "linux": ["docker", "compose", "--profile", "stream", "stop", "stream", "floci"],
       "windows": ["argus.ps1", "stream", "stop"]
     },
     "aws_local": {
       "label": "Rehearse the AWS stack locally", "group": "Stream", "approval": null, "timeout_min": 30,
-      "description": "Applies the real Terraform stack to an AWS emulator (Moto, no account), runs the stream task from its task definition, pushes traffic and checks the result (deploy/local/rehearse.py). 'down' removes it.",
+      "description": "Applies the real Terraform stack to an AWS emulator (Floci, no account), runs the stream task from its task definition, pushes traffic and checks the result (deploy/local/rehearse.py). 'down' removes it.",
       "params": {"command": {"type": "choice", "required": true, "label": "command", "options": ["up", "verify", "down"], "default": "up"}},
       "linux": ["python3", "deploy/local/rehearse.py", "{command}"],
       "windows": ["argus.ps1", "aws-local", "{command}"]
+    },
+    "local_clean": {
+      "label": "Clean up local AWS testing", "group": "Stream", "approval": null, "timeout_min": 15,
+      "description": "Removes everything local AWS testing left on this machine: the rehearsal, the test emulator, the containers they started, their volumes, the cached emulator images (about 2 GB, downloaded again by the next test run), the test images, the Terraform provider cache and the unused build cache (deploy/local/test_floci.py clean).",
+      "params": {},
+      "linux": ["python3", "deploy/local/test_floci.py", "clean"],
+      "windows": ["argus.ps1", "clean"]
+    },
+    "aws_status": {
+      "label": "AWS status", "group": "AWS", "approval": null, "timeout_min": 10,
+      "description": "The AWS stack: URLs, ECS services, GPU host, active run and the alarms firing (deploy/ops.py status).",
+      "params": {},
+      "linux": ["python3", "deploy/ops.py", "status"],
+      "windows": ["python", "deploy/ops.py", "status"]
+    },
+    "aws_serve": {
+      "label": "Serve a run on AWS", "group": "AWS", "approval": "production", "timeout_min": 30,
+      "description": "Makes a registered run (s3://<model bucket>/models/<run>/) the GPU host's active run and waits for the Fraud Model API. Refuses test runs and rejected runs.",
+      "params": {"run": {"type": "run_name", "required": true, "label": "registered run"}},
+      "linux": ["python3", "deploy/ops.py", "serve", "{run}"],
+      "windows": ["python", "deploy/ops.py", "serve", "{run}"]
+    },
+    "aws_secrets": {
+      "label": "Training secrets to AWS", "group": "AWS", "approval": null, "timeout_min": 5,
+      "description": "Copies the training settings of .env (Supabase, HF token, Hyperstack key, SSH public key) and the hand-over key to Secrets Manager, for scheduled training VMs. Values are never shown.",
+      "params": {},
+      "linux": ["python3", "deploy/ops.py", "secrets"],
+      "windows": ["python", "deploy/ops.py", "secrets"]
+    },
+    "aws_handover_env": {
+      "label": "Hand-over key into .env", "group": "AWS", "approval": null, "timeout_min": 5,
+      "description": "Writes ARGUS_MODEL_BUCKET, ARGUS_HANDOVER_KEY_ID / _SECRET and AWS_REGION into .env: Train on Hyperstack then uploads each finished run to AWS.",
+      "params": {},
+      "linux": ["python3", "deploy/ops.py", "handover-env", "--write"],
+      "windows": ["python", "deploy/ops.py", "handover-env", "--write"]
     },
     "sync_data": {
       "label": "Sync the dataset", "group": "Data and models", "approval": null, "timeout_min": 60,

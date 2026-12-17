@@ -11,10 +11,10 @@ from app.infra.profiles_repo import ProfileRepository
 
 def test_profile_extends_and_overrides(tree):
     repo = ProfileRepository(tree["configs"])
-    cfg = repo.resolve("smoke", ["pilot.lr=0.001", "gate.mode=llm", "new.section.key=7"])
+    cfg = repo.resolve("smoke", ["pilot.lr=0.001", "gate.min_uplift=0.05", "new.section.key=7"])
     assert cfg["run_name"] == "smoke" and cfg["pilot"]["max_steps"] == 3          # child wins
-    assert cfg["pilot"]["lr"] == 0.001 and cfg["gate"]["min_uplift"] == 0.03      # deep merge + override
-    assert cfg["gate"]["mode"] == "llm" and cfg["new"]["section"]["key"] == 7     # typed YAML values, new paths
+    assert cfg["pilot"]["lr"] == 0.001 and cfg["pilot"]["max_steps"] == 3          # deep merge + override
+    assert cfg["gate"]["min_uplift"] == 0.05 and cfg["new"]["section"]["key"] == 7  # typed YAML values, new paths
 
 
 @pytest.mark.parametrize("override", ["no_equals", "=5", "max_length.sub=1"])
@@ -38,19 +38,19 @@ def test_profile_summary_reads_first_comment(tree):
 
 def test_command_contains_every_choice(container):
     req = JobRequest(profile="smoke", run_name="r1", overrides=["pilot.lr=0.001"], stages=["pilot", "gate"],
-                     reuse_from="demo_run", skip_data_sync=True)
+                     skip_data_sync=True)
     cmd = JobService(container).build_command(req, "r1")
     assert cmd[:5] == ["python", "-m", "argus_ft.pipeline", "--config", "configs/smoke.yaml"]
-    for part in ("run_name=r1", "pilot.lr=0.001", "reuse_from=demo_run", "pilot,gate", "--no-sync"):
+    for part in ("run_name=r1", "pilot.lr=0.001", "pilot,gate", "--no-sync"):
         assert part in cmd
 
 
 @pytest.mark.parametrize("req,error", [
     (dict(profile="smoke", run_name="Bad Name!"), BadRequest),
     (dict(profile="smoke", run_name="ok_run", stages=["not_a_stage"]), BadRequest),
-    (dict(profile="smoke", run_name="ok_run", reuse_from="ghost"), BadRequest),
-    (dict(profile="smoke", run_name="ok_run", reuse_from="ok_run"), BadRequest),
-    (dict(profile="smoke", run_name="demo_run"), Conflict),            # exists, no stages, no allow_existing
+    (dict(profile="smoke", run_name="ok_run", overrides=["gate.mode=llm"]), BadRequest),     # removed setting
+    (dict(profile="smoke", run_name="ok_run", overrides=["reuse_from=sample_run"]), BadRequest),
+    (dict(profile="smoke", run_name="sample_run"), Conflict),            # exists, no stages, no allow_existing
     (dict(profile="nope", run_name="ok_run"), NotFound),
 ])
 def test_validation_errors(container, req, error):
@@ -60,8 +60,8 @@ def test_validation_errors(container, req, error):
 
 def test_existing_run_allowed_for_stage_reruns_or_explicitly(container):
     svc = JobService(container)
-    assert svc.validate(JobRequest(profile="smoke", run_name="demo_run", stages=["gate"]))[0] == "demo_run"
-    assert svc.validate(JobRequest(profile="smoke", run_name="demo_run", allow_existing=True))[0] == "demo_run"
+    assert svc.validate(JobRequest(profile="smoke", run_name="sample_run", stages=["gate"]))[0] == "sample_run"
+    assert svc.validate(JobRequest(profile="smoke", run_name="sample_run", allow_existing=True))[0] == "sample_run"
 
 
 def test_duplicate_active_job_is_a_conflict(container):

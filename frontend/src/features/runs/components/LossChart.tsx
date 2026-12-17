@@ -4,9 +4,14 @@ import { axisStyle, baseOption, EChart, PALETTE } from "@/shared/charts/EChart";
 import { stageLabel } from "@/shared/lib/stages";
 import { EmptyState } from "@/shared/ui/core";
 
-/** Training loss (and learning rate) for one or more stages; updates in place as live points arrive. */
-export function LossChart({ series, stages, height = 300, showLr = true }: {
+/** A training stage's best-checkpoint summary (report.json stages.<stage>.checkpoints). */
+export interface Checkpoints { evaluations?: [number, number][]; best_step?: number | null; stopped_at?: number | null; restored_best?: boolean }
+
+/** Training loss (and learning rate) for one or more stages; updates in place as live points arrive. With one stage
+ * and its `checkpoints`, the held-out evaluation loss, the best checkpoint kept and an early stop are marked. */
+export function LossChart({ series, stages, height = 300, showLr = true, checkpoints = {} }: {
   series: Record<string, LossPoint[]>; stages: string[]; height?: number; showLr?: boolean;
+  checkpoints?: Record<string, Checkpoints | undefined>;
 }) {
   const option = useMemo(() => {
     const visible = stages.filter((s) => series[s]?.length);
@@ -21,6 +26,16 @@ export function LossChart({ series, stages, height = 300, showLr = true }: {
       lineStyle: { width: 1.2, type: "dashed" }, color: "#8a96ad",
       data: series[visible[0]].filter((p) => p.learning_rate != null).map((p) => [p.step, p.learning_rate]),
     }] : [];
+    const ck = visible.length === 1 ? checkpoints[visible[0]] : undefined;
+    const marks = [
+      ...(ck?.best_step != null ? [{ xAxis: ck.best_step, name: ck.restored_best ? "best (kept)" : "best", lineStyle: { color: "#34d399" } }] : []),
+      ...(ck?.stopped_at != null ? [{ xAxis: ck.stopped_at, name: "stopped early", lineStyle: { color: "#fbbf24" } }] : []),
+    ];
+    const evalSeries = ck?.evaluations?.length ? [{
+      name: "held-out loss", type: "line", showSymbol: true, symbolSize: 6, yAxisIndex: 0, color: "#f472b6",
+      lineStyle: { width: 1.5 }, data: ck.evaluations,
+      markLine: marks.length ? { symbol: "none", label: { formatter: "{b}", color: "#e6ebf5", fontSize: 10 }, lineStyle: { type: "dashed", width: 1.4 }, data: marks } : undefined,
+    }] : [];
     return {
       ...baseOption(),
       grid: { left: 52, right: lrSeries.length ? 64 : 20, top: 34, bottom: 40 },
@@ -31,9 +46,9 @@ export function LossChart({ series, stages, height = 300, showLr = true }: {
           axisLabel: { ...axisStyle.axisLabel, formatter: (v: number) => v.toExponential(0) } }] : []),
       ],
       dataZoom: [{ type: "inside" }],
-      series: [...lossSeries, ...lrSeries],
+      series: [...lossSeries, ...evalSeries, ...lrSeries],
     };
-  }, [series, stages, showLr]);
+  }, [series, stages, showLr, checkpoints]);
 
   if (!stages.some((s) => series[s]?.length)) {
     return <EmptyState title="No training steps yet" hint="Loss curves appear here as soon as a training stage logs its first steps." />;

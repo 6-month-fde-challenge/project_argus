@@ -1,13 +1,14 @@
 """ARGUS operations agent: runs on the host what the UI's Operations / Settings pages ask for.
 
-The platform runs in a container and cannot run the host's scripts (deploy/hyperstack/*.sh need the host's Docker,
-tmux, sudo, GPU). So it writes a request file; this agent, on the host, re-validates it against the same catalogue
+The platform runs in a container and cannot run the host's commands (deploy/compose/*.sh and argus.ps1 need the host's
+Docker and GPU; deploy/hyperstack/hs.py needs the host's SSH key and Hyperstack API key). So it writes a request
+file; this agent, on the host, re-validates it against the same catalogue
 (deploy/ops_actions.json + deploy/ops_catalog.py), runs exactly that command, and writes its log and result back.
 Only the catalogue's actions can run, with checked parameters, without a shell. Every action stays runnable by hand:
 the UI shows the command.
 
-    python3 deploy/agent.py            run (GPU VM: the systemd service argus-agent that setup_vm.sh installs;
-                                       Windows: .\\argus.ps1 agent)
+    python3 deploy/agent.py            run (Windows: .\\argus.ps1 agent; Linux: python3 deploy/agent.py, or a systemd
+                                       service of your own)
     python3 deploy/agent.py --status   is it running, and what is it doing
 
 Files (training/outputs/_platform/ops/, shared with the platform):

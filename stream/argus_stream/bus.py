@@ -6,7 +6,7 @@ by a lock and swapped atomically on flush; nothing produced during a flush is lo
     KinesisProducer  buffered PutRecords; records Kinesis throttles are retried with back-off
     ShardReader      GetRecords over every shard of a stream, follows resharding, reports lag (MillisBehindLatest)
 
-Env: AWS_REGION; KINESIS_ENDPOINT only for a local emulator (docker compose: moto); KINESIS_CREATE=1 creates missing
+Env: AWS_REGION; KINESIS_ENDPOINT only for a local emulator (docker compose: Floci); KINESIS_CREATE=1 creates missing
 streams (local only - on AWS Terraform owns the streams and the task role may not create them).
 """
 from __future__ import annotations

@@ -3,7 +3,7 @@ import { CheckCircle2, FilePlus2, FileSliders, Save, Trash2, TriangleAlert } fro
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router";
 import { toast } from "sonner";
-import { api, errorMessage } from "@/shared/api/client";
+import { api, errorMessage, showError } from "@/shared/api/client";
 import { keys } from "@/shared/api/queries";
 import type { ProfileDetail, ProfileSummary } from "@/shared/api/types";
 import { cn } from "@/shared/lib/utils";
@@ -15,8 +15,7 @@ function ProfileBadges({ p }: { p: ProfileSummary }) {
   return (
     <div className="flex flex-wrap gap-1">
       {p.error && <Badge tone="bad">broken</Badge>}
-      {p.gate_mode && p.gate_mode !== "auto" ? <Badge tone="warn">demo · gate {p.gate_mode}</Badge> : p.gate_mode && <Badge tone="ok">measured gate</Badge>}
-      {p.serving_mode === "production" ? <Badge tone="ok">serves production</Badge> : p.serving_mode && <Badge>serves demo runs</Badge>}
+      {p.test_run ? <Badge tone="warn">test profile · never served live</Badge> : !p.error && <Badge tone="ok">production sizes</Badge>}
       {p.built_in && <Badge>shipped</Badge>}
     </div>
   );
@@ -32,7 +31,7 @@ function NewProfileDialog({ profiles, onClose, onCreated }: { profiles: ProfileS
       reason: "created on the Profiles page",
     }),
     onSuccess: () => { toast.success(`Profile ${name} created`); onCreated(name); onClose(); },
-    onError: (e) => toast.error(errorMessage(e)),
+    onError: (e) => showError(e),
   });
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()} title="New profile" description="A new training/configs/<name>.yaml that extends another profile and overrides only what differs.">
@@ -69,7 +68,7 @@ function Editor({ name, onDeleted }: { name: string; onDeleted: () => void }) {
   const remove = useMutation({
     mutationFn: () => api.del(`/profiles/${name}`),
     onSuccess: () => { toast.success(`Deleted ${name}`); qc.invalidateQueries({ queryKey: keys.profiles }); onDeleted(); },
-    onError: (e) => toast.error(errorMessage(e)),
+    onError: (e) => showError(e),
   });
   if (error) return <ErrorState error={error} />;
   if (!data) return <Skeleton className="h-96" />;

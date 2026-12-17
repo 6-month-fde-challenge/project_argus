@@ -1,0 +1,104 @@
+#!/bin/bash
+# GPU serving host boot script (cloud-init, first boot only). Installs the compose file, the refresh script and the
+# systemd units; the services themselves start from argus-serving.service (and again on every reboot).
+set -euxo pipefail
+mkdir -p /opt/argus/bin /opt/argus/outputs /opt/argus/data
+
+cat > /opt/argus/docker-compose.yml <<'ARGUS_COMPOSE_EOF'
+${compose}
+ARGUS_COMPOSE_EOF
+
+cat > /opt/argus/bin/refresh.sh <<'ARGUS_REFRESH_EOF'
+${refresh}
+ARGUS_REFRESH_EOF
+chmod 0755 /opt/argus/bin/refresh.sh
+
+cat > /opt/argus/bin/drift.sh <<'ARGUS_DRIFT_EOF'
+#!/bin/bash
+# MLOPS-02: the daily drift (PSI) report of the served model; publishes DriftPSIMax / DriftPSI to CloudWatch.
+cd /opt/argus || exit 1
+if ! docker compose -f docker-compose.yml --env-file .env ps --status running --services 2>/dev/null | grep -qx scoring; then
+  echo "scoring is not running: no drift report today"; exit 0
+fi
+exec docker compose -f docker-compose.yml --env-file .env exec -T scoring python -m argus_api.drift --publish
+ARGUS_DRIFT_EOF
+chmod 0755 /opt/argus/bin/drift.sh
+
+# Docker + the compose plugin + the NVIDIA runtime (the Deep Learning AMI has Docker and the toolkit; make sure)
+systemctl enable --now docker
+if ! docker compose version >/dev/null 2>&1; then
+  mkdir -p /usr/local/lib/docker/cli-plugins
+  curl -fsSL -o /usr/local/lib/docker/cli-plugins/docker-compose \
+    "https://github.com/docker/compose/releases/download/v2.39.4/docker-compose-linux-x86_64"
+  chmod 0755 /usr/local/lib/docker/cli-plugins/docker-compose
+fi
+if command -v nvidia-ctk >/dev/null 2>&1; then
+  nvidia-ctk runtime configure --runtime=docker && systemctl restart docker
+fi
+command -v aws >/dev/null 2>&1 || dnf install -y awscli-2
+
+cat > /etc/systemd/system/argus-serving.service <<'UNIT'
+[Unit]
+Description=ARGUS serving (images, bundles, services for the active run)
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/argus/bin/refresh.sh boot
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+cat > /etc/systemd/system/argus-models.service <<'UNIT'
+[Unit]
+Description=ARGUS model refresh (new bundles, active run)
+After=argus-serving.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/argus/bin/refresh.sh models
+UNIT
+
+cat > /etc/systemd/system/argus-models.timer <<'UNIT'
+[Unit]
+Description=ARGUS model refresh every 5 minutes
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
+UNIT
+
+cat > /etc/systemd/system/argus-drift.service <<'UNIT'
+[Unit]
+Description=ARGUS daily drift report (MLOPS-02)
+After=argus-serving.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/argus/bin/drift.sh
+UNIT
+
+cat > /etc/systemd/system/argus-drift.timer <<'UNIT'
+[Unit]
+Description=ARGUS daily drift report
+
+[Timer]
+OnCalendar=*-*-* ${drift_time}:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable argus-serving.service argus-models.timer argus-drift.timer
+systemctl start argus-models.timer argus-drift.timer
+systemctl start --no-block argus-serving.service

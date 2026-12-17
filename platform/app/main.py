@@ -29,7 +29,8 @@ def create_app(container: Container | None = None, run_scheduler: bool = True) -
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         stop = asyncio.Event()
-        task = asyncio.create_task(scheduler_loop(container, stop)) if run_scheduler else None
+        local = container.settings.deployment == "local"  # on AWS training runs on Hyperstack (training-vm), never Docker
+        task = asyncio.create_task(scheduler_loop(container, stop)) if run_scheduler and local else None
         yield
         stop.set()
         if task:
@@ -41,6 +42,10 @@ def create_app(container: Container | None = None, run_scheduler: bool = True) -
     app.add_middleware(CORSMiddleware, allow_origins=container.settings.cors_origins, allow_methods=["*"],
                        allow_headers=["*"])
     install_error_handlers(app)
+    if container.settings.auth not in ("none", "alb-cognito"):
+        raise RuntimeError(f"ARGUS_AUTH must be none or alb-cognito, not {container.settings.auth!r}")
+    from .core import access
+    access.install(app, container.settings, container.approvals, container.verifier)
     for router in ROUTERS:
         app.include_router(router, prefix=API_PREFIX)
     return app

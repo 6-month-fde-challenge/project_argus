@@ -1,0 +1,5 @@
+# The deploy tests: pytest, and boto3 + the AWS CLI for the AWS calls, all against Floci (ARGUS_FLOCI_URL).
+pytest==9.2.0
+boto3==1.44.9
+botocore==1.44.23
+awscli==1.46.3   # the CLI ops.py, hs.py and upload.sh call; v1 from pip (reads AWS_ENDPOINT_URL like v2)

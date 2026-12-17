@@ -41,7 +41,7 @@ def list_profiles(c: Container = Depends(get_container)):
             out.append(c.profiles.summary(n))
         except (AppError, yaml.YAMLError) as e:
             out.append({"name": n, "extends": None, "description": "", "run_name": None, "stages": [],
-                        "gate_mode": None, "reuse_from": None, "error": str(e)})
+                        "test_run": False, "error": str(e)})
     return out
 
 
@@ -64,7 +64,7 @@ def save_profile(name: str, body: ProfileText, c: Container = Depends(get_contai
     cfg = c.profiles.write(name, body.yaml)
     c.changes.add("profile", f"{'changed' if existed else 'created'} profile {name}",
                   {"lines_before": len(old.splitlines()), "lines_after": len(body.yaml.splitlines()),
-                   "gate_mode": (cfg.get("gate") or {}).get("mode")}, {"reason": body.reason.strip()} if body.reason else None)
+                   "test_run": bool(cfg.get("test_run"))}, {"reason": body.reason.strip()} if body.reason else None)
     return c.profiles.summary(name)
 
 

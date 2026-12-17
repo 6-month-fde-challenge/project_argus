@@ -5,7 +5,7 @@ PUT  /settings            {changes: {KEY: value | null | "@generate"}, approval?
                           apply: queue "Apply settings" (the agent recreates the affected services)
 POST /settings/apply      {services: [...]} -> queue "Apply settings" for these services
 GET  /settings/changes    the UI change log (settings, profiles, operations, activation, AWS)
-By hand it is the same: edit .env, then `bash deploy/hyperstack/apply.sh <services>` (VM) / `.\\argus.ps1 apply ...`.
+By hand it is the same: edit .env, then `bash deploy/compose/apply.sh <services>` (VM) / `.\\argus.ps1 apply ...`.
 """
 from __future__ import annotations
 

@@ -8,12 +8,12 @@ from __future__ import annotations
 import secrets as pysecrets
 
 from ...core.container import Container
-from ...core.errors import AppError, BadRequest, UpstreamError
+from ...core.errors import Conflict, AppError, BadRequest, UpstreamError
 from ...core.governance import Approval, check_approval, serving_mode
 from .catalog import BY_KEY, PORT_KEYS, SETTINGS, Setting, validate
 
 GENERATE = "@generate"                 # a token value the platform generates (never shown)
-VM_PROFILES = ["prod", "demo", "smoke"]  # deploy/hyperstack/_common.sh runs_for_profile
+VM_PROFILES = ["prod", "smoke"]  # deploy/common.sh runs_for_profile
 
 
 def new_token() -> str:
@@ -27,19 +27,19 @@ class SettingsService:
 
     # ------------------------------------------------------------ choices offered by the page
     def serving_configs(self) -> dict[str, str]:
-        """configs/<profile>.yaml -> "production" | "demo" for every profile the API can run with."""
+        """configs/<profile>.yaml -> "production" | "test" for every profile the API can run with."""
         out = {}
         for name in self.c.profiles.names():
             try:
-                api = self.c.profiles.resolve(name).get("api")
+                cfg = self.c.profiles.resolve(name)
             except AppError:
                 continue  # a broken profile is simply not offered
-            if api:
-                out[f"configs/{name}.yaml"] = "demo" if api.get("allow_forced_runs", False) else "production"
+            if cfg.get("api") and name != "base":
+                out[f"configs/{name}.yaml"] = "test" if cfg.get("test_run") else "production"
         return out
 
     def vm_profiles(self) -> list[str]:
-        """What ARGUS_PROFILE accepts: the scripts' three names, or any profile but base."""
+        """What ARGUS_PROFILE accepts: the scripts' two names (prod, smoke), or any profile but base."""
         return list(dict.fromkeys(VM_PROFILES + [n for n in self.c.profiles.names() if n != "base"]))
 
     def require_repo(self) -> None:
@@ -61,7 +61,8 @@ class SettingsService:
         return {"key": s.key, "label": s.label, "type": s.type, "help": s.help, "note": s.note, "default": s.default,
                 "value": None if s.secret else value, "is_set": bool(value), "secret": s.secret,
                 "restart": list(s.restart), "approval": s.approval, "locked": s.locked, "options": options,
-                "min": s.min, "max": s.max, "warn": warn,
+                "min": s.min, "max": s.max, "warn": warn, "required": s.required,
+                "missing": s.required and not value,
                 "option_modes": configs if s.type == "serving_config" else None}
 
     async def view(self) -> dict:
@@ -107,6 +108,9 @@ class SettingsService:
             seen[port] = key
 
     async def save(self, changes: dict[str, str | None], approval: Approval | None, apply: bool) -> dict:
+        if self.c.settings.deployment != "local":
+            raise Conflict("on AWS the settings live in Terraform variables and Secrets Manager (deploy/README.md): "
+                           "change them there and redeploy")
         self.require_repo()
         if not changes:
             raise BadRequest("no changes")
@@ -136,8 +140,8 @@ class SettingsService:
 
 
 def apply_commands(services: list[str]) -> dict[str, str | None]:
-    """The same apply by hand (deploy/hyperstack/apply.sh on the VM, argus.ps1 apply on Windows)."""
+    """The same apply by hand (deploy/compose/apply.sh on the VM, argus.ps1 apply on Windows)."""
     if not services:
         return {"linux": None, "windows": None}
     names = " ".join(services)
-    return {"linux": f"bash deploy/hyperstack/apply.sh {names}", "windows": f".\\argus.ps1 apply {names}"}
+    return {"linux": f"bash deploy/compose/apply.sh {names}", "windows": f".\\argus.ps1 apply {names}"}

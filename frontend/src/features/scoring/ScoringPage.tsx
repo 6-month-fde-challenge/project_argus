@@ -3,20 +3,20 @@ import { AnimatePresence, motion } from "motion/react";
 import { CheckCircle2, Rocket, Send, ShieldAlert, ShieldCheck, ShieldX, Zap } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
-import { api, errorMessage } from "@/shared/api/client";
+import { api, showError } from "@/shared/api/client";
 import { keys, useServices } from "@/shared/api/queries";
-import type { Approval, SampleRequest, ScoreResponse } from "@/shared/api/types";
+import type { Approval, ModelStatus, SampleRequest, ScoreResponse } from "@/shared/api/types";
 import { baseOption, EChart } from "@/shared/charts/EChart";
 import { DECISION_POLICY, REASONS } from "@/shared/lib/reasons";
 import { cn, fmt } from "@/shared/lib/utils";
 import { Badge, Button, Card, CardBody, CardHeader, EmptyState, ErrorState, PageHeader, StatusBadge } from "@/shared/ui/core";
 import { CodeView, JsonView } from "@/shared/ui/content";
-import { ApprovalFields, approvalReady, emptyApproval, isApprovalError } from "@/shared/ui/governance";
+import { ApprovalFields, approvalReady, emptyApproval, isApprovalError, RunStatusBadge } from "@/shared/ui/governance";
 import { Dialog, Tip } from "@/shared/ui/overlays";
 
 interface Deployments {
   active: string | null; shadow?: string | null;
-  models: { run: string; scorer: string; loaded: boolean; active: boolean; shadow?: boolean; forced?: boolean; forced_reason?: string | null }[];
+  models: { run: string; scorer: string; loaded: boolean; active: boolean; shadow?: boolean; status?: ModelStatus; status_reason?: string | null }[];
 }
 interface Decision extends ScoreResponse { logged_at: string; explanation_source: string | null; feature_source: string | null }
 
@@ -77,14 +77,18 @@ function DeploymentsCard() {
   const qc = useQueryClient();
   const { data, error } = useQuery({ queryKey: keys.scoringModels, queryFn: () => api.get<Deployments>("/scoring/models"), refetchInterval: 10000, retry: false });
   const { data: svc } = useServices();
-  const production = svc?.serving_mode === "production";
+  const production = svc?.serving_setup === "production";
+  // the API's own rule (scoring_api/argus_api/runs.py): production activates candidates only; the test setup also test runs
+  const servable = (m: { status?: ModelStatus }) => m.status === "candidate" || (!!svc?.test_setup && m.status === "test");
+  const why = (m: { status?: ModelStatus; status_reason?: string | null }) =>
+    m.status === "test" ? "A test run (smoke profile): only the test setup can activate it." : `Only a candidate can go live: this run is ${m.status ?? "unknown"}${m.status_reason ? ` (${m.status_reason})` : ""}. It can still run in shadow.`;
   const [pending, setPending] = useState<string | null>(null);   // run waiting for two-person approval
   const [approval, setApproval] = useState<Approval>(emptyApproval);
   const activate = useMutation({
     mutationFn: ({ run, withApproval }: { run: string; withApproval?: boolean }) =>
       api.post(`/scoring/models/${run}/activate`, withApproval ? { approval } : {}),
     onSuccess: (_, v) => { toast.success(`Deployed ${v.run}`); setPending(null); setApproval(emptyApproval); qc.invalidateQueries({ queryKey: keys.scoringModels }); qc.invalidateQueries({ queryKey: keys.services }); },
-    onError: (e, v) => { if (isApprovalError(e)) setPending(v.run); else toast.error(errorMessage(e)); },
+    onError: (e, v) => { if (isApprovalError(e)) setPending(v.run); else showError(e); },
   });
   const start = (run: string) => (production ? setPending(run) : activate.mutate({ run }));
   return (
@@ -95,14 +99,15 @@ function DeploymentsCard() {
         {data?.models.map((m) => (
           <div key={m.run} className={cn("flex items-center gap-3 rounded-xl border px-3 py-2", m.active ? "border-brand/40 bg-brand/[0.06]" : "border-line")}>
             <div className="min-w-0 flex-1"><div className="truncate text-sm font-medium">{m.run}</div><div className="text-[11px] text-muted">{m.scorer === "llm" ? "FP8 LLM scorer" : "XGBoost (HYBRID)"}{m.loaded && " · warm"}{m.shadow && " · shadow"}</div></div>
-            {m.forced && <Tip content={`Not a measured run: ${m.forced_reason ?? "the week-8 branch was forced"}. A demo, never promotable: a production profile refuses to activate it.`}><span><Badge tone="warn">demo · forced</Badge></span></Tip>}
+            <RunStatusBadge status={m.status} reason={m.status_reason} />
             {m.active ? <Badge tone="ok"><CheckCircle2 className="h-3 w-3" /> live</Badge>
-              : <Button size="sm" onClick={() => start(m.run)} loading={activate.isPending && activate.variables?.run === m.run}>Activate</Button>}
+              : servable(m) ? <Button size="sm" onClick={() => start(m.run)} loading={activate.isPending && activate.variables?.run === m.run}>Activate</Button>
+              : <Tip content={why(m)}><span><Button size="sm" disabled>Activate</Button></span></Tip>}
           </div>
         ))}
       </CardBody>
       {pending && (
-        <Dialog open onOpenChange={(o) => !o && setPending(null)} title={`Activate ${pending}`} description="Production mode: switching the live model changes what every payment meets. The API refuses demo runs here regardless.">
+        <Dialog open onOpenChange={(o) => !o && setPending(null)} title={`Activate ${pending}`} description="Production: switching the live model changes what every payment meets. Only candidates (measured, GO on the holdout) can go live.">
           <div className="space-y-3">
             <ApprovalFields value={approval} onChange={setApproval} />
             <div className="flex justify-end gap-2"><Button variant="ghost" onClick={() => setPending(null)}>Cancel</Button>
@@ -155,7 +160,7 @@ export default function ScoringPage() {
       return api.raw("POST", "/scoring/score", body);
     },
     onSuccess: (r) => { setResult(r); qc.invalidateQueries({ queryKey: keys.decisions }); },
-    onError: (e) => toast.error(errorMessage(e)),
+    onError: (e) => showError(e),
   });
   const pick = (s: SampleRequest) => { setLabel(s.label); setText(JSON.stringify(s.request, null, 2)); setResult(null); };
 

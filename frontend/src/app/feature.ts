@@ -9,7 +9,8 @@ export type NavSection = "Operate" | "Models" | "Serve" | "Knowledge";
 
 export interface FeatureDef {
   id: string;
-  nav?: { label: string; icon: LucideIcon; path: string; section: NavSection; order: number; end?: boolean };
+  /** localOnly: only on the local UI (docker compose with .env and the operations agent), hidden on the AWS console */
+  nav?: { label: string; icon: LucideIcon; path: string; section: NavSection; order: number; end?: boolean; localOnly?: boolean };
   routes: RouteObject[];
 }
 

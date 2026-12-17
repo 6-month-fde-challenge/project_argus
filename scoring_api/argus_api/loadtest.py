@@ -1,12 +1,12 @@
 """Load test of the Fraud Model API: end-to-end latency at a fixed arrival rate (OBJ-10, CRD 15 acceptance gate 4).
 
-    docker compose --profile serve exec scoring python -m argus_api.loadtest --run argus_demo_llm_scorer --rps 5 --duration 60
-    python -m argus_api.loadtest --url http://<gpu-vm>:8080 --rps 20 --duration 120 --fresh-time   # from anywhere
+    docker compose --profile serve exec scoring python -m argus_api.loadtest --rps 5 --duration 60
+    python -m argus_api.loadtest --url http://<scoring-host>:8080 --rps 20 --duration 120   # from anywhere
 
 Open loop: requests start on a fixed schedule whatever the latency (like real payment traffic), so a slow server
 shows up as queueing instead of a politely lower rate. Each request is a real CRD 10.2 transaction replayed from the
-holdout split (feature-store hits) mixed with the CRD worked example (request-only path). --fresh-time sets
-transaction_time to now, for profiles that enforce the +-15 min window (prod_a100).
+holdout split (feature-store hits) mixed with the CRD worked example (request-only path), each stamped with the
+current time when it is sent (the API enforces the +-15 min window, LLD 4.1).
 
 Reports p50 / p95 / p99 latency (client side, including the network), status codes, decisions, explanation sources
 and the achieved rate, checks p99 against the profile's deadline (250 ms in production), and writes
@@ -31,7 +31,7 @@ import pandas as pd
 from argus_ft.config import load_config
 
 from .auth import apply_token_env
-from .demo import CRD_EXAMPLE, to_request
+from .scenarios import CRD_EXAMPLE, to_request
 
 
 def load_requests(data_dir: str, n: int, seed: int) -> list[dict]:
@@ -47,7 +47,7 @@ def percentiles(ms: list[float]) -> dict:
     return {f"p{q}_ms": round(float(np.percentile(ms, q)), 1) for q in (50, 95, 99)} | {"max_ms": round(max(ms), 1)}
 
 
-async def run_load(url: str, token: str, requests: list[dict], rps: float, duration_s: float, fresh_time: bool,
+async def run_load(url: str, token: str, requests: list[dict], rps: float, duration_s: float,
                    timeout_s: float = 10.0) -> dict:
     total = int(rps * duration_s)
     lat, status, decisions, sources = [], Counter(), Counter(), Counter()
@@ -58,8 +58,7 @@ async def run_load(url: str, token: str, requests: list[dict], rps: float, durat
 
     async with httpx.AsyncClient(base_url=url.rstrip("/"), headers=headers, timeout=timeout_s, limits=limits) as client:
         async def one(req: dict) -> None:
-            if fresh_time:
-                req = {**req, "transaction_time": datetime.now(timezone.utc).isoformat()}
+            req = {**req, "transaction_time": datetime.now(timezone.utc).isoformat()}
             start = time.perf_counter()
             try:
                 resp = await client.post("/v1/fraud/score", json=req)
@@ -88,17 +87,16 @@ async def run_load(url: str, token: str, requests: list[dict], rps: float, durat
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--config", default="configs/local_demo.yaml", help="profile: tokens and the latency budget")
+    ap.add_argument("--config", default="configs/prod_a100.yaml", help="profile: data folder and the latency budget")
     ap.add_argument("--run", help="write outputs/<run>/api/loadtest.json (default: the API's active run)")
     ap.add_argument("--url", default="http://localhost:8080")
     ap.add_argument("--rps", type=float, default=5.0, help="arrival rate, requests per second")
     ap.add_argument("--duration", type=float, default=60.0, help="seconds")
-    ap.add_argument("--fresh-time", action="store_true", help="send transaction_time = now (+-15 min window)")
     ap.add_argument("--seed", type=int, default=7)
     args = ap.parse_args()
 
     cfg = load_config(args.config)
-    tokens = cfg.api
+    tokens = dict(cfg.api)
     apply_token_env(tokens)
     health = httpx.get(f"{args.url.rstrip('/')}/v1/health", timeout=10).json()
     run = args.run or health.get("active_run")
@@ -106,7 +104,7 @@ def main() -> None:
     random.Random(args.seed).shuffle(reqs)
     print(f"=== load test {args.url}: {args.rps} req/s for {args.duration:.0f} s, serving {health.get('model_version')}")
 
-    result = asyncio.run(run_load(args.url, tokens.token, reqs, args.rps, args.duration, args.fresh_time))
+    result = asyncio.run(run_load(args.url, tokens["token"], reqs, args.rps, args.duration))
     budget = cfg.api.deadline_ms
     p99 = result["latency"]["p99_ms"]
     result.update(url=args.url, model_version=health.get("model_version"), active_run=health.get("active_run"),

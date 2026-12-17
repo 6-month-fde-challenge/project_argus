@@ -1,6 +1,6 @@
 """Rebuild outputs/<run>/events.jsonl for a run trained before live events existed, from its console log.
 
-    python -m argus_ft.backfill_events outputs/_logs/train_demo_hybrid.log [--force]
+    python -m argus_ft.backfill_events outputs/_logs/train_argus_prod_a100.log [--force]
 
 Only values the run itself logged are used: the stage markers (`=== [i/n] stage`), the Trainer's loss dicts with
 their tqdm step, DPO's `dpo step N: loss x` lines, and per-stage minutes / peak GPU / status from report.json.

@@ -26,7 +26,8 @@ def pilot_one(ctx, model_name: str, fmt: str, train_rows: list[dict], val_rows: 
     """Short LoRA fine-tune of one (model, format) pair; returns its validation logits."""
     cfg, tok = ctx.cfg, load_tokenizer(model_name)
     stage_dir = f"pilot/{_slug(model_name)}_{fmt}"
-    model = train_scorer(ctx, stage_dir, model_name, tok, ctx.fitted(train_rows, tok, fmt), cfg.pilot)
+    model, _ = train_scorer(ctx, stage_dir, model_name, tok, ctx.fitted(train_rows, tok, fmt), cfg.pilot,
+                            keep_best=False)  # same fixed budget for every pair
     val_rows = ctx.fitted(val_rows, tok, fmt)
     logits = predict_logits(model, tok, [r["prompt"] for r in val_rows], cfg.max_length, cfg.eval.batch_size,
                             progress=ctx.events.progress(f"scoring {_slug(model_name)} x {fmt}"))

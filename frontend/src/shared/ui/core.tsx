@@ -95,7 +95,7 @@ export const Badge = ({ tone, className, children, dot }: { tone?: Tone; classNa
 
 const STATUS_TONE: Record<string, Tone> = {
   ok: "ok", succeeded: "ok", running: "warn", queued: "info", pending: "neutral", failed: "bad", interrupted: "bad",
-  cancelled: "neutral", skipped: "neutral", reused: "violet", incomplete: "warn", empty: "neutral", down: "bad",
+  cancelled: "neutral", skipped: "neutral", candidate: "ok", rejected: "bad", unverified: "warn", test: "neutral", incomplete: "warn", empty: "neutral", down: "bad",
   degraded: "warn", ALLOW: "ok", REVIEW: "warn", BLOCK: "bad", LLM: "brand", XGBoost: "violet", HYBRID: "violet",
 };
 export const StatusBadge = ({ status, className }: { status: string; className?: string }) => (

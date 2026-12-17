@@ -18,20 +18,19 @@ from .conftest import BASE_YAML, SMOKE_YAML, FakeRunner
 
 DEPLOY = Path(__file__).resolve().parents[2] / "deploy"  # the real catalogue (CI: the checkout; Docker: mounted at /deploy)
 needs_catalogue = pytest.mark.skipif(not (DEPLOY / "ops_catalog.py").exists(), reason="deploy/ not available")
-APPROVAL = {"requested_by": "Karthik", "approved_by": "Ananya", "reason": "rotation"}
+APPROVAL = {"requested_by": "test-requester", "approved_by": "test-approver", "reason": "rotation"}
 
 
-def make_repo(tmp_path: Path, serving: str = "configs/local_demo.yaml") -> Path:
+def make_repo(tmp_path: Path, serving: str = "configs/smoke.yaml") -> Path:
     repo = tmp_path / "repo"
     configs, outputs = repo / "training" / "configs", repo / "training" / "outputs"
     configs.mkdir(parents=True)
     (outputs / "argus_prod_a100").mkdir(parents=True)
     (repo / "docker-compose.yml").write_text("services: {}\n")
-    (configs / "base.yaml").write_text(BASE_YAML + "api: {allow_forced_runs: false}\n")
-    (configs / "smoke.yaml").write_text(SMOKE_YAML)
-    (configs / "local_demo.yaml").write_text("# local\nextends: base.yaml\nrun_name: argus_local_demo\napi: {allow_forced_runs: true}\n")
+    (configs / "base.yaml").write_text(BASE_YAML + "api: {deadline_ms: 250}\n")
+    (configs / "smoke.yaml").write_text(SMOKE_YAML + "test_run: true\n")
     (configs / "prod_a100.yaml").write_text("# prod\nextends: base.yaml\nrun_name: argus_prod_a100\n")
-    (repo / ".env").write_text(f"# local settings\nSUPABASE_URL=https://x.supabase.co\nARGUS_SCORING_TOKEN=old-token-123\n"
+    (repo / ".env").write_text(f"# local settings\nSUPABASE_URL=https://x.supabase.co\nARGUS_SCORING_TOKEN=old-token-1234567890\n"
                                f"SCORING_CONFIG={serving}\nCUSTOM_KEY=kept\n")
     if DEPLOY.exists():
         (repo / "deploy").mkdir()
@@ -51,7 +50,7 @@ def client_for(repo: Path, github: httpx.MockTransport | None = None) -> tuple[T
 
 
 @pytest.fixture
-def demo(tmp_path):
+def test_setup(tmp_path):
     with client_for(make_repo(tmp_path))[0] as c:
         yield c
 
@@ -84,19 +83,24 @@ def test_env_file_survives_windows_encodings(tmp_path):
 
 
 # ------------------------------------------------------------------ settings
-def test_settings_show_values_but_never_secrets(demo):
-    body = demo.get("/api/v1/settings").json()
+def test_settings_show_values_but_never_secrets(test_setup):
+    body = test_setup.get("/api/v1/settings").json()
     items = {i["key"]: i for g in body["groups"] for i in g["items"]}
-    assert items["SCORING_CONFIG"]["value"] == "configs/local_demo.yaml"
+    assert items["SCORING_CONFIG"]["value"] == "configs/smoke.yaml"
+    assert items["SCORING_CONFIG"]["option_modes"] == {"configs/prod_a100.yaml": "production",
+                                                       "configs/smoke.yaml": "test"}
+    assert items["ARGUS_SCORING_TOKEN"]["required"] and not items["ARGUS_SCORING_TOKEN"]["missing"]
+    assert items["ARGUS_SCORING_ADMIN_TOKEN"]["missing"] is True              # required, not set yet
+    assert "TF_VAR_transaction_time" not in items and items["ARGUS_PROFILE"]["options"][:2] == ["prod", "smoke"]
     assert items["ARGUS_SCORING_TOKEN"]["value"] is None and items["ARGUS_SCORING_TOKEN"]["is_set"]
     assert "configs/prod_a100.yaml" in items["SCORING_CONFIG"]["options"]
     assert items["SCORING_CONFIG"]["option_modes"]["configs/prod_a100.yaml"] == "production"
-    assert body["unknown_keys"] == ["CUSTOM_KEY"] and body["serving"]["mode"] == "demo"
+    assert body["unknown_keys"] == ["CUSTOM_KEY"] and body["serving"]["setup"] == "test"
     assert "old-token-123" not in json.dumps(body)
 
 
-def test_settings_are_validated_before_anything_is_written(demo, tmp_path):
-    put = lambda changes: demo.put("/api/v1/settings", json={"changes": changes})  # noqa: E731
+def test_settings_are_validated_before_anything_is_written(test_setup, tmp_path):
+    put = lambda changes: test_setup.put("/api/v1/settings", json={"changes": changes})  # noqa: E731
     assert put({"NOT_A_SETTING": "1"}).status_code == 400
     assert put({"RUN_NAME": "x1"}).status_code == 400                 # locked: Serve a run sets it
     assert put({"ARGUS_BIND": "0.0.0.0"}).status_code == 400          # the UI is never opened to the network
@@ -109,19 +113,19 @@ def test_settings_are_validated_before_anything_is_written(demo, tmp_path):
     assert "ARGUS_UI_PORT" not in env and "CUSTOM_KEY=kept" in env
 
 
-def test_saving_writes_env_logs_the_change_and_hides_secrets(demo, tmp_path):
-    r = demo.put("/api/v1/settings", json={"changes": {"ARGUS_SCORING_TOKEN": "@generate", "ARGUS_UI_PORT": "3001",
+def test_saving_writes_env_logs_the_change_and_hides_secrets(test_setup, tmp_path):
+    r = test_setup.put("/api/v1/settings", json={"changes": {"ARGUS_SCORING_TOKEN": "@generate", "ARGUS_UI_PORT": "3001",
                                                        "TF_VAR_allowed_cidrs": '["203.0.113.7"]'}})
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["saved"] == ["ARGUS_SCORING_TOKEN", "ARGUS_UI_PORT", "TF_VAR_allowed_cidrs"]
     assert body["restart"] == ["frontend", "mlflow", "platform", "scoring", "stream"] and body["action"] is None
-    assert body["commands"]["linux"] == "bash deploy/hyperstack/apply.sh frontend mlflow platform scoring stream"
+    assert body["commands"]["linux"] == "bash deploy/compose/apply.sh frontend mlflow platform scoring stream"
     env = EnvFile(tmp_path / "repo" / ".env").values()
     assert env["ARGUS_UI_PORT"] == "3001" and env["TF_VAR_allowed_cidrs"] == '["203.0.113.7/32"]'
     assert env["ARGUS_SCORING_TOKEN"] != "old-token-123" and len(env["ARGUS_SCORING_TOKEN"]) >= 30
     assert env["ARGUS_SCORING_TOKEN"] not in r.text
-    log = demo.get("/api/v1/settings/changes").json()[0]
+    log = test_setup.get("/api/v1/settings/changes").json()[0]
     assert log["kind"] == "settings" and log["details"]["values"]["ARGUS_SCORING_TOKEN"] == "(changed)"
     assert env["ARGUS_SCORING_TOKEN"] not in json.dumps(log)
 
@@ -131,52 +135,55 @@ def test_production_mode_needs_two_people_for_what_live_traffic_meets(prod):
     change = {"changes": {"ARGUS_SCORING_TOKEN": "@generate"}}
     r = client.put("/api/v1/settings", json=change)
     assert r.status_code == 428 and r.json()["error"] == "APPROVAL_REQUIRED"
-    same = {**change, "approval": {**APPROVAL, "approved_by": " karthik "}}
+    same = {**change, "approval": {**APPROVAL, "approved_by": " Test-Requester "}}
     assert client.put("/api/v1/settings", json=same).status_code == 428       # one person is not two
     assert client.put("/api/v1/settings", json={**change, "approval": APPROVAL}).status_code == 200
-    assert client.get("/api/v1/settings/changes").json()[0]["approved_by"] == "ananya"
+    assert client.get("/api/v1/settings/changes").json()[0]["approved_by"] == "test-approver"
     # a change that does not touch live scoring needs no approval, even in production
     assert client.put("/api/v1/settings", json={"changes": {"PRODUCER_SOURCE": "holdout"}}).status_code == 200
 
 
 @needs_catalogue
-def test_save_and_apply_queues_the_agent_action(demo):
-    r = demo.put("/api/v1/settings", json={"changes": {"PRODUCER_SOURCE": "synthetic"}, "apply": True}).json()
+def test_save_and_apply_queues_the_agent_action(test_setup):
+    r = test_setup.put("/api/v1/settings", json={"changes": {"PRODUCER_SOURCE": "synthetic"}, "apply": True}).json()
     assert r["action"]["action"] == "apply" and r["action"]["params"] == {"services": ["stream"]}
-    assert r["action"]["commands"]["linux"] == "bash deploy/hyperstack/apply.sh stream"
+    assert r["action"]["commands"]["linux"] == "bash deploy/compose/apply.sh stream"
     assert r["action"]["commands"]["windows"] == ".\\argus.ps1 apply stream"
 
 
 # ------------------------------------------------------------------ operations
 @needs_catalogue
-def test_operations_validate_like_the_agent_and_queue_files(demo, tmp_path):
-    cat = demo.get("/api/v1/ops/catalog").json()
+def test_operations_validate_like_the_agent_and_queue_files(test_setup, tmp_path):
+    cat = test_setup.get("/api/v1/ops/catalog").json()
     assert {a["name"] for a in cat["actions"]} >= {"serve", "pipeline", "apply", "check"}
     assert cat["agent"]["online"] is False
-    assert demo.post("/api/v1/ops/actions", json={"action": "serve", "params": {"run": "argus_missing"}}).status_code == 400
-    assert demo.post("/api/v1/ops/actions", json={"action": "shell", "params": {}}).status_code == 400
-    pv = demo.post("/api/v1/ops/preview", json={"action": "pipeline", "params": {"profile": "prod"}}).json()
-    assert pv["commands"]["linux"].endswith("bash deploy/hyperstack/pipeline.sh") and pv["commands"]["windows"] is None
-    rec = demo.post("/api/v1/ops/actions", json={"action": "serve", "params": {"run": "argus_prod_a100"}}).json()
-    assert rec["status"] == "queued" and rec["commands"]["linux"] == "bash deploy/hyperstack/serve.sh argus_prod_a100"
+    assert test_setup.post("/api/v1/ops/actions", json={"action": "serve", "params": {"run": "argus_missing"}}).status_code == 400
+    assert test_setup.post("/api/v1/ops/actions", json={"action": "shell", "params": {}}).status_code == 400
+    pv = test_setup.post("/api/v1/ops/preview", json={"action": "pipeline", "params": {"profile": "prod"}}).json()
+    assert pv["commands"]["linux"] == "python3 deploy/hyperstack/hs.py pipeline --profile prod"
+    assert pv["commands"]["windows"] == "python deploy/hyperstack/hs.py pipeline --profile prod"
+    rec = test_setup.post("/api/v1/ops/actions", json={"action": "serve", "params": {"run": "argus_prod_a100"}}).json()
+    assert rec["status"] == "queued" and rec["commands"]["linux"] == "bash deploy/compose/serve.sh argus_prod_a100"
     on_disk = tmp_path / "repo" / "training" / "outputs" / "_platform" / "ops" / "actions" / f"{rec['id']}.json"
     assert json.loads(on_disk.read_text())["action"] == "serve"
-    assert demo.get("/api/v1/ops/actions").json()[0]["id"] == rec["id"]
-    assert demo.post(f"/api/v1/ops/actions/{rec['id']}/cancel").json()["cancel_requested"] is True
+    assert test_setup.get("/api/v1/ops/actions").json()[0]["id"] == rec["id"]
+    assert test_setup.post(f"/api/v1/ops/actions/{rec['id']}/cancel").json()["cancel_requested"] is True
     on_disk.with_suffix(".log").write_bytes(b"line 1\nline 2\n")  # bytes: the agent's log, LF on every OS
-    log = demo.get(f"/api/v1/ops/actions/{rec['id']}/log?offset=7").json()
+    log = test_setup.get(f"/api/v1/ops/actions/{rec['id']}/log?offset=7").json()
     assert log["text"] == "line 2\n" and log["offset"] == 14
-    assert demo.get("/api/v1/ops/actions/not-an-id").status_code == 404
+    assert test_setup.get("/api/v1/ops/actions/not-an-id").status_code == 404
 
 
 @needs_catalogue
-def test_a_linux_only_action_is_refused_when_the_agent_runs_on_windows(demo, tmp_path):
+def test_hyperstack_training_runs_from_a_windows_agent_too(test_setup, tmp_path):
+    """Plan D: the training VM is driven through the Hyperstack API from any OS (hs.py), so a Windows PC queues it."""
     ops = tmp_path / "repo" / "training" / "outputs" / "_platform" / "ops"
     ops.mkdir(parents=True)
     import time
     (ops / "agent.json").write_text(json.dumps({"os": "windows", "beat": time.time(), "host": "pc"}))
-    r = demo.post("/api/v1/ops/actions", json={"action": "pipeline", "params": {"profile": "prod"}})
-    assert r.status_code == 400 and "Linux GPU VM" in r.json()["message"]
+    r = test_setup.post("/api/v1/ops/actions", json={"action": "pipeline", "params": {"profile": "prod", "keep_vm": True}})
+    assert r.status_code == 200
+    assert r.json()["commands"]["windows"] == "python deploy/hyperstack/hs.py pipeline --profile prod --keep-vm"
 
 
 @needs_catalogue
@@ -196,35 +203,39 @@ def test_activating_a_model_in_production_needs_approval(prod):
     assert client.post("/api/v1/scoring/models/argus_prod_a100/activate", json={"approval": APPROVAL}).status_code == 502
 
 
-def test_services_report_the_serving_mode(prod):
+def test_services_report_the_serving_setup(prod):
     client, _, _ = prod
     body = client.get("/api/v1/services").json()
-    assert body["serving_mode"] == "production" and body["demo_model"] is False and body["agent"] is False
+    assert body["serving_setup"] == "production" and body["test_setup"] is False and body["agent"] is False
+    assert body["active_run"] is None and body["active_run_status"] is None   # API down: nothing live
 
 
 # ------------------------------------------------------------------ profiles
-def test_profiles_can_be_saved_validated_and_deleted_safely(demo, tmp_path):
+def test_profiles_can_be_saved_validated_and_deleted_safely(test_setup, tmp_path):
     configs = tmp_path / "repo" / "training" / "configs"
-    r = demo.post("/api/v1/profiles", json={"name": "prod_longer", "extends": "prod_a100",
+    r = test_setup.post("/api/v1/profiles", json={"name": "prod_longer", "extends": "prod_a100",
                                             "overrides": ["pilot.max_steps=30", "lora.r=32"], "description": "longer pilot"})
     assert r.status_code == 200, r.text
     text = (configs / "prod_longer.yaml").read_text()
     assert text.startswith("# longer pilot\nextends: prod_a100.yaml\n") and "max_steps: 30" in text
-    resolved = demo.get("/api/v1/profiles/prod_longer").json()["resolved"]
+    resolved = test_setup.get("/api/v1/profiles/prod_longer").json()["resolved"]
     assert resolved["pilot"]["max_steps"] == 30 and resolved["run_name"] == "argus_prod_a100"
-    assert demo.post("/api/v1/profiles", json={"name": "prod_longer", "extends": "base"}).status_code == 409
-    assert demo.put("/api/v1/profiles/bad", json={"yaml": "extends: base.yaml\n: :\n"}).status_code == 400
-    assert demo.put("/api/v1/profiles/bad", json={"yaml": "run_name: x\n"}).status_code == 400   # must extend
-    loop = demo.put("/api/v1/profiles/prod_a100", json={"yaml": "extends: prod_longer.yaml\n"})
+    assert test_setup.post("/api/v1/profiles", json={"name": "prod_longer", "extends": "base"}).status_code == 409
+    assert test_setup.put("/api/v1/profiles/bad", json={"yaml": "extends: base.yaml\n: :\n"}).status_code == 400
+    assert test_setup.put("/api/v1/profiles/bad", json={"yaml": "run_name: x\n"}).status_code == 400   # must extend
+    loop = test_setup.put("/api/v1/profiles/prod_a100", json={"yaml": "extends: prod_longer.yaml\n"})
     assert loop.status_code == 400 and "loop" in loop.json()["message"]
     # an edit that would break a profile extending it is rolled back
     before = (configs / "prod_a100.yaml").read_text()
-    broken = demo.put("/api/v1/profiles/prod_a100", json={"yaml": "extends: base.yaml\ngate: {mode: sideways}\n"})
+    broken = test_setup.put("/api/v1/profiles/prod_a100", json={"yaml": "extends: base.yaml\ntest_run: maybe\n"})
     assert broken.status_code == 400 and (configs / "prod_a100.yaml").read_text() == before
-    assert demo.delete("/api/v1/profiles/prod_a100").status_code == 409       # shipped: edit, never delete
-    assert demo.delete("/api/v1/profiles/prod_longer").status_code == 200
+    removed = test_setup.put("/api/v1/profiles/prod_a100", json={"yaml": "extends: base.yaml\ngate: {mode: llm}\n"})
+    assert removed.status_code == 400 and "removed" in removed.json()["message"]
+    assert broken.status_code == 400 and (configs / "prod_a100.yaml").read_text() == before
+    assert test_setup.delete("/api/v1/profiles/prod_a100").status_code == 409       # shipped: edit, never delete
+    assert test_setup.delete("/api/v1/profiles/prod_longer").status_code == 200
     assert not (configs / "prod_longer.yaml").exists()
-    kinds = [c["summary"] for c in demo.get("/api/v1/settings/changes?kind=profile").json()]
+    kinds = [c["summary"] for c in test_setup.get("/api/v1/settings/changes?kind=profile").json()]
     assert kinds[:2] == ["deleted profile prod_longer", "created profile prod_longer (extends prod_a100)"]
 
 
@@ -251,32 +262,35 @@ def fake_github(calls: list, variables: dict | None = None):
     return httpx.MockTransport(handler)
 
 
-def test_aws_page_without_a_token_explains_what_to_set(demo):
-    body = demo.get("/api/v1/aws").json()
+def test_aws_page_without_a_token_explains_what_to_set(test_setup):
+    body = test_setup.get("/api/v1/aws").json()
     assert body["github"]["ok"] is False and "ARGUS_GITHUB" in body["github"]["error"]
 
 
-def test_aws_deploy_is_refused_for_a_demo_setup_and_needs_two_people(tmp_path):
+def test_aws_deploy_needs_two_people_and_sends_no_secret(tmp_path):
+    """Plan D: AWS serves from its own GPU host, so a deploy does not depend on this machine's scoring API; it
+    always needs two people, and nothing secret goes to GitHub (the application secrets live in Secrets Manager)."""
     calls: list = []
-    repo = make_repo(tmp_path)
+    repo = make_repo(tmp_path, "configs/prod_a100.yaml")
     EnvFile(repo / ".env").update({"ARGUS_GITHUB_REPO": "acme/argus", "ARGUS_GITHUB_TOKEN": "ghp_1234567890",
-                                   "TF_VAR_allowed_cidrs": '["203.0.113.7/32"]', "TF_VAR_scoring_host": "198.51.100.4"})
+                                   "TF_VAR_allowed_cidrs": '["203.0.113.7/32"]', "TF_VAR_gpu_spot": "true",
+                                   "TF_VAR_region": "eu-west-1"})
     client, _ = client_for(repo, fake_github(calls, {"AWS_ROLE_ARN": "arn:aws:iam::1:role/argus-github-deploy"}))
     with client as c:
         status = c.get("/api/v1/aws").json()
         assert status["github"]["ok"] and status["bootstrapped"] and status["runs"]["deploy"][0]["sha"] == "abc"
-        # the API is not reachable here: its mode is unknown, so a deploy is refused unless a demo is allowed
-        assert c.post("/api/v1/aws/deploy", json={"approval": APPROVAL}).status_code == 409
-        assert c.post("/api/v1/aws/deploy", json={"allow_demo": True}).status_code == 428
-        assert c.post("/api/v1/aws/deploy", json={"allow_demo": True, "approval": APPROVAL}).status_code == 200
+        assert c.post("/api/v1/aws/deploy", json={}).status_code == 428                 # always two people
+        ok = c.post("/api/v1/aws/deploy", json={"approval": APPROVAL}).json()           # local API down: irrelevant
+        assert ok["started"] == "deploy.yml" and "fail-open" in ok["warning"]
         dispatch = [x for x in calls if "dispatches" in x[1]][-1]
-        assert dispatch[1].endswith("/deploy.yml/dispatches") and dispatch[2] == {"ref": "main", "inputs": {"allow_demo": "true"}}
-        # sync: variables + the sealed secret, never the token in clear
-        assert c.post("/api/v1/aws/sync", json={}).status_code == 200
+        assert dispatch[1].endswith("/deploy.yml/dispatches") and dispatch[2] == {"ref": "main", "inputs": {}}
+        # sync: repository variables only (the stack's region / name come from AWS_REGION / PROJECT, not TF_VARS)
+        assert c.post("/api/v1/aws/sync", json={}).status_code == 428                   # production: two people
+        assert c.post("/api/v1/aws/sync", json={"approval": APPROVAL}).status_code == 200
         sent = {x[2]["name"]: x[2]["value"] for x in calls if x[0] == "POST" and x[1].endswith("/actions/variables")}
-        assert sent["SCORING_HOST"] == "198.51.100.4" and json.loads(sent["TF_VARS"])["scoring_host"] == "198.51.100.4"
-        secret = [x for x in calls if x[1].endswith("/actions/secrets/SCORING_TOKEN")][0][2]
-        assert secret["key_id"] == "k1" and "old-token-123" not in json.dumps(calls)
+        assert sent["ALLOWED_CIDRS"] == '["203.0.113.7/32"]' and json.loads(sent["TF_VARS"]) == {"gpu_spot": "true"}
+        assert not [x for x in calls if "/actions/secrets/" in x[1]]
+        assert "old-token-1234567890" not in json.dumps(calls)
         # destroy: typed confirmation of the stack name
         assert c.post("/api/v1/aws/destroy", json={"approval": APPROVAL, "confirm": "argus"}).status_code == 400
         assert c.post("/api/v1/aws/destroy", json={"approval": APPROVAL, "confirm": "argus-prod"}).status_code == 200

@@ -1,367 +1,453 @@
-# Setting up ARGUS from scratch
+# ARGUS: setup from scratch
 
-This guide takes a machine with nothing installed to a trained fraud model served behind the Fraud Model API, with
-the UI, in numbered steps. Each step says what to run, how long it takes and how to check it worked. It is written for
-anyone who has the repository and the project's Supabase credentials, whether or not they know the project.
+This guide takes you from a clean machine to a served model, then to production training on Hyperstack and serving
+on AWS. Follow the parts in order. Each step says what to run and what you should see.
 
-- **What ARGUS is, how it is designed, every command and page:** [README.md](README.md).
-- **Taking it to a GPU VM and AWS:** [deploy/README.md](deploy/README.md), after this guide (step 14).
+| Part | What you get | Time |
+|---|---|---|
+| [A. The machine](#a-the-machine) | Git, Docker with GPU support, the code, `.env` | 30–60 min |
+| [B. Build and start](#b-build-and-start) | the UI, the platform API and MLflow running | 30 min |
+| [C. Laptop smoke test](#c-laptop-smoke-test) | the test profile trained, served and checked | 1–2 h |
+| [D. Production training on Hyperstack](#d-production-training-on-hyperstack) | `argus_prod_a100` trained on an A100, laptop copy kept | about a day |
+| [E. AWS: serve and stream](#e-aws-serve-and-stream) | the full stack in ap-south-1 serving a candidate | 1–2 h |
+| [F. Destroy](#f-destroy) | nothing left, nothing billing | 20 min |
+| [G. Linux instead of Windows](#g-linux-instead-of-windows) | the same steps with `docker compose` and `deploy/compose/*.sh` | – |
 
-Measured on the reference machine (Windows 11, Docker Desktop, 4 GB RTX 3050 Laptop GPU), 2026-11-24, unless stated.
+Commands are for **Windows PowerShell**, run from `01_argus\argus_solution\`. Linux users: read part G, then follow
+the same parts with the Linux commands. Every `.\argus.ps1` action prints the `docker compose` command it runs, so you
+can always run that command yourself.
+
+Parts B–E can also be done from the UI (Launch, Scoring, Operations, Settings). The command line and the UI run the
+same commands (`deploy/ops_actions.json`).
 
 ---
 
-## Contents
+## A. The machine
 
-| Part | Steps |
+### A1. Install the tools
+
+| Tool | Needed for | Check |
+|---|---|---|
+| Git | the code | `git --version` |
+| Docker Desktop (WSL 2 backend), or Docker Engine + Compose v2 on Linux | everything | `docker compose version` |
+| NVIDIA driver + GPU support in Docker | training, serving | `docker run --rm --gpus all nvidia/cuda:12.6.0-base-ubuntu24.04 nvidia-smi` prints your GPU |
+| Python 3.10+ | the host tools (operations agent, Hyperstack, AWS) | `python --version` |
+| OpenSSH client | part D (the Hyperstack VM) | `ssh -V` |
+| AWS CLI v2, Terraform 1.10 or newer; optionally the GitHub CLI `gh` | part E | `aws --version`, `terraform version` |
+
+The GPU must support bf16 (Ampere or newer). The test profile runs on a 4 GB laptop GPU.
+
+**Disk:** keep about 80 GB free (images, models, outputs).
+
+**Docker Desktop memory:** builds and tests are heavy. If Docker stops answering, raise `memory=` in
+`%UserProfile%\.wslconfig` and run one heavy job at a time.
+
+### A2. Get the code
+
+```powershell
+git clone <the argus repo URL> 01_argus
+cd 01_argus
+git clone <the argus_solution repo URL> argus_solution
+cd argus_solution
+```
+
+The parent folder `01_argus/` holds the client documents (`client_docs/`) and the write-ups (`day_wise/`). The
+platform mounts them for the Docs page. The solution works without them; the Docs page is then empty.
+
+### A3. Create `.env`
+
+```powershell
+copy .env.example .env
+notepad .env
+```
+
+Fill in:
+
+| Key | Where to get it | Required |
+|---|---|---|
+| `SUPABASE_URL`, `SUPABASE_KEY` | the Supabase project with the ARGUS dataset (read-only) | yes |
+| `HF_TOKEN` | huggingface.co → Settings → Access Tokens; accept the Llama 3.2 and Gemma 2 licences first | production training only |
+
+Leave the scoring tokens and the Redis password empty: they are generated (A4).
+
+`.env` is git-ignored. **Never commit it and never paste its values anywhere.** The Supabase key cannot be
+regenerated.
+
+### A4. Secrets that are generated for you
+
+`.\argus.ps1 up`, `serve`, `stream`, `apply`, `scenarios` and `loadtest` generate these when they are missing (Linux:
+see part G):
+
+| Key | Used by |
 |---|---|
-| Prepare the machine | [0. Choose your path](#0-choose-your-path) · [1. Install the prerequisites](#1-install-the-prerequisites) · [2. Get the code](#2-get-the-code) · [3. Create `.env`](#3-create-env) |
-| Run it locally | [4. Build](#4-build-the-images) · [5. Start the UI](#5-start-the-ui-stack) · [6. Download the dataset](#6-download-the-dataset) · [7. Train](#7-train-a-first-run) · [8. Serve](#8-serve-the-run) · [9. Try it](#9-try-it) |
-| Optional | [10. Real-time stream](#10-optional-the-real-time-stream) · [11. Tests](#11-optional-run-the-tests) · [12. UI operations](#12-optional-let-the-ui-run-commands-the-operations-agent) · [13. AWS rehearsal](#13-optional-rehearse-the-aws-deployment-locally) |
-| Beyond this machine | [14. GPU VM and AWS](#14-the-gpu-vm-and-aws) |
-| Day to day | [15. Stop, restart, clean up](#15-stop-restart-and-clean-up) · [16. When something goes wrong](#16-when-something-goes-wrong) · [Appendix: Linux commands](#appendix-the-same-steps-on-linux-plain-docker-compose) |
+| `ARGUS_SCORING_TOKEN` | the stream and the platform calling `POST /v1/fraud/score` |
+| `ARGUS_SCORING_ADMIN_TOKEN` | the admin API (thresholds, lists, models) |
+| `REDIS_PASSWORD` | the live feature store |
 
-**The short version** (Windows with an NVIDIA GPU, after steps 1–3):
-
-```powershell
-.\argus.ps1 build                      # step 4: ~20-30 min the first time
-.\argus.ps1 up                         # step 5: UI at http://localhost:3000
-.\argus.ps1 sync                       # step 6: the dataset
-.\argus.ps1 train local_demo           # step 7: ~50 min on a 4 GB GPU
-.\argus.ps1 serve argus_local_demo     # step 8: the Fraud Model API on :8080
-.\argus.ps1 demo                       # step 9: every CRD / LLD scenario against it
-```
+Both scoring tokens must be at least 16 characters and different. The Settings page can rotate them; it never shows
+the values.
 
 ---
 
-## 0. Choose your path
+## B. Build and start
 
-| Your machine | What you can run | Follow |
-|---|---|---|
-| Windows 10/11 with an NVIDIA GPU (Ampere or newer, 4 GB or more) | everything: UI, training, serving, stream, tests | steps 1–16 with `.\argus.ps1` |
-| Linux with an NVIDIA GPU | everything | steps 1–16, using the [Linux commands](#appendix-the-same-steps-on-linux-plain-docker-compose) |
-| No NVIDIA GPU (a Mac, an AMD / Intel GPU) | the UI, platform and MLflow only; no training or serving | steps 1–5 (`argus.ps1` detects it and adds `docker-compose.nogpu.yml`) |
-| A cloud GPU VM (Hyperstack or any Ubuntu GPU host) + AWS | the production layout | steps 1–3 here, then [deploy/README.md](deploy/README.md) |
-
-A training run needs an NVIDIA GPU with bf16 support (Ampere, RTX 30-series or newer). Older GPUs fall back to fp32:
-slower and more memory.
-
-## 1. Install the prerequisites
-
-| # | Install | Needed for | Check (expected result) |
-|---|---|---|---|
-| 1 | **Git** | getting the code | `git --version` prints a version |
-| 2 | **Docker Desktop** (Windows / Mac, WSL 2 backend on Windows) or **Docker Engine + Compose v2** (Linux) | everything runs in containers | `docker compose version` prints v2.x |
-| 3 | **NVIDIA driver** (Windows) / **driver + NVIDIA Container Toolkit** (Linux) | training and serving | `docker run --rm --gpus all nvidia/cuda:12.6.0-base-ubuntu24.04 nvidia-smi` prints your GPU |
-| 4 | **Python 3.10+** (standard library only, nothing to `pip install`) | optional tools on the host: the operations agent (step 12), the AWS rehearsal (step 13), AWS deployment | `python --version` (Linux: `python3 --version`) |
-| 5 | **Free disk: about 80 GB** | images 53 GB (the vLLM explainer image alone is 35 GB), build cache ~13 GB, models + runs ~14 GB (measured) | Docker Desktop → Settings → Resources shows the disk image location |
-
-On Windows, run every command in this guide in **PowerShell** from the repository folder. If PowerShell refuses to
-run `argus.ps1` ("running scripts is disabled"), allow local scripts once for your user:
-`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
-
-## 2. Get the code
-
-ARGUS is two repositories: this one (the solution) and the documents (client documents and write-ups). The UI's
-Docs page reads the documents from the folder one level up, so clone them in this layout:
-
-```
-01_argus/            <- github.com/6-month-fde-challenge/argus           (documents)
-  argus_solution/    <- github.com/6-month-fde-challenge/project_argus   (this repository)
-```
-
-```powershell
-git clone https://github.com/6-month-fde-challenge/argus.git 01_argus
-git clone https://github.com/6-month-fde-challenge/project_argus.git 01_argus/argus_solution
-cd 01_argus/argus_solution
-```
-
-Without the documents repository everything still works; only the Docs page is empty.
-
-**Check:** `git status` in `argus_solution` shows a clean working tree; `docker-compose.yml` and `argus.ps1` are
-there.
-
-## 3. Create `.env`
-
-All machine-specific settings live in `.env` next to `docker-compose.yml`. It is git-ignored: never commit it.
-
-```powershell
-copy .env.example .env        # Linux: cp .env.example .env
-notepad .env                  # Linux: nano .env
-```
-
-| Setting | Required? | Where to get it |
-|---|---|---|
-| `SUPABASE_URL` | **yes** | from the project owner: the Supabase project holding the `argus-data` bucket |
-| `SUPABASE_KEY` | **yes** | from the project owner (read-only use: the code only downloads) |
-| `HF_TOKEN` | only for the `prod_a100` profile | a Hugging Face token whose account accepted the Llama 3.2 and Gemma 2 licences. The local profiles use ungated models |
-| everything else | no | leave commented out; the defaults work on a single machine. Each is explained in `.env.example`, and all of them can be changed later on the UI's Settings page |
-
-Edit `.env` with an editor, not with PowerShell's `>>`: Windows PowerShell writes UTF-16, which `docker compose`
-cannot read.
-
-**Check:** `.env` exists and its two `SUPABASE_` lines have real values.
-
-## 4. Build the images
+### B1. Build the images
 
 ```powershell
 .\argus.ps1 build
 ```
 
-Builds four images: the training image (CUDA, PyTorch; about 13 GB, most of the time), the scoring image (built on
-the training image), the platform and UI, and the stream service. Every `argus.ps1` action prints the `docker compose`
-command it runs.
+The first build takes 20–30 minutes plus downloads. It builds `argus-training` first, because `argus-scoring` and
+MLflow are built on it. The vLLM image (about 35 GB) is pulled the first time you serve.
 
-- **Time:** about 20–30 minutes the first time, plus downloads. Later builds reuse every unchanged layer.
-- **Not built here:** the vLLM explainer image (35 GB) is pulled the first time you serve (step 8).
-
-**Check:** `.\argus.ps1 status` lists `argus-training`, `argus-scoring`, `argus-platform`, `argus-frontend` and
-`argus-stream`.
-
-## 5. Start the UI stack
+### B2. Start the control plane
 
 ```powershell
 .\argus.ps1 up
+start http://localhost:3000
 ```
 
-| Opens | URL |
-|---|---|
-| the UI | http://localhost:3000 |
-| the platform API (what the UI talks to) | http://localhost:8090/docs |
-| MLflow (experiment tracking, model registry) | http://localhost:5000 |
+You should see the ARGUS UI. The platform API docs are at http://localhost:8090/docs and MLflow at
+http://localhost:5000. Locally there is no login.
 
-Every port binds to 127.0.0.1 only: these pages are reachable from this machine, not the network. If a port is
-already taken, set `ARGUS_UI_PORT` (and the others listed in `.env.example`) and run `up` again.
-
-**Check:** http://localhost:3000 opens; **System** shows the GPU (or "no GPU" on a machine without one). Without an
-NVIDIA GPU, stop here: the UI, platform and MLflow are what that machine can run.
-
-## 6. Download the dataset
+### B3. Download the dataset
 
 ```powershell
 .\argus.ps1 sync
 ```
 
-Downloads the training files from the Supabase bucket into `training/data/raw/` and snapshots the feature, label,
-transaction and customer tables into `training/data/db/`. Later runs of `sync` fetch only what changed.
+This copies the Supabase dataset into `training/data/`. Later syncs only fetch changes. A training run also downloads
+it by itself when none is on disk.
 
-UI alternative: **Operations → Sync the dataset** (needs the operations agent, step 12).
-
-**Check:** the command ends with `Supabase sync -> data/raw: N downloaded, M up to date`, and `training/data/db/`
-holds four `.parquet` files. A training run started without this step downloads the dataset itself first, but
-running it here shows a credentials problem straight away.
-
-## 7. Train a first run
-
-Pick a profile. Each is a file in `training/configs/`.
-
-| Profile | What it is | Time on a 4 GB RTX 3050 (measured, models already downloaded) |
-|---|---|---|
-| `local_demo` | **the one to start with**: the full ladder, sized for a 4 GB card, measured (its week-8 gate decides the branch) | 47 min |
-| `smoke` | every stage with tiny sizes, to check the machine | a few minutes of training; the first run on a new machine also downloads the dataset and every model (101 min on the reference machine) |
-| `demo_hybrid` | demo example 1: XGBoost scores, the LLM explains (branch forced) | 69 min |
-| `demo_llm_scorer` | demo example 2: the LLM scorer; reuses `argus_demo_hybrid`, so train that first | 32 min |
-| `prod_a100` | the production models; needs an A100 80GB and `HF_TOKEN` | GPU VM only ([deploy/README.md](deploy/README.md)) |
+### B4. Optional: the operations agent
 
 ```powershell
-.\argus.ps1 train local_demo
+.\argus.ps1 agent start
 ```
 
-The first run downloads the models it uses (about 3 GB) into `training/.hf_cache/`. The run writes everything to
-`training/outputs/argus_local_demo/`.
+The Operations and Settings pages run host commands (serve, Hyperstack, AWS, scenarios) through this agent. Without
+it, those pages show the command for you to run yourself. Stop it with `.\argus.ps1 agent stop`.
 
-UI alternative: **Launch** → profile `local_demo` → **Start**. The run appears under **Runs** with its live ladder,
-loss charts and logs. Command-line runs appear there live too.
-
-**Check:** the command ends without an error; **Runs** shows `argus_local_demo` as *succeeded*; its page shows the
-holdout verdict (GO / NO-GO) and `training/outputs/argus_local_demo/report.md` exists. A NO-GO verdict is a result,
-not a failure: a 4 GB card trains small models, which do not reach the CRD targets.
-
-## 8. Serve the run
+### B5. Check the machine
 
 ```powershell
-.\argus.ps1 serve argus_local_demo
+.\argus.ps1 status
 ```
-
-Starts the **Fraud Model API** (`scoring`, port 8080) with the run's scorer, then the **vLLM explainer** (port 8000)
-with the run's explainer.
-
-- **First time:** pulls the 35 GB vLLM image. If the explainer cannot start (download cut off, not enough GPU memory),
-  scoring still runs and explanations come from templates; run the same command again to retry.
-- **One GPU, one owner:** serving and training cannot share the GPU. Stop serving before training again:
-  `.\argus.ps1 unserve`.
-- The served run is saved in `.env` (`RUN_NAME`), so a restart keeps serving it.
-
-UI alternative: **System** → start scoring, or **Operations → Serve a run**. Switch the served run later without a
-restart: **Scoring → Deployments**.
-
-**Check:** http://localhost:8080/v1/health shows `"status": "ok"`, `"scorer": "ok"` and
-`"active_run": "argus_local_demo"` (`"explainer": "ok"` once vLLM has loaded, which takes a minute or two).
-
-## 9. Try it
-
-```powershell
-.\argus.ps1 demo
-```
-
-Runs the CRD / LLD scenarios against the served run, and writes the results to
-`training/outputs/argus_local_demo/api/demo_results.json`. The scenarios are:
-- the CRD worked example;
-- known fraud and genuine payments;
-- a blocked device and an allowlisted customer;
-- invalid requests;
-- a threshold change with two-person approval;
-- the asynchronous explanation.
-
-Then, in the UI:
-
-| Page | Try |
-|---|---|
-| **Scoring** | send the ready-made samples; see the decision, risk level, reason codes and the explanation |
-| **Runs** → `argus_local_demo` | the stage results, calibration, fairness, the GO / NO-GO checklist |
-| **Rules & policy** | change a threshold (two names and a reason) and watch the change log |
-
-Load test: `.\argus.ps1 loadtest 5 60` (5 requests a second for 60 s; results in the run's `api/loadtest.json`).
-
-**Check:** `demo` prints each scenario with its HTTP status and response (the invalid requests answer 400, the rest
-200), and ends with `wrote .../api/demo_results.json`. The Scoring page returns a decision for each sample.
-
-## 10. Optional: the real-time stream
-
-```powershell
-.\argus.ps1 stream
-```
-
-Starts a local Kinesis emulator and the stream service: payments flow producer → Kinesis → Fraud Model API →
-decision and action, as they will on AWS. Open **Live stream** → **Start traffic**; **Inject attack wave** sends a
-fraud ring's burst. Stop with `.\argus.ps1 stream stop`.
-
-**Check:** the Live stream page shows decisions arriving and the pipeline strip all green.
-
-## 11. Optional: run the tests
-
-```powershell
-.\argus.ps1 test
-```
-
-Every test suite runs in containers (platform, training, scoring, stream, deploy scripts, frontend), the same suites
-CI runs on every push. Serving can stay up.
-
-**Check:** every suite reports `passed` with no failures (README section 19 lists what each suite covers).
-
-## 12. Optional: let the UI run commands (the operations agent)
-
-The **Operations** and **Settings** pages run host commands (serve, sync, build, apply settings) through a small agent
-on this machine. The platform runs inside a container, so it cannot run them itself.
-
-```powershell
-.\argus.ps1 agent start       # runs in a minimized window; status: .\argus.ps1 agent status; stop: .\argus.ps1 agent stop
-```
-
-**Check:** the Operations page shows *agent on <this machine> (windows)*. Without the agent the UI still works:
-actions wait in the queue, and each page shows the exact command to run by hand.
-
-## 13. Optional: rehearse the AWS deployment locally
-
-Before anyone deploys to AWS, the real Terraform stack can be applied to an AWS emulator on this machine, with no AWS
-account. The command runs the stream as its Fargate task would, sends traffic through it and checks the result
-(15 checks, about 5 minutes):
-
-```powershell
-.\argus.ps1 aws-local up      # needs a served run (step 8)
-.\argus.ps1 aws-local down    # remove it
-```
-
-Details, the checks and what an emulator cannot show:
-[deploy/README.md, section 4](deploy/README.md#4-rehearse-the-aws-stack-locally-optional-no-aws-account).
-
-## 14. The GPU VM and AWS
-
-The production layout trains and serves on a cloud GPU VM, and runs the real-time path on AWS (Kinesis, Fargate,
-S3 audit, CloudWatch), deployed by GitHub Actions. [deploy/README.md](deploy/README.md) is the step-by-step runbook:
-
-1. Configuration checklist, then the optional local rehearsal (step 13 here).
-2. Create the VM, then run one command on it: `PROFILE=prod bash deploy/hyperstack/pipeline.sh`. It sets up, trains,
-   serves and tests, unattended.
-3. From your PC: `python deploy/ops.py check`, then `python deploy/ops.py up`.
-4. Tick the first-deployment checklist.
-
-## 15. Stop, restart and clean up
-
-| To | Run | What is kept |
-|---|---|---|
-| stop serving (free the GPU) | `.\argus.ps1 unserve` | everything |
-| stop everything | `.\argus.ps1 down` | images, data, models, runs, `.env` |
-| start again later | `.\argus.ps1 up`, then `.\argus.ps1 serve` (serves the run saved in `.env`) | – |
-| update to the latest code | `git pull`, then `.\argus.ps1 build` and `.\argus.ps1 up` | everything |
-
-**Where state lives** (all git-ignored, all under this folder):
-
-| Folder / file | Holds | Recreated by |
-|---|---|---|
-| `.env` | your settings and keys | step 3 (keep it: it cannot be regenerated) |
-| `training/data/` | the dataset | `.\argus.ps1 sync` |
-| `training/.hf_cache/` | downloaded models | the next training run |
-| `training/outputs/<run>/` | each trained run | training it again |
-| `training/outputs/mlruns/` | MLflow experiments and registry | training runs |
-| `training/outputs/_platform/`, `_scoring/` | job history, operations log, change log; rules and audit log | the platform and API, on first use |
-
-**Remove everything** (frees about 80 GB; afterwards, start again at step 4):
-
-```powershell
-.\argus.ps1 aws-local down                                                   # 1. the AWS rehearsal, if one ran
-docker rm -f $(docker ps -aq --filter label=argus.job)                       # 2. finished training-job containers
-docker compose --profile serve --profile stream --profile job down --volumes --rmi all   # 3. services, their volumes and images
-docker rmi motoserver/moto:5.2.5 hashicorp/terraform:1.14.0                  # 4. the rehearsal's images
-docker volume rm argus-tf-plugins                                            #    and its Terraform cache
-docker rmi argus-platform:test argus-stream:test python:3.12.16-slim-bookworm   # 5. images built by `test`
-docker builder prune --all --force                                           # 6. the build cache
-```
-
-An error on a line that has nothing to remove (`requires at least 1 argument`, `No such image`) is harmless.
-
-Then delete `training/data`, `training/.hf_cache` and the run folders in `training/outputs` you no longer need. Keep
-`.env`.
-
-## 16. When something goes wrong
-
-| Symptom | Fix |
-|---|---|
-| `argus.ps1 cannot be loaded ... running scripts is disabled` | `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` |
-| `env file ... .env not found` | step 3: create `.env` next to `docker-compose.yml` |
-| `could not select device driver "nvidia"` | no NVIDIA GPU visible to Docker: check step 1 #3. On a machine without one, use `argus.ps1` (it adds `docker-compose.nogpu.yml`) |
-| `sync` or training fails with an authentication or DNS error from Supabase | the `SUPABASE_URL` / `SUPABASE_KEY` values in `.env`; a paused free-tier Supabase project must be restored by its owner |
-| `Port ... is already allocated` | another program uses the port: set the matching `ARGUS_*_PORT` in `.env`, then `.\argus.ps1 up` |
-| `no trained run '<name>' in training/outputs` on `serve` | train it first (step 7) or name a run that exists: the folders in `training/outputs/` |
-| Training waits with "stop serving to free the GPU" | `.\argus.ps1 unserve`, then it starts by itself |
-| Out of GPU memory during training | use `local_demo` or `smoke` on a small card; stop serving first |
-| The explainer does not start | scoring still works (template explanations); `.\argus.ps1 logs explainer`, then `serve <run>` again |
-| An Operations action stays *queued* | the agent is not running: step 12, or run the command the page shows |
-
-More: [README.md section 20](README.md#20-troubleshooting), and for the VM and AWS
-[deploy/README.md section 10](deploy/README.md#10-troubleshooting). Logs of any service: `.\argus.ps1 logs <service>`
-(`platform`, `scoring`, `explainer`, `stream`, ...) or `.\argus.ps1 logs <job id>` for a training job.
 
 ---
 
-## Appendix: the same steps on Linux (plain `docker compose`)
+## C. Laptop smoke test
 
-`argus.ps1` only wraps these commands. Run them from the repository folder.
+The test profile `smoke` runs **every stage** of the ladder with tiny models. Its runs are tagged `test`: they prove
+the code works, and they are never served in production.
 
-| Step | Command |
+### C1. Train
+
+```powershell
+.\argus.ps1 train smoke
+```
+
+Or in the UI: **Launch** → profile `smoke` → **Start**, then follow **Runs** → `smoke`. Expect 30–60 minutes on a
+small GPU. `training/outputs/smoke/report.md` has the results. A NO-GO verdict is normal for tiny models.
+
+If a stage fails, the run page shows which one and why. Fix the cause, then re-run from that stage: open the run →
+**Re-run stages**, or
+`docker compose run --rm trainer python -m argus_ft.pipeline --config configs/smoke.yaml --stages <stage>,... --no-sync`.
+
+### C2. Switch the API to the test setup
+
+The Fraud Model API runs the production profile by default and only activates `candidate` runs. To serve a test run,
+switch it to the test setup:
+
+- UI: **Settings** → Serving profile → `configs/smoke.yaml` → Save → Apply; or
+- by hand: add `SCORING_CONFIG=configs/smoke.yaml` to `.env`.
+
+`/v1/health` then reports `"setup": "test"`, and the Live stream page shows a test-setup banner. Never put a test
+setup behind real payments.
+
+### C3. Serve
+
+```powershell
+.\argus.ps1 serve smoke
+```
+
+This starts `redis`, `vllm-scorer` (when the run has an FP8 scorer), `scoring` and the vLLM `explainer` (when the run
+has an AWQ explainer). Check it:
+
+```powershell
+curl.exe http://localhost:8080/v1/health
+```
+
+You should see `"active_run": "smoke"`, `"setup": "test"`, `"feature_store"` with `"backend": "redis"`, and `"status":
+"ok"` (`"degraded"` while the explainer is not up: explanations then come from templates).
+
+### C4. Run the scenarios
+
+```powershell
+.\argus.ps1 scenarios
+```
+
+It runs every CRD / LLD scenario (worked example, fraud vs genuine, blocked device, two-person thresholds, allowlist,
+400, 401, support lookup, change log), restores every change and exits non-zero on any mismatch. Results go to
+`training/outputs/_scoring/scenarios/`.
+
+### C5. Try it from the UI
+
+- **Scoring:** send a sample transaction; see the decision, reason codes and explanation.
+- **Rules & policy:** change a threshold with two names (for example `test-requester` and `test-approver`) and a
+  reason.
+- **Live stream:** `.\argus.ps1 stream`, then **Start traffic**. Decisions, live recall and precision, and the drift
+  panel appear.
+
+### C6. Optional: load test and drift
+
+```powershell
+.\argus.ps1 loadtest 5 60     # 5 requests/s for 60 s -> training/outputs/smoke/api/loadtest.json
+docker compose --profile serve exec scoring python -m argus_api.drift
+```
+
+### C7. Back to production settings
+
+```powershell
+.\argus.ps1 stream stop
+.\argus.ps1 unserve
+```
+
+Remove `SCORING_CONFIG` from `.env` (or set it back to `configs/prod_a100.yaml` on the Settings page) before you
+serve a production run.
+
+---
+
+## D. Production training on Hyperstack
+
+The production run `argus_prod_a100` needs an A100 80 GB. A Hyperstack VM is created for the run through the
+Hyperstack API, trains, and is deleted afterwards. A copy of the run is downloaded to `training/outputs/` on your
+machine.
+
+### D1. Settings
+
+1. Hyperstack console → API keys → create one.
+2. An SSH key pair: `ssh-keygen -t ed25519 -f $HOME\.ssh\id_ed25519` (skip if you have one).
+3. In `.env`:
+
+| Key | Value |
 |---|---|
-| 4. Build | `docker compose build trainer && docker compose --profile serve build scoring && docker compose build platform frontend && docker compose --profile stream build stream` |
-| 5. Start the UI | `docker compose up -d` |
-| 6. Dataset | `docker compose run --rm --no-deps trainer python -m argus_ft.supabase_data` |
-| 7. Train | `docker compose run --rm trainer python -m argus_ft.pipeline --config configs/local_demo.yaml --no-sync` |
-| 8. Serve | put `RUN_NAME=argus_local_demo` and `EXPLAINER_RUN=argus_local_demo` in `.env`, then `docker compose --profile serve up -d --force-recreate scoring explainer` |
-| 9. Try it | `docker compose --profile serve exec scoring python -m argus_api.demo --run argus_local_demo --url http://localhost:8080` |
-| 10. Stream | `docker compose --profile stream up -d kinesis stream` |
-| 12. Agent | `python3 deploy/agent.py` (the GPU VM installs it as the systemd service `argus-agent`) |
-| 13. AWS rehearsal | `python3 deploy/local/rehearse.py up` |
-| 15. Stop | `docker compose --profile serve --profile stream --profile job down` |
+| `HYPERSTACK_API_KEY` | the API key (required) |
+| `HYPERSTACK_SSH_KEY` | only if your key is not `~/.ssh/id_ed25519` |
+| `HYPERSTACK_REGION`, `HYPERSTACK_FLAVOR`, `HYPERSTACK_IMAGE` | only to change the defaults `CANADA-1`, `n3-A100x1`, `Ubuntu Server 22.04 LTS R550 CUDA 12.4 with Docker` |
+| `HYPERSTACK_MAX_HOURS` | only to change the overrun guard (prod 30 h, smoke 3 h) |
+| `HF_TOKEN` | required for production (gated models) |
 
-Without an NVIDIA GPU on Linux: `export COMPOSE_FILE=docker-compose.yml:docker-compose.nogpu.yml` before step 5.
+Check the image is offered in your region: `python deploy/hyperstack/hs.py list --images`.
 
-On a GPU VM, use the scripts in `deploy/hyperstack/` instead. They also install Docker and the NVIDIA toolkit,
-generate tokens and set up the agent: [deploy/README.md](deploy/README.md).
+If the AWS stack is already up (part E), run `python deploy/ops.py handover-env --write` first. The VM then also
+uploads the finished run straight to AWS.
+
+### D2. Optional: a smoke run on Hyperstack first
+
+```powershell
+python deploy/hyperstack/hs.py pipeline --profile smoke
+```
+
+About 30 minutes. It proves the VM, the image and the data download work before you spend a day on production.
+
+### D3. Train
+
+```powershell
+python deploy/hyperstack/hs.py pipeline --profile prod
+```
+
+The same as `.\argus.ps1 hyperstack pipeline --profile prod`, as `PROFILE=prod bash deploy/hyperstack/pipeline.sh`
+on Linux, and as Operations → Hyperstack in the UI.
+
+The pipeline runs unattended: create the VM → copy the code and training settings → setup → train → upload the bundle
+to AWS (when the hand-over is set) → download the laptop copy → delete the VM. Follow it from a second terminal with
+`python deploy/hyperstack/hs.py logs`.
+
+The VM is deleted on every exit, except when a finished run exists only on the VM. Then the pipeline keeps the VM and
+says so: run `python deploy/hyperstack/hs.py download argus_prod_a100`, then `python deploy/hyperstack/hs.py delete`.
+
+### D4. Check the result
+
+```powershell
+.\argus.ps1 report argus_prod_a100
+```
+
+Open **Runs** → `argus_prod_a100`. Look at the gate decision (LLM or HYBRID), the holdout verdict (GO / NO-GO) and the
+run status. Only a **candidate** (measured and GO) can be served in production.
+
+### D5. Step by step instead
+
+```powershell
+python deploy/hyperstack/hs.py create
+python deploy/hyperstack/hs.py push
+python deploy/hyperstack/hs.py setup --profile prod
+python deploy/hyperstack/hs.py check
+python deploy/hyperstack/hs.py train --profile prod --wait
+python deploy/hyperstack/hs.py download argus_prod_a100
+python deploy/hyperstack/hs.py delete
+```
+
+`hs.py status` shows the VM this machine created; `hs.py list` shows every ARGUS VM. **Always end with `delete`:** the
+VM bills by the hour.
+
+---
+
+## E. AWS: serve and stream
+
+Everything runs in ap-south-1: the GPU host (scoring, vLLM scorer and explainer, Redis), the console behind ALB +
+Cognito, MLflow, Kinesis and the stream, the audit archive and the alarms. Costs and details:
+[deploy/README.md](deploy/README.md).
+
+### E1. AWS credentials and settings
+
+1. Sign in with the AWS CLI to an account where you may create IAM roles, VPCs and EC2 GPU instances (`aws configure`
+   or `aws sso login`). Check: `aws sts get-caller-identity`.
+2. Optional settings in `.env`:
+
+| Key | Purpose |
+|---|---|
+| `TF_VAR_alert_email` | alarms and the weekly report by e-mail (confirm the SNS mail) |
+| `TF_VAR_allowed_cidrs` | who may open the console (default: this machine's public IP) |
+| `TF_VAR_audit_lock_mode`, `TF_VAR_audit_lock_days` | real production: `COMPLIANCE` and `1827`. The default (`GOVERNANCE`, 1 day) keeps a test stack destroyable |
+
+3. Optional: `gh auth login`, so `up` also wires GitHub Actions (CI deploys of `main`).
+
+### E2. Check, then bring it up
+
+```powershell
+python deploy/ops.py check     # read-only: tools, identity, settings, name clashes, quotas
+python deploy/ops.py up        # check -> bootstrap -> images, code, data -> terraform apply -> secrets -> URLs
+```
+
+(Or `.\argus.ps1 aws check` and `.\argus.ps1 aws up`.) Fix anything `check` reports before `up`. `up` prints the
+console URL at the end; the GPU host keeps building its images for some minutes after that.
+
+`up` also runs `python deploy/ops.py secrets`: it copies the training settings from `.env` to Secrets Manager, for
+retraining from AWS. The values are never printed.
+
+### E3. Add users
+
+```powershell
+python deploy/ops.py user add <your e-mail> mlops approver
+python deploy/ops.py user add <a colleague's e-mail> approver
+python deploy/ops.py user list
+```
+
+Groups: `analyst`, `approver`, `support`, `mlops`. Each user gets a temporary password by e-mail; the first sign-in
+sets a password and an authenticator app (MFA). A change that needs two people is approved by a **different** user on
+the **Approvals** page.
+
+### E4. Hand the trained run over to AWS
+
+If the run was trained before the stack existed, send the laptop copy:
+
+```powershell
+python deploy/ops.py handover-env --write                  # the bucket and the upload-only key into .env
+python deploy/hyperstack/hs.py handover argus_prod_a100     # laptop copy -> S3 hand-over
+```
+
+The registrar Lambda checks every sha256, copies the run to `models/argus_prod_a100/`, registers it in MLflow and
+e-mails you. If that fails, `python deploy/ops.py register argus_prod_a100` runs it again.
+
+### E5. Serve the candidate
+
+Either:
+
+- console → **Scoring** → Deployments → activate `argus_prod_a100`; or
+- `python deploy/ops.py serve argus_prod_a100`.
+
+Only a `candidate` is accepted. Activation records the run in the SSM active-run parameter. If the GPU host already
+has the run loaded, the API switches at once. Otherwise the console answers "installing": the host downloads the run,
+checks `bundle.json` and restarts its services. For those few minutes payments are decided by the fail-open rule.
+
+Check:
+
+```powershell
+python deploy/ops.py status
+```
+
+It prints the URLs, the services, the GPU host, the active run and its health, and the alarms.
+
+### E6. Stream
+
+Console → **Live stream** → **Start traffic**. Decisions go to Kinesis, Firehose archives them to the audit bucket,
+and BLOCK actions go to SNS. The drift job runs daily on the GPU host at 00:30 UTC (06:00 IST).
+
+### E7. Retraining from AWS (optional)
+
+Console → **Launch** → Training VM, or:
+
+```powershell
+python deploy/ops.py retrain start --profile prod
+python deploy/ops.py retrain status
+python deploy/ops.py retrain stop --vm-id <id>
+```
+
+The retrain Lambda creates the Hyperstack VM with the settings from Secrets Manager. A reaper deletes overrunning VMs
+every 30 minutes.
+
+---
+
+## F. Destroy
+
+```powershell
+python deploy/ops.py down --all
+python deploy/ops.py audit            # anything still tagged Project=argus?
+python deploy/hyperstack/hs.py list   # any ARGUS VM left?
+```
+
+`down` empties the audit bucket and destroys the whole stack (models, audit archive, database, secrets, registries).
+`--all` also removes the bootstrap state bucket and the CI role. AWS deletes the KMS key 7 days later (its minimum).
+
+Your laptop copies in `training/outputs/` survive. To bring a model back later: `ops.py up`,
+`ops.py handover-env --write`, `hs.py handover <run>`, `ops.py serve <run>`. No retraining is needed.
+
+Locally:
+
+```powershell
+.\argus.ps1 down      # stops every container; data, runs and models stay on disk
+```
+
+---
+
+## G. Linux instead of Windows
+
+The same steps, with `docker compose` and the scripts in `deploy/compose/`. Run everything from `argus_solution/`.
+
+| Step | Windows | Linux |
+|---|---|---|
+| A4 secrets | generated by `argus.ps1` | `bash -c 'source deploy/common.sh; for k in ARGUS_SCORING_TOKEN ARGUS_SCORING_ADMIN_TOKEN REDIS_PASSWORD; do env_ensure_secret $k; done'` (or Settings → generate) |
+| B1 build | `.\argus.ps1 build` | `docker compose build trainer && docker compose --profile serve build scoring && docker compose build platform frontend && docker compose --profile stream build stream` |
+| B2 start | `.\argus.ps1 up` | `docker compose up -d` |
+| B3 dataset | `.\argus.ps1 sync` | `docker compose run --rm --no-deps trainer python -m argus_ft.supabase_data` |
+| B4 agent | `.\argus.ps1 agent start` | `python3 deploy/agent.py` (in its own terminal, or as a service) |
+| B5 check | `.\argus.ps1 status` | `bash deploy/compose/check.sh` (`--full`: also CUDA, gated models, tests) |
+| C1 train | `.\argus.ps1 train smoke` | `docker compose run --rm trainer python -m argus_ft.pipeline --config configs/smoke.yaml --no-sync` |
+| C3 serve | `.\argus.ps1 serve smoke` | `bash deploy/compose/serve.sh smoke` |
+| C4 scenarios | `.\argus.ps1 scenarios` | `docker compose --profile serve exec -T scoring python -m argus_api.scenarios --config configs/smoke.yaml --url http://localhost:8080` |
+| settings change | `.\argus.ps1 apply <services>` | `bash deploy/compose/apply.sh <services>` |
+| stream | `.\argus.ps1 stream` | `docker compose --profile stream up -d floci stream` |
+| stop serving | `.\argus.ps1 unserve` | `bash deploy/compose/serve.sh stop` |
+| D Hyperstack | `python deploy/hyperstack/hs.py pipeline --profile prod` | `PROFILE=prod bash deploy/hyperstack/pipeline.sh` (step by step: `deploy/hyperstack/vm.sh` and `bundle.sh`) |
+| E AWS | `python deploy/ops.py ...` | `python3 deploy/ops.py ...` |
+| stop all | `.\argus.ps1 down` | `docker compose --profile serve --profile stream --profile job down` |
+
+`deploy/compose/serve.sh` generates `REDIS_PASSWORD`, but **not** the two scoring tokens. Generate them once (row A4)
+before the first `docker compose up`.
+
+---
+
+## If something goes wrong
+
+| Symptom | Fix |
+|---|---|
+| `docker run --gpus all ...` fails | install or update the NVIDIA driver; Docker Desktop: WSL 2 backend; Linux: the NVIDIA Container Toolkit |
+| Health shows no active run, reason "test run" | step C2: serving `smoke` needs the test setup |
+| Activation refused: bundle check or feature version | the run's files changed, or older code built it: download it again, or retrain |
+| Every decision says `FEATURES_DEGRADED` | Redis is down or slow: `.\argus.ps1 logs redis` |
+| A training job stays queued | serving holds the GPU: `.\argus.ps1 unserve` |
+| Hyperstack: image not offered | `hs.py list --images`, then set `HYPERSTACK_IMAGE` |
+| AWS: `check` reports a name clash or a quota | follow its message; see [deploy/README.md, section 10](deploy/README.md#10-troubleshooting) |
+
+More: [README.md, section 20](README.md#20-troubleshooting).

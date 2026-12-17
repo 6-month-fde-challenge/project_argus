@@ -1,8 +1,8 @@
 import { AnimatePresence, motion } from "motion/react";
-import { Activity, Cpu, ExternalLink } from "lucide-react";
+import { Activity, Cpu, ExternalLink, LogOut, UserRound } from "lucide-react";
 import { Link, NavLink, Outlet, useLocation } from "react-router";
-import { useGpu, useServices } from "@/shared/api/queries";
-import { ServingModeBadge } from "@/shared/ui/governance";
+import { useGpu, useMe, useServices } from "@/shared/api/queries";
+import { ServingBadge } from "@/shared/ui/governance";
 import { cn, ratio } from "@/shared/lib/utils";
 import { Tip } from "@/shared/ui/overlays";
 import { FEATURES } from "./features";
@@ -11,7 +11,9 @@ import type { NavSection } from "./feature";
 const SECTIONS: NavSection[] = ["Operate", "Models", "Serve", "Knowledge"];
 
 function Sidebar() {
-  const items = FEATURES.flatMap((f) => (f.nav ? [f.nav] : [])).sort((a, b) => a.order - b.order);
+  const { data: me } = useMe();
+  const aws = me?.deployment === "aws";
+  const items = FEATURES.flatMap((f) => (f.nav && !(aws && f.nav.localOnly) ? [f.nav] : [])).sort((a, b) => a.order - b.order);
   return (
     <aside className="glass sticky top-0 hidden h-screen w-60 shrink-0 flex-col border-r border-line md:flex">
       <div className="flex items-center gap-3 px-5 py-5">
@@ -47,7 +49,7 @@ function Sidebar() {
           );
         })}
       </nav>
-      <div className="border-t border-line px-5 py-3 text-[10px] text-muted">VKPayments · Project ARGUS · local demo</div>
+      <div className="border-t border-line px-5 py-3 text-[10px] text-muted">VKPayments · Project ARGUS</div>
     </aside>
   );
 }
@@ -66,6 +68,7 @@ function ServicePill({ name, status, href }: { name: string; status?: string; hr
 
 function TopBar() {
   const { data: svc } = useServices();
+  const { data: me } = useMe();
   const { data: gpu } = useGpu(3000);
   const g = gpu?.gpus?.[0];
   const memPct = ratio(g?.memory_used_mb, g?.memory_total_mb) ?? 0;
@@ -79,9 +82,23 @@ function TopBar() {
         <ServicePill name="platform" status={svc ? "ok" : "down"} />
         <ServicePill name="scoring" status={svc?.scoring} />
         <ServicePill name="vLLM" status={svc?.explainer} />
+        {svc?.feature_store && (
+          <Tip content={svc.feature_store.backend === "memory"
+            ? "No Redis: live features are kept in the scoring API's memory and lost at restart (set REDIS_URL)"
+            : `Live feature store: ${svc.feature_store.reads} reads, ${svc.feature_store.degraded_reads} scored without history (Redis slow or down), ${svc.feature_store.write_errors} write errors`}>
+            <span><ServicePill name="Redis" status={svc.feature_store.backend === "memory" ? "memory" : svc.feature_store.status} /></span>
+          </Tip>
+        )}
         <ServicePill name="MLflow" status={svc?.mlflow} href={svc?.mlflow === "ok" ? svc.mlflow_url : undefined} />
         {svc?.stream === "ok" && <ServicePill name="stream" status="ok" />}
-        {svc?.scoring === "ok" && <Link to="/settings" className="ml-1"><ServingModeBadge mode={svc.serving_mode} demoModel={svc.demo_model} /></Link>}
+        {svc?.scoring === "ok" && <Link to="/settings" className="ml-1"><ServingBadge serving={{ setup: svc.serving_setup ?? "unknown", active_run: svc.active_run ?? null, active_run_status: svc.active_run_status ?? null }} /></Link>}
+        {me?.user && (
+          <Tip content={`Signed in as ${me.email ?? me.user} · roles: ${me.groups.join(", ") || "none"}`}>
+            <span className="ml-2 flex items-center gap-1.5 rounded-full border border-line bg-white/[0.03] px-2.5 py-1 text-[11px] text-muted">
+              <UserRound className="h-3.5 w-3.5 text-brand" />{me.user}
+              {me.logout_url && <a href={me.logout_url} className="ml-1 hover:text-ink" aria-label="Sign out"><LogOut className="h-3.5 w-3.5" /></a>}
+            </span>
+          </Tip>)}
         {g && (
           <Tip content={`${g.name}: ${g.memory_used_mb} / ${g.memory_total_mb} MB, ${g.utilization_pct}% util, ${g.temperature_c}°C`}>
             <span className="ml-2 flex items-center gap-2 rounded-full border border-line bg-white/[0.03] px-2.5 py-1 text-[11px] text-muted">

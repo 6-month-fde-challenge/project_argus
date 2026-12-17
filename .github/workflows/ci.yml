@@ -1,5 +1,6 @@
 # Every test suite + infrastructure checks, on every pull request and push. deploy.yml calls it before deploying.
 # No GPU here: the ML suites run on CPU torch; the ladder itself is exercised by the smoke profile on a GPU host.
+# AWS: every suite runs against Floci (deploy/local/test_floci.py), never real AWS and never a fake.
 name: ci
 on:
   pull_request:
@@ -17,18 +18,24 @@ jobs:
       fail-fast: false
       matrix:
         suite: [platform, stream, ml]
+    env:
+      ARGUS_FLOCI_URL: http://argus-test-floci:4566
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
+      - name: AWS emulator for the tests (Floci, the only one; removed again at the end)
+        run: |
+          python deploy/local/test_floci.py up --publish
+          echo "127.0.0.1 argus-test-floci" | sudo tee -a /etc/hosts   # the name its URLs carry, from this runner
       - name: platform API (routes, jobs, events, SSE, upstreams)
         if: matrix.suite == 'platform'
         run: |
           pip install -r platform/requirements-dev.txt
           cd platform && python -m pytest -q
-      - name: stream service (generator, fail-open, store, API, Kinesis via moto)
+      - name: stream service (generator, fail-open, store, API, Kinesis, SNS, CloudWatch, S3 on Floci)
         if: matrix.suite == 'stream'
         run: |
           pip install -r stream/requirements-dev.txt
@@ -38,8 +45,13 @@ jobs:
         run: |
           pip install torch==2.14.0 --index-url https://download.pytorch.org/whl/cpu   # same version, CPU build
           pip install -r training/requirements.txt pytest==9.2.0                      # exactly the training image
+          pip install -r scoring_api/requirements.txt                                 # + the scoring image's extras
+          pip install https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl  # redaction tests (as in the image)
           cd training && python -m pytest -q
           cd ../scoring_api && PYTHONPATH=../training:. python -m pytest -q -p no:cacheprovider tests
+      - name: remove the AWS emulator and what it started
+        if: always()
+        run: python deploy/local/test_floci.py down
 
   frontend:
     runs-on: ubuntu-latest
@@ -57,6 +69,8 @@ jobs:
 
   infrastructure:
     runs-on: ubuntu-latest
+    env:
+      ARGUS_FLOCI_URL: http://argus-test-floci:4566
     steps:
       - uses: actions/checkout@v4
       - uses: hashicorp/setup-terraform@v3
@@ -68,9 +82,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: deploy/ops.py logic (settings carried to CI, allow-list, Fraud Model API check)
-        run: pip install pytest==9.2.0 && python -m pytest -q -p no:cacheprovider deploy/tests
-      - name: shellcheck (GPU VM scripts)
-        run: shellcheck -x -S warning deploy/hyperstack/*.sh
+      - name: AWS emulator for the tests (Floci, the only one; removed again at the end)
+        run: |
+          python deploy/local/test_floci.py up --publish
+          echo "127.0.0.1 argus-test-floci" | sudo tee -a /etc/hosts   # the name its URLs carry, from this runner
+      - name: deploy logic (ops.py, serving refusals, Hyperstack + bundle tools, Lambdas; AWS on Floci)
+        run: pip install -r deploy/tests/requirements.txt && python -m pytest -q -p no:cacheprovider deploy/tests
+      - name: remove the AWS emulator and what it started
+        if: always()
+        run: python deploy/local/test_floci.py down
+      - name: shellcheck (training VM, compose host and shared scripts)
+        run: shellcheck -x -S warning deploy/common.sh deploy/hyperstack/*.sh deploy/compose/*.sh
       - name: compose file
         run: touch .env && docker compose --profile serve --profile stream --profile job config --quiet

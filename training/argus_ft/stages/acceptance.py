@@ -12,19 +12,29 @@ on the holdout split (Jan-Feb 2026). No stage trains on it or selects with it, a
                recall at review capacity, PR and ROC curves
   latency      p50 / p99 of single-transaction scoring in-process: the served scorer's share of the 250 ms budget
                (OBJ-10). The network, feature lookup and explainer add to it; argus_api.loadtest measures end to end.
-  verdict      GO when the served scorer meets every applicable target at the policy thresholds, else NO-GO with the
-               failing objectives. OBJ-04 (uplift over XGBoost) applies only when an LLM scores.
+  memorisation FR-ML-13: the `memorisation` stage's report must exist and pass (no >= 8-token verbatim reproduction of
+               training text by the teacher or the explainer); a missing or failed report is NO-GO.
+  verdict      GO when the served scorer meets every applicable target at the policy thresholds and FR-ML-13 passes,
+               else NO-GO with the failing objectives. OBJ-04 (uplift over XGBoost) applies only when an LLM scores.
+  drift        drift_reference.json (MLOPS-02, LLD 5.5): 10-bin reference distributions of every argus_features
+               feature and of the served scorer's calibrated probability, on the validation split (its natural
+               distribution, the rows stage 8 scored). The scoring API's daily drift job computes PSI against it.
 """
 from __future__ import annotations
 
 import json
 import time
+from datetime import datetime, timezone
 
 import numpy as np
+import pandas as pd
 import torch
 
+from argus_features import FEATURE_KEYS
+from argus_features.drift import reference
+
 from .. import data as D
-from ..branch import check
+from ..run_status import measured
 from ..db import transaction_facts
 from ..metrics import (POLICY_THRESHOLDS, apply_calibration, at_review_capacity, at_threshold, curves, ece, per_code_f1,
                        ranking, threshold_for_precision, threshold_for_recall)
@@ -197,6 +207,41 @@ def objectives(served: dict, xgb: dict | None, served_name: str, lat: dict, targ
     ]
 
 
+def memorisation_objective(run_dir) -> dict:
+    """FR-ML-13 from memorisation/report.json: pass only when the report exists and passed."""
+    f = run_dir / "memorisation" / "report.json"
+    report = json.loads(f.read_text()) if f.exists() else None
+    worst = None if report is None else report.get("longest_verbatim_run")
+    return {"id": "FR-ML-13", "name": "no verbatim reproduction of training text (>= 8 tokens)", "value": worst,
+            "target": f"< {report.get('min_run', 8) if report else 8} tokens",
+            "pass": bool(report and report.get("passed")),
+            **({"note": "memorisation/report.json is missing: run the memorisation stage"} if report is None else
+               {"note": f"{report.get('leaks', 0)} leaking samples of {report.get('samples', 0)}"})}
+
+
+def drift_reference(ctx, served_name: str) -> dict:
+    """drift_reference.json: every compute_features key + the served scorer's calibrated probability, on the
+    validation rows the served scorer was scored on in stage 7/1 (validation keeps its natural fraud rate)."""
+    preds = ctx.load_preds(f"{served_name}_val")
+    calib = ctx.run_dir / "calibration" / f"{served_name}.json"
+    if preds is None or not calib.exists():
+        raise RuntimeError(f"no validation scores / calibrator for '{served_name}': run the calibrate stage first")
+    ids, logits = preds
+    probs = apply_calibration(json.loads(calib.read_text()), logits[:, 0])
+    feats = pd.read_parquet(ctx.run_dir / "features" / "features.parquet", columns=["transaction_id", *FEATURE_KEYS])
+    feats = feats.set_index("transaction_id").loc[[str(i) for i in ids]]
+    return {
+        "version": 1,
+        "run": ctx.cfg.run_name,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "source": f"validation split, natural distribution: {len(ids)} transactions scored by {served_name} "
+                  "(calibrated probability)",
+        "n": len(ids),
+        "features": {k: reference(feats[k].tolist()) for k in FEATURE_KEYS},
+        "score": {**reference([float(p) for p in probs], kind="numeric"), "missing": 0.0},
+    }
+
+
 def run(ctx) -> dict:
     facts = transaction_facts(ctx.cfg.db_dir)
     rows = ctx.sft("holdout")  # eval.max_rows caps it the same way as validation (seeded sample across the period)
@@ -223,27 +268,26 @@ def run(ctx) -> dict:
 
     lat = latency(ctx, served_name, rows)
     checks = objectives(scorers[served_name], scorers.get("xgboost"), served_name, lat, ctx.cfg.acceptance.targets)
+    checks.append(memorisation_objective(ctx.run_dir))
+    drift = drift_reference(ctx, served_name)
+    ctx.save_json("drift_reference.json", drift)
     failing = [c["id"] for c in checks if c["pass"] is False]
     verdict = "GO" if not failing else "NO-GO"
-    # A run that is not a measured one (argus_ft.branch: forced gate.mode, a missing or forced gate decision, or a
-    # served scorer that differs from the measured decision) is a demo: its numbers are real, but it is never
-    # promotable - whatever the objectives say.
-    branch = check(ctx.run_dir, ctx.cfg.gate.mode)
-    forced = branch["forced"]
-    promotable = verdict == "GO" and not forced
+    # The verdict is about the numbers; whether the run may ever decide live payments also needs it to be a measured
+    # production run (argus_ft.run_status): a test-profile run, or one whose served scorer differs from what the
+    # week-8 gate measured, is never promotable - whatever the objectives say.
+    test_run = bool(ctx.cfg.get("test_run"))
+    is_measured, not_measured_reason, measured_decision = measured(ctx.run_dir)
+    promotable = verdict == "GO" and is_measured and not test_run
     ctx.save_json("acceptance/verdict.json", {"served": served_name, "verdict": verdict, "failing": failing,
-                                              "gate_mode": ctx.cfg.gate.mode, "promotable": promotable,
-                                              "forced_reason": branch["reason"], "objectives": checks})
+                                              "test_run": test_run, "measured": is_measured, "promotable": promotable,
+                                              "not_measured_reason": not_measured_reason, "objectives": checks})
     ctx.events.emit("metric", name="acceptance_verdict", value=verdict)
     return {
         "split": "holdout", "rows": len(ids), "fraud": int(labels.sum()), "served": served_name,
         "scorers": scorers, "latency": lat, "objectives": checks, "verdict": verdict, "failing": failing,
-        "gate_mode": ctx.cfg.gate.mode, "forced_branch": forced, "forced_reason": branch["reason"],
-        "measured_branch": branch["measured"], "promotable": promotable,
+        "test_run": test_run, "measured": is_measured, "not_measured_reason": not_measured_reason,
+        "measured_branch": measured_decision, "promotable": promotable,
+        "drift_reference": {"file": "drift_reference.json", "source": drift["source"], "n": drift["n"],
+                            "features": len(drift["features"])},
     }
-
-
-def forced_branch(cfg) -> bool:
-    """True when the profile overrides the week-8 gate (gate.mode hybrid / llm): demo profiles only, never production.
-    The full run-level rule (decision file, served vs measured branch) is argus_ft.branch.check."""
-    return (cfg.get("gate") or {}).get("mode", "auto") != "auto"

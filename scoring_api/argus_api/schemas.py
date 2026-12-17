@@ -1,4 +1,8 @@
-"""Request / response contract: exactly CRD Section 10.2-10.3, validated as in LLD Section 4.1."""
+"""Request / response contract: CRD Section 10.2-10.3, validated as in LLD Section 4.1.
+
+One optional extension: `payment_channel` (the dataset's channel token, e.g. UPI). The prompt's [TXN] and [HIST]
+lines carry the channel (LLD 5.3) and training saw it; a caller that sends it removes that train/serve gap, a caller
+that does not gets `unk`, exactly the CRD 10.2 contract (README: Deviations from the client documents)."""
 from __future__ import annotations
 
 import re
@@ -39,6 +43,8 @@ class TransactionIn(BaseModel):
     customer_location: Location | None = None
     merchant_location: Location
     account_age: int = Field(ge=0)
+    # optional extension; cleaned into the prompt exactly as training cleaned the dataset's value (clean_token)
+    payment_channel: str | None = Field(default=None, max_length=32)
 
     @field_validator("transaction_amount")
     @classmethod

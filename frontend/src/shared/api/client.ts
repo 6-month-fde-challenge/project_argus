@@ -1,4 +1,6 @@
 /** Typed HTTP client for the ARGUS platform API (same origin: nginx proxies /api to the platform). */
+import { toast } from "sonner";
+
 export const API_BASE = "/api/v1";
 
 export class ApiError extends Error {
@@ -49,3 +51,12 @@ export const api = {
 
 export const errorMessage = (e: unknown) =>
   e instanceof ApiError ? e.message : e instanceof Error ? e.message : String(e);
+
+/** With a login (AWS console) a change that needs two people is parked for an approver: not an error. */
+export const isPendingApproval = (e: unknown) => e instanceof ApiError && e.code === "APPROVAL_PENDING";
+
+/** The one way pages report a failed call: a pending approval is news, not a failure. */
+export const showError = (e: unknown) => {
+  if (isPendingApproval(e)) toast.info("Sent for approval", { description: errorMessage(e) });
+  else toast.error(errorMessage(e));
+};

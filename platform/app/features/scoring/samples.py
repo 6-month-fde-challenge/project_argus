@@ -1,7 +1,13 @@
-"""Sample scoring requests for the playground: the CRD 10.2 worked example plus real validation transactions."""
+"""Sample scoring requests for the playground: the CRD 10.2 worked example plus real validation transactions.
+
+Every sample is stamped with the current time when it is handed out: the API accepts transaction_time only within
++-15 minutes of its clock (LLD 4.1). Time-of-day signals (R03 odd hours) therefore follow the real clock.
+"""
 from __future__ import annotations
 
+import copy
 import json
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
@@ -22,6 +28,9 @@ def _request(row) -> dict:
         "device_id": row.device_id if isinstance(row.device_id, str) else None, "customer_age": int(row.customer_age),
         "customer_location": loc(row.customer_location), "merchant_location": loc(row.merchant_location),
         "account_age": int(row.account_age),
+        # the API's optional extension: the channel the model saw in training (prompt [TXN] / [HIST], LLD 5.3)
+        **({"payment_channel": row.payment_channel}
+           if isinstance(getattr(row, "payment_channel", None), str) and row.payment_channel else {}),
     }
 
 
@@ -40,7 +49,7 @@ def _from_dataset(files: tuple[tuple[str, float], ...]) -> list[dict]:
     df = pd.concat(pd.read_parquet(f) for f, _ in files)
     picks = [("Known fraud (validation)", df[df.fraud_label == 1].head(3)),
              ("Genuine payment (validation)", df[df.fraud_label == 0].head(3)),
-             ("Night-time gaming", df[(df.merchant_category == "gaming") & (df.transaction_time.dt.hour < 2)].head(2))]
+             ("Gaming (originally night-time)", df[(df.merchant_category == "gaming") & (df.transaction_time.dt.hour < 2)].head(2))]
     out = []
     for label, rows in picks:
         for i, (_, row) in enumerate(rows.iterrows(), 1):
@@ -51,7 +60,11 @@ def _from_dataset(files: tuple[tuple[str, float], ...]) -> list[dict]:
 
 def sample_requests(data_dir: Path) -> list[dict]:
     crd = {"label": "CRD 10.2 worked example (TX98231)", "request": CRD_EXAMPLE,
-           "note": "not in the dataset: scored from request fields only (FEATURES_DEGRADED)"}
+           "note": "a customer with no history in the feature store: a cold start (history features empty)"}
     invalid = {"label": "Invalid: negative amount", "request": {**CRD_EXAMPLE, "transaction_id": "TX_BAD", "transaction_amount": -5},
                "note": "expect HTTP 400 INVALID_REQUEST (FR-API-02)"}
-    return [crd, *_from_dataset(_dataset_files(str(data_dir))), invalid]
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    out = copy.deepcopy([crd, *_from_dataset(_dataset_files(str(data_dir))), invalid])  # never mutate the cache
+    for sample in out:
+        sample["request"]["transaction_time"] = now
+    return out

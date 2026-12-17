@@ -12,8 +12,18 @@ WORKDIR /workspace
 COPY requirements.txt .
 RUN pip install --retries 10 --timeout 120 -r requirements.txt
 
+# spaCy NER models for Presidio (redact stage): lg for production, sm for the smoke profile. Pinned to spaCy 3.8.
+ARG SPACY_MODELS=https://github.com/explosion/spacy-models/releases/download
+RUN pip install --retries 10 --timeout 120 \
+        "${SPACY_MODELS}/en_core_web_lg-3.8.0/en_core_web_lg-3.8.0-py3-none-any.whl" \
+        "${SPACY_MODELS}/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl"
+
+# argus_features: the feature + prompt library shared by training and the scoring API (which builds FROM this image).
+# PYTHONPATH makes both packages importable from any working directory.
+ENV PYTHONPATH=/workspace
+COPY argus_features ./argus_features
 COPY argus_ft ./argus_ft
 COPY configs ./configs
 
 # data/, outputs/ and the HF cache are bind-mounted by docker-compose so they survive the container
-CMD ["python", "-m", "argus_ft.pipeline", "--config", "configs/local_demo.yaml"]
+CMD ["python", "-m", "argus_ft.pipeline", "--config", "configs/prod_a100.yaml"]

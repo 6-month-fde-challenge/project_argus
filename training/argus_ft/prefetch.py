@@ -1,7 +1,7 @@
 """Download every model a profile will use into the Hugging Face cache before training starts.
 
     python -m argus_ft.prefetch --config configs/prod_a100.yaml
-    docker compose run --rm trainer python -m argus_ft.prefetch --config configs/demo_hybrid.yaml
+    docker compose run --rm trainer python -m argus_ft.prefetch --config configs/smoke.yaml
 
 A long GPU run should never stop at stage 2 because a gated model (Llama 3.2, Gemma 2) needs a licence that the
 HF_TOKEN account has not accepted, or spend paid GPU-VM time downloading weights. This reads the profile (pilot

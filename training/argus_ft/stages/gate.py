@@ -4,10 +4,9 @@ Compares the pilot winner with XGBoost on the same validation rows - the LATER h
 pilot did not select on (pilot/selected.json `boundary_id`) - and records the measured decision:
   LLM    (uplift >= gate.min_uplift) -> every stage runs; the LLM scores.
   HYBRID (otherwise)                 -> XGBoost scores, the LLM only explains: the LLM scorer stages are skipped.
-`gate.mode` decides which branch the run takes:
-  auto   - follow the measured decision (Figure 4)
-  hybrid - always the HYBRID branch    } for demos that must show a given branch; the measured decision
-  llm    - always the LLM-scorer branch }  is still reported next to the branch taken
+The run always follows the measured decision. The one exception is the test profile (`test_run: true`, smoke.yaml):
+it still measures and records the decision, but runs the LLM-scorer branch so that every stage is exercised; such a
+run is tagged `test` (argus_ft.run_status) and never decides live payments in production.
 """
 from __future__ import annotations
 
@@ -22,8 +21,7 @@ LLM_SCORER_STAGES = ["sft_scorer", "distill_scorer"]
 
 def run(ctx) -> dict:
     c = ctx.cfg.gate
-    if c.mode not in ("auto", "hybrid", "llm"):
-        raise ValueError(f"gate.mode must be auto, hybrid or llm, got {c.mode!r}")
+    test_run = bool(ctx.cfg.get("test_run"))
     pilot = json.loads((ctx.run_dir / "pilot" / "selected.json").read_text())
     llm_ids, llm_logits = ctx.load_preds(pilot["preds"])
     xgb_ids, xgb_logits = ctx.load_preds("xgboost_val")
@@ -45,12 +43,13 @@ def run(ctx) -> dict:
 
     uplift = round((llm["pr_auc"] or 0.0) - (xgb["pr_auc"] or 0.0), 4)
     decision = "LLM" if uplift >= c.min_uplift else "HYBRID"
-    branch = decision if c.mode == "auto" else c.mode.upper()
-    ctx.save_json("gate/decision.json", {"decision": decision, "mode": c.mode, "branch": branch, "uplift": uplift, **pilot})
+    branch = "LLM" if test_run else decision
+    ctx.save_json("gate/decision.json",
+                  {"decision": decision, "branch": branch, "test_run": test_run, "uplift": uplift, **pilot})
     return {
         "same_rows": int(later.sum()), "judged_on": judged_on, "llm": f"{pilot['teacher']} | {pilot['format']}",
         "llm_pr_auc": llm["pr_auc"], "xgboost_pr_auc": xgb["pr_auc"],
         "uplift": uplift, "required_uplift": c.min_uplift,
-        "decision": decision, "mode": c.mode, "branch": branch,
+        "decision": decision, "branch": branch, "test_run": test_run,
         "skip_stages": LLM_SCORER_STAGES if branch == "HYBRID" else [],  # read by the pipeline runner
     }

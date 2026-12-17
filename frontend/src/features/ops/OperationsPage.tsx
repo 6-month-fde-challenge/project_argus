@@ -3,12 +3,12 @@ import { CirclePlay, ListChecks, Square, Terminal, Wrench } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 import { toast } from "sonner";
-import { api, errorMessage } from "@/shared/api/client";
+import { api, errorMessage, showError } from "@/shared/api/client";
 import { keys } from "@/shared/api/queries";
 import type { Approval, OpsAction, OpsActionDef, OpsCatalog, OpsParam } from "@/shared/api/types";
 import { cn, fmt } from "@/shared/lib/utils";
 import { Badge, Button, Card, CardBody, CardHeader, EmptyState, ErrorState, Input, Label, NativeSelect, PageHeader, Skeleton, StatusBadge } from "@/shared/ui/core";
-import { AgentNote, ApprovalFields, approvalReady, CommandLine, emptyApproval, ServingModeBadge } from "@/shared/ui/governance";
+import { AgentNote, ApprovalFields, approvalReady, CommandLine, emptyApproval, ServingBadge } from "@/shared/ui/governance";
 import { Dialog } from "@/shared/ui/overlays";
 
 type Params = Record<string, unknown>;
@@ -55,9 +55,8 @@ function ParamInput({ p, value, onChange, cat }: { p: OpsParam; value: unknown; 
       return (
         <NativeSelect value={String(value ?? "")} onChange={(e) => onChange(e.target.value)}>
           <option value="">choose…</option>
-          <option value="prod">prod (prod_a100: the only profile for live traffic)</option>
-          <option value="demo">demo (forced branches: demonstrations only)</option>
-          <option value="smoke">smoke (tiny sizes: health run)</option>
+          <option value="prod">prod (prod_a100: the production run)</option>
+          <option value="smoke">smoke (test profile: tiny models, never served live)</option>
           {cat.profiles.filter((x) => !["base", "smoke"].includes(x)).map((r) => <option key={r} value={r}>{r}</option>)}
         </NativeSelect>);
     case "serving_config":
@@ -78,7 +77,7 @@ function RunDialog({ action, cat, onClose, onQueued }: { action: OpsActionDef; c
   const run = useMutation({
     mutationFn: () => api.post<OpsAction>("/ops/actions", { action: action.name, params, approval: action.approval_needed ? approval : undefined }),
     onSuccess: (a) => { toast.success(`${a.label} queued`); onQueued(a); onClose(); },
-    onError: (e) => toast.error(errorMessage(e)),
+    onError: (e) => showError(e),
   });
   const unsupported = os && !action[os];
   return (
@@ -127,7 +126,7 @@ function LogView({ id }: { id: string }) {
   const cancel = useMutation({
     mutationFn: () => api.post(`/ops/actions/${id}/cancel`),
     onSuccess: () => { toast.success("Cancel requested"); qc.invalidateQueries({ queryKey: keys.opsAction(id) }); },
-    onError: (e) => toast.error(errorMessage(e)),
+    onError: (e) => showError(e),
   });
   return (
     <Card><CardHeader title={action ? action.label : "…"} subtitle={action && <>{action.id} · {fmt.ago(action.created)}{action.requested_by && ` · ${action.requested_by} → ${action.approved_by}`}{action.message && ` · ${action.message}`}</>}
@@ -160,7 +159,7 @@ export default function OperationsPage() {
     <>
       <PageHeader eyebrow="Operate" title="Operations"
         subtitle="The GPU VM's scripts (deploy/hyperstack) and argus.ps1, run from here through the operations agent on the host. Every action shows its command: the same command works by hand."
-        actions={<div className="flex items-center gap-2"><ServingModeBadge mode={cat?.serving.mode} demoModel={cat?.serving.active_run_forced} reason={cat?.serving.active_run_forced_reason} /><AgentNote agent={cat?.agent} /></div>} />
+        actions={<div className="flex items-center gap-2"><ServingBadge serving={cat?.serving} /><AgentNote agent={cat?.agent} /></div>} />
       {error ? <ErrorState error={error} /> : isLoading || !cat ? <Skeleton className="h-96" /> : (
         <div className="grid gap-5 xl:grid-cols-[1fr_1.3fr]">
           <div className="space-y-5">

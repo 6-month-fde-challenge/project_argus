@@ -1,39 +1,62 @@
 #!/usr/bin/env bash
-# Run ON the VM. One ladder run of a profile in tmux session "train" (survives SSH drops). Same command as
-# `.\argus.ps1 train` / the UI's Launch page, so the run shows up live in the UI too.
+# Run ON the training VM. One ladder run of a profile in tmux session "train" (survives SSH drops); when it finishes,
+# the run's bundle (bundle.json with every file's sha256) is uploaded to the S3 hand-over prefix if the VM has the
+# hand-over settings (ARGUS_MODEL_BUCKET, ARGUS_HANDOVER_KEY_ID / _SECRET in .env).
 #
-#   bash deploy/hyperstack/train.sh prod_a100                       # the A100 profile
-#   bash deploy/hyperstack/train.sh demo_hybrid                     # any training/configs/<profile>.yaml
-#   bash deploy/hyperstack/train.sh smoke --stages calibrate,acceptance,registry
-#   bash deploy/hyperstack/train.sh prod_a100 --set pilot.max_steps=30
-#   FORCE=1 bash deploy/hyperstack/train.sh ...                     # replace a run still in progress
-#   SYNC=1  ...                                                     # download data changes first (default: cached)
+#   PROFILE=prod  bash deploy/hyperstack/train.sh                  # prod_a100: the production run
+#   PROFILE=smoke bash deploy/hyperstack/train.sh                  # the test profile
+#   PROFILE=prod  bash deploy/hyperstack/train.sh --set pilot.max_steps=30   # extra pipeline arguments
+#   RUN_NAME=argus_prod_202612 PROFILE=prod bash deploy/hyperstack/train.sh   # another run name than the profile's
+#   UPLOAD_ONLY=1 bash deploy/hyperstack/train.sh <run>            # no training: upload an existing run's bundle
+#   NO_UPLOAD=1 ...                                                # train, keep the run on the VM only
+#   FORCE=1 ...                                                    # replace a run still in progress
+#   SYNC=1  ...                                                    # download data changes first (default: cached)
 # Follow:  tail -f training/outputs/_logs/train.log      or  tmux attach -t train   (detach: Ctrl-B then D)
+# Done when the log's last line is "[train.sh] finished with exit code N" (N=0: trained and, if set, uploaded).
 set -euo pipefail
-source "$(dirname "$0")/_common.sh"
-PROFILE="${1:?usage: bash deploy/hyperstack/train.sh <profile> [pipeline args...]}"; shift
-[ -f "training/configs/$PROFILE.yaml" ] || die "no profile training/configs/$PROFILE.yaml"
+source "$(dirname "$0")/../common.sh"
+
+if [ "${UPLOAD_ONLY:-0}" = "1" ]; then
+  RUN="${1:?usage: UPLOAD_ONLY=1 bash deploy/hyperstack/train.sh <run>}"
+  exec bash deploy/hyperstack/upload.sh "$RUN"
+fi
+
+PROFILE="$(resolve_profile)" || exit 1
+CFG="$(config_for_profile "$PROFILE")"
+RUN="$(run_for_profile "$PROFILE")"
+[ -f "training/configs/$CFG.yaml" ] || die "no profile training/configs/$CFG.yaml"
+if [ -n "${RUN_NAME:-}" ]; then   # another run name than the profile's (the retrain Lambda dates its runs)
+  [[ "$RUN_NAME" =~ ^[a-z0-9][a-z0-9_-]{1,62}$ ]] || die "RUN_NAME: lower-case letters, digits, _ and - (2-63)"
+  RUN="$RUN_NAME"
+fi
+[ -n "$RUN" ] || die "training/configs/$CFG.yaml has no run_name"
 
 if tmux has-session -t train 2>/dev/null; then
   [ "${FORCE:-0}" = "1" ] || die "a training run is in progress (tmux 'train'): tail -f $LOGS/train.log, or FORCE=1 to replace it"
   tmux kill-session -t train
 fi
-if curl -fs --max-time 2 "http://localhost:$SCORING_PORT/v1/health" >/dev/null 2>&1; then
-  info "stopping serving to free the GPU (start it again with serve.sh)"
-  compose --profile serve stop scoring explainer
-fi
 
 # shellcheck disable=SC2206  # $DOCKER is "docker" or "sudo docker"
-CMD=($DOCKER compose run --rm trainer python -m argus_ft.pipeline --config "configs/$PROFILE.yaml")
+CMD=($DOCKER compose run --rm -T trainer python -m argus_ft.pipeline --config "configs/$CFG.yaml")
 [ "${SYNC:-0}" = "1" ] || CMD+=(--no-sync)
+[ -z "${RUN_NAME:-}" ] || CMD+=(--set "run_name=$RUN")
 CMD+=("$@")
+UPLOAD=1
+[ "${NO_UPLOAD:-0}" = "1" ] && UPLOAD=0
+{ [ -n "$(env_get ARGUS_MODEL_BUCKET)" ] && [ -n "$(env_get ARGUS_HANDOVER_KEY_ID)" ]; } || UPLOAD=0
 LOG="$ROOT/$LOGS/train.log"
 RUNNER="$ROOT/$LOGS/.train_runner.sh"  # what tmux runs: exact argv, any quoting, under bash
 {
   echo "#!/usr/bin/env bash"
   printf 'cd %q\n' "$ROOT"
   printf '{ echo %q; %s; } 2>&1 | tee -a %q\n' "> ${CMD[*]}" "$(printf '%q ' "${CMD[@]}")" "$LOG"
-  printf 'echo "[train.sh] finished with exit code ${PIPESTATUS[0]}" | tee -a %q\n' "$LOG"
+  echo 'code=${PIPESTATUS[0]}'
+  if [ "$UPLOAD" = "1" ]; then
+    # a finished run is handed over even when acceptance said NO-GO: the registrar records it as rejected
+    printf 'if [ -f %q ]; then bash deploy/hyperstack/upload.sh %q 2>&1 | tee -a %q; up=${PIPESTATUS[0]}; [ "$code" = 0 ] && code=$up; fi\n' \
+      "training/outputs/$RUN/report.json" "$RUN" "$LOG"
+  fi
+  printf 'echo "[train.sh] finished with exit code $code" | tee -a %q\n' "$LOG"
 } > "$RUNNER"
 : > "$LOG"
 tmux new-session -d -s train "bash '$RUNNER'"
@@ -41,6 +64,7 @@ sleep 10
 if ! tmux has-session -t train 2>/dev/null && ! grep -q "finished with exit code 0" "$LOGS/train.log"; then
   tail -n 30 "$LOGS/train.log"; die "training failed to start"
 fi
-echo "Training $PROFILE started (tmux 'train')."
-echo "  follow : tail -f $LOGS/train.log        (done at '=== done in N min')"
-echo "  UI     : Runs page (through the SSH tunnel: bash deploy/hyperstack/remote.sh tunnel)"
+echo "Training $PROFILE (configs/$CFG.yaml -> training/outputs/$RUN) started in tmux 'train'."
+echo "  follow : tail -f $LOGS/train.log"
+[ "$UPLOAD" = "1" ] && echo "  then   : uploaded to s3://$(env_get ARGUS_MODEL_BUCKET)/handover/$RUN/ (the registrar registers it)" \
+  || echo "  then   : the run stays on this VM (no hand-over settings, or NO_UPLOAD=1): download it with hs.py download $RUN"

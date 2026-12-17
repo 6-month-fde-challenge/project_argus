@@ -1,13 +1,16 @@
 /** Shapes returned by the ARGUS platform API (app/features/*). Kept loose where the training report is free-form. */
 export type RunStatus = "queued" | "running" | "succeeded" | "failed" | "interrupted" | "incomplete" | "empty";
-export type StageStatus = "pending" | "running" | "ok" | "failed" | "skipped" | "reused";
+export type StageStatus = "pending" | "running" | "ok" | "failed" | "skipped";
+/** argus_ft/run_status.py (the same rule in the scoring API, the registry and the platform). candidate = measured,
+ *  GO on the holdout: the only status that can go live in production. test = smoke profile, never served live. */
+export type ModelStatus = "candidate" | "rejected" | "unverified" | "test";
 
 export interface Progress { label: string; done: number; total: number; ts: string }
 export interface LastStep { step: number; max_steps: number; loss: number | null; learning_rate: number | null; epoch: number | null }
 
 export interface Job {
   id: string; run_name: string; profile: string; status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
-  overrides: string[]; stages: string[] | null; reuse_from: string | null; command: string[];
+  overrides: string[]; stages: string[] | null; command: string[];
   created_at: string; started_at: string | null; finished_at: string | null; exit_code: number | null; message: string | null;
   container_id: string | null;
 }
@@ -15,14 +18,13 @@ export interface Job {
 export interface Gate {
   decision: string;          // what the week-8 gate measured
   branch?: string;           // what the run actually did (LLM when its LLM scorer stage trained)
-  mode?: string;             // the run's own gate.mode: auto, or hybrid / llm = forced (demo)
-  forced?: boolean;          // not a measured run (same rule as acceptance / registry / scoring API): a demo
-  forced_reason?: string | null;
+  test_run?: boolean;        // smoke profile: the gate measured, the LLM branch ran anyway to exercise every stage
   uplift: number; llm_pr_auc: number; xgboost_pr_auc: number;
 }
 
 export interface RunSummary {
-  name: string; status: RunStatus; profile: string | null; reused_from: string | null; gpu: string | null;
+  name: string; status: RunStatus; profile: string | null; gpu: string | null;
+  run_status: ModelStatus; run_status_reason: string | null;
   total_minutes: number | null; stages_done: number; stages_total: number; current_stage: string | null;
   progress: Progress | null; last_step: LastStep | null; gate: Gate | null;
   pilot_winner: { teacher: string; format: string; pr_auc: number } | null; scorer: "LLM" | "XGBoost" | null;
@@ -31,7 +33,7 @@ export interface RunSummary {
 
 export interface LadderRow {
   index: number; name: string; status: StageStatus; minutes: number | null; peak_gpu_gb: number | null;
-  reused_from: string | null; progress: Progress | null; last_step: LastStep | null; error: string | null;
+  progress: Progress | null; last_step: LastStep | null; error: string | null;
 }
 
 export interface RunDetail extends RunSummary {
@@ -47,10 +49,9 @@ export interface LossPoint { step: number; loss: number | null; learning_rate: n
 
 export interface ProfileSummary {
   name: string; extends: string | null; description: string; run_name: string; stages: string[];
-  gate_mode: string | null; reuse_from: string | null;
+  test_run?: boolean;      // the test profile (smoke): its runs are tagged test and never served in production
   error?: string;          // set when the profile cannot be resolved (bad YAML, extends loop)
   built_in?: boolean;      // ships with the repository: editable, never deleted from the UI
-  serving_mode?: "production" | "demo";   // its api: section (allow_forced_runs)
   models?: Record<string, string>;
 }
 export interface ProfileDetail extends ProfileSummary { yaml: string; resolved: Record<string, any> }
@@ -58,9 +59,13 @@ export interface ProfileDetail extends ProfileSummary { yaml: string; resolved: 
 export interface ServicesStatus {
   platform: string; docker: string; containers: Record<string, string>; scoring: string; explainer: string;
   mlflow: string; mlflow_url: string; gpu_jobs: string[]; stream?: string;
-  serving_mode?: "production" | "demo" | "unknown";  // production = demo runs refused
+  serving_setup?: "production" | "test" | "unknown";  // production = only candidates go live
   active_run?: string | null;
-  demo_model?: boolean;    // the API serves a demo setup right now
+  active_run_status?: ModelStatus | null;
+  test_setup?: boolean;    // the API runs the smoke test profile right now
+  // the live feature store (Redis, LLD 3.1) as the scoring API reports it; degraded reads = scored without history
+  feature_store?: { status: "ok" | "down"; backend: "redis" | "memory"; reads: number; degraded_reads: number; write_errors: number } | null;
+  scorer_backend?: "vllm" | "inprocess" | null;
   agent?: boolean;         // the operations agent is running on the host
 }
 export interface GpuSnapshot {
@@ -77,9 +82,9 @@ export interface SampleRequest { label: string; request: Record<string, any>; no
 /* ----------------------------------------------------------------- governance (Settings / Operations / AWS) */
 export interface Approval { requested_by: string; approved_by: string; reason: string }
 export interface ServingMode {
-  configured: { config: string; mode: string; error?: string }; live_mode: string | null; production: boolean;
-  mode: "production" | "demo" | "unknown"; active_run: string | null; active_run_forced: boolean;
-  active_run_forced_reason: string | null; mismatch: boolean;
+  configured: { config: string; setup: string; error?: string }; live_setup: string | null; production: boolean;
+  setup: "production" | "test" | "unknown"; active_run: string | null; active_run_status: ModelStatus | null;
+  active_run_status_reason: string | null; mismatch: boolean;
 }
 export interface AgentStatus {
   online: boolean; seen: boolean; os?: "linux" | "windows"; host?: string; platform?: string; repo?: string;
@@ -125,4 +130,23 @@ export interface AwsStatus {
   serving: ServingMode; github: { ok: boolean; repo?: string; error?: string };
   variables: Record<string, string | null | undefined>; runs: Record<string, WorkflowRun[]>;
   stream: { url: string; remote: boolean; up: boolean }; bootstrapped?: boolean; stack?: string;
+}
+
+/* ----------------------------------------------------------------- sign-in (AWS console) and approvals */
+export interface Me {
+  auth: "none" | "alb-cognito"; deployment: "local" | "aws"; user: string | null; email: string | null;
+  groups: ("analyst" | "approver" | "support" | "mlops")[]; logout_url: string | null;
+}
+export interface ApprovalItem {
+  id: string; created: number; status: "pending" | "approving" | "approved" | "rejected" | "failed" | "expired";
+  what: string; reason: string; requested_by: string; approver_roles: string[]; method: string; path: string;
+  decided_by: string | null; decided_at: number | null; result: { status: number; body: unknown } | null; can_decide: boolean;
+}
+export interface TrainingVm { id: string | number; name: string; status: string; created_at?: string; run_name?: string; profile?: string }
+
+/* ----------------------------------------------------------------- drift (MLOPS-02) */
+export interface DriftResult {
+  run: string; checked_at: string; hours: number; threshold: number; n?: number;
+  status: "ok" | "drift" | "too_few" | "no_reference"; message?: string;
+  psi_max?: number | null; psi_score?: number | null; psi?: Record<string, number | null>; drifted?: string[];
 }
