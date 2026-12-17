@@ -464,3 +464,41 @@ def test_services_that_mount_the_code_write_no_bytecode_into_the_checkout():
 def test_clean_knows_the_sidecar_image_the_rehearsal_pulls():
     """Floci's ECS starts the console task and pulls its outputs-sync sidecar: `clean` left that image behind."""
     assert rehearse.AWS_CLI_IMAGE == "public.ecr.aws/aws-cli/aws-cli:2.27.50"
+
+
+def test_the_rehearsal_creates_the_compose_network_as_compose_would_and_removes_it_again(monkeypatch):
+    """Rehearsing before anything was served created argus_solution_default without compose's labels: `docker compose
+    up` then failed ("incorrect label com.docker.compose.network"), and `down` left the network behind."""
+    calls = []
+
+    def fake(*a, **k):
+        calls.append(a)
+        return "img" if a[0] == "images" else ""
+    monkeypatch.setattr(rehearse, "docker", fake)
+    rehearse.preflight()
+    create = next(c for c in calls if c[:2] == ("network", "create"))
+    assert create[-1] == rehearse.NETWORK
+    for label in (f"com.docker.compose.project={rehearse.PROJECT}", "com.docker.compose.network=default",
+                  "io.argus.rehearsal=true"):
+        assert label in create
+
+    state = {"label": True, "attached": False, "removed": False}
+
+    def down_docker(*a, **k):
+        if a[:2] == ("network", "ls"):
+            return "net" if state["label"] or "label=io.argus.rehearsal=true" not in a else ""
+        if a[:2] == ("ps", "-aq") and any(x.startswith("network=") for x in a):
+            return "c1" if state["attached"] else ""
+        if a[:2] == ("network", "rm"):
+            state["removed"] = True
+        return ""
+    monkeypatch.setattr(rehearse, "docker", down_docker)
+    monkeypatch.setattr(rehearse, "leftovers", lambda: [])
+    rehearse.down()
+    assert state["removed"]
+    state.update(removed=False, attached=True)
+    rehearse.down()                                                   # the user's served stack still uses it
+    assert not state["removed"]
+    state.update(attached=False, label=False)
+    rehearse.down()                                                   # compose's own network: not ours
+    assert not state["removed"]

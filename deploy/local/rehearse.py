@@ -50,7 +50,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))   # dockerclean, next t
 
 ROOT = Path(__file__).resolve().parents[2]
 # the compose network (where `scoring` runs): <project>_default, the project being the folder name unless overridden
-NETWORK = os.environ.get("COMPOSE_PROJECT_NAME", ROOT.name).lower() + "_default"
+PROJECT = os.environ.get("COMPOSE_PROJECT_NAME", ROOT.name).lower()
+NETWORK = PROJECT + "_default"
+# when nothing is served yet, the rehearsal creates the compose network itself: with compose's labels (compose refuses
+# a network of that name without them) and its own, so `down` removes it again once nothing uses it
+NETWORK_LABELS = {"com.docker.compose.project": PROJECT, "com.docker.compose.network": "default",
+                  "io.argus.rehearsal": "true"}
 FLOCI_IMAGE = "floci/floci:2.7.0"
 TF_IMAGE = "hashicorp/terraform:1.14.0"
 # the console task's sidecar image (var.aws_cli_image): Floci's ECS pulls it when it starts that task
@@ -179,7 +184,7 @@ def preflight() -> None:
     if not docker("images", "-q", STREAM_IMAGE, capture=True, quiet=True):
         sys.exit(f"{STREAM_IMAGE} is missing: docker compose --profile stream build stream")
     if not docker("network", "ls", "-q", "--filter", f"name=^{NETWORK}$", capture=True, quiet=True):
-        docker("network", "create", NETWORK)
+        docker("network", "create", *[x for k, v in NETWORK_LABELS.items() for x in ("--label", f"{k}={v}")], NETWORK)
     print("docker ok, stream image present, network", NETWORK)
     if not docker("ps", "-q", "--filter", "label=com.docker.compose.service=scoring", capture=True, quiet=True):
         print("WARNING: no Fraud Model API is running (.\\argus.ps1 serve <run>): every decision will be the fail-open "
@@ -282,6 +287,9 @@ def down() -> None:
         left += remove_floci_networks(since, run)
     if exists(VOLUME, run):
         run("volume", "rm", VOLUME)
+    ours = run("network", "ls", "-q", "--filter", f"name=^{NETWORK}$", "--filter", "label=io.argus.rehearsal=true")
+    if ours and not run("ps", "-aq", "--filter", f"network={NETWORK}"):
+        run("network", "rm", NETWORK)                               # created by preflight, unused now
     left += [f"volume {VOLUME}"] if exists(VOLUME, run) else []
     if left:
         sys.exit(f"could not remove: {left}")

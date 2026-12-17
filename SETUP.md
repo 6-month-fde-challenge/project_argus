@@ -7,7 +7,7 @@ on AWS. Follow the parts in order. Each step says what to run and what you shoul
 |---|---|---|
 | [A. The machine](#a-the-machine) | Git, Docker with GPU support, the code, `.env` | 30–60 min |
 | [B. Build and start](#b-build-and-start) | the UI, the platform API and MLflow running | 30 min |
-| [C. Laptop smoke test](#c-laptop-smoke-test) | the test profile trained, served and checked | 1–2 h |
+| [C. Laptop smoke test](#c-laptop-smoke-test) | the test profile trained, served and checked; the AWS stack rehearsed on Floci | 1–2 h |
 | [D. Production training on Hyperstack](#d-production-training-on-hyperstack) | `argus_prod_a100` trained on an A100, laptop copy kept | about a day |
 | [E. AWS: serve and stream](#e-aws-serve-and-stream) | the full stack in ap-south-1 serving a candidate | 1–2 h |
 | [F. Destroy](#f-destroy) | nothing left, nothing billing | 20 min |
@@ -134,6 +134,17 @@ it, those pages show the command for you to run yourself. Stop it with `.\argus.
 .\argus.ps1 status
 ```
 
+### B6. Run the tests
+
+```powershell
+.\argus.ps1 test
+```
+
+About 10 minutes. Each suite (platform, training, scoring, stream, deploy, frontend) runs in its own container. Every
+AWS call goes to a throwaway **Floci** AWS emulator, never to real AWS, and no account is needed. You should see every
+suite pass and, at the end, `test Floci removed`. Nothing is left behind except the cached emulator images (about
+2 GB, kept for the next run). Details: [README.md, section 19](README.md#19-tests).
+
 ---
 
 ## C. Laptop smoke test
@@ -206,7 +217,34 @@ It runs every CRD / LLD scenario (worked example, fraud vs genuine, blocked devi
 docker compose --profile serve exec scoring python -m argus_api.drift
 ```
 
-### C7. Back to production settings
+### C7. Rehearse the AWS stack on Floci (no AWS account)
+
+With the smoke run still served (C3), apply the **real** Terraform stack to Floci and run the stream task against it:
+
+```powershell
+.\argus.ps1 aws-local up       # or: python deploy/local/rehearse.py up; UI: Operations -> Rehearse the AWS stack locally
+```
+
+About 10 minutes. It creates every resource of the AWS stack on the emulator, then runs the stream task from its task
+definition with real traffic against your served API. It ends with a table of checks and
+`21 of 21 checks passed` / `Rehearsal PASSED`. The checks include: all resources created, a second plan changes
+nothing, Kinesis, Firehose, secrets, the Fraud Model API reached, decisions published, the BLOCK alert on SNS, CloudWatch
+metrics and alarms, the schedules and a Lambda run. What an emulator cannot show (IAM enforcement, the load balancer,
+Cognito, the GPU host, quotas) is listed in [deploy/README.md, sections 8 and 9](deploy/README.md#8-rehearse-the-aws-stack-locally-no-account).
+
+Some payments in the attack wave are approved by the fail-open rule on a small laptop GPU: the burst exceeds the
+stream's 300 ms budget. That is the CRD rule (FR-API-01) working, not a failure.
+
+Remove it, with every container, volume and network it started:
+
+```powershell
+.\argus.ps1 aws-local down
+```
+
+The same Terraform files then deploy to real AWS unchanged (part E): the emulator settings live only in
+`deploy/local/floci_override.tf`, applied to a copy.
+
+### C8. Back to production settings
 
 ```powershell
 .\argus.ps1 stream stop
@@ -407,6 +445,7 @@ Locally:
 
 ```powershell
 .\argus.ps1 down      # stops every container; data, runs and models stay on disk
+.\argus.ps1 clean     # removes everything local AWS testing left, the cached emulator images too
 ```
 
 ---
@@ -429,6 +468,9 @@ The same steps, with `docker compose` and the scripts in `deploy/compose/`. Run 
 | settings change | `.\argus.ps1 apply <services>` | `bash deploy/compose/apply.sh <services>` |
 | stream | `.\argus.ps1 stream` | `docker compose --profile stream up -d floci stream` |
 | stop serving | `.\argus.ps1 unserve` | `bash deploy/compose/serve.sh stop` |
+| B6 tests | `.\argus.ps1 test` | the same suites, one by one, as `.github/workflows/ci.yml` runs them (start the emulator first: `python3 deploy/local/test_floci.py up`, end with `down --test-images`) |
+| C7 rehearsal | `.\argus.ps1 aws-local up` / `down` | `python3 deploy/local/rehearse.py up` / `down` |
+| clean local AWS testing | `.\argus.ps1 clean` | `python3 deploy/local/test_floci.py clean` |
 | D Hyperstack | `python deploy/hyperstack/hs.py pipeline --profile prod` | `PROFILE=prod bash deploy/hyperstack/pipeline.sh` (step by step: `deploy/hyperstack/vm.sh` and `bundle.sh`) |
 | E AWS | `python deploy/ops.py ...` | `python3 deploy/ops.py ...` |
 | stop all | `.\argus.ps1 down` | `docker compose --profile serve --profile stream --profile job down` |
@@ -444,6 +486,7 @@ before the first `docker compose up`.
 |---|---|
 | `docker run --gpus all ...` fails | install or update the NVIDIA driver; Docker Desktop: WSL 2 backend; Linux: the NVIDIA Container Toolkit |
 | Health shows no active run, reason "test run" | step C2: serving `smoke` needs the test setup |
+| Rehearsal: "Fraud Model API reached" fails | serve a run first (C3), then `.\argus.ps1 aws-local up` again |
 | Activation refused: bundle check or feature version | the run's files changed, or older code built it: download it again, or retrain |
 | Every decision says `FEATURES_DEGRADED` | Redis is down or slow: `.\argus.ps1 logs redis` |
 | A training job stays queued | serving holds the GPU: `.\argus.ps1 unserve` |
