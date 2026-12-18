@@ -358,6 +358,22 @@ def test_block_alerts_are_queued_not_dropped(floci):
         cleanup()
 
 
+def test_the_local_stream_creates_its_alert_topic_like_its_streams(floci, monkeypatch):
+    """docker compose sets SNS_ACTIONS_TOPIC_ARN so BLOCK alerts show in Floci; nothing created that topic, so every
+    alert failed and was kept for retry. With KINESIS_CREATE=1 (local only) the stream creates it, as its streams."""
+    monkeypatch.setenv("KINESIS_CREATE", "1")
+    sns = floci.client("sns")
+    name = floci.name("argus-test-local-actions")
+    p = Processor(Store(":memory:"), client_for(decision="BLOCK"), kinesis=object())
+    p.sns_topic = f"arn:aws:sns:ap-south-1:000000000000:{name}"
+    try:
+        p.handle([event()], NullProducer())
+        assert p.pending_blocks == []                                    # published, not kept for a retry
+        assert p.sns_topic in [t["TopicArn"] for t in sns.list_topics()["Topics"]]
+    finally:
+        sns.delete_topic(TopicArn=p.sns_topic)
+
+
 def test_producer_flush_keeps_records_produced_meanwhile(floci, streams):
     from argus_stream.bus import KinesisProducer, ShardReader, ensure_streams, kinesis_client
     tx, _ = streams

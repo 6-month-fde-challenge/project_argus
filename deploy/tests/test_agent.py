@@ -108,16 +108,17 @@ def test_commands_are_rendered_the_same_way_the_ui_shows_them(repo):
     assert "configs/prod_a100.yaml" in cat.render(actions, "prefetch", p, "linux")[0]
 
 
-def test_the_rehearsal_action_opens_the_floci_web_console_only_when_asked(repo):
-    """Floci's web console is opt-in: the UI's Rehearse action passes --ui (and --keep) only when ticked, the same
-    flags as `.\\argus.ps1 aws-local up --keep --ui`."""
+def test_the_rehearsal_action_opens_the_floci_web_console_unless_told_not_to(repo):
+    """Floci's web console comes with the rehearsal: the UI's Rehearse action passes --no-ui (and --keep) only when
+    ticked, the same flags as `.\\argus.ps1 aws-local up --keep --no-ui`."""
     actions = real_actions()
     p = cat.validate(actions, "aws_local", {"command": "up"}, repo)
     assert cat.render(actions, "aws_local", p, "linux")[0] == ["python3", "deploy/local/rehearse.py", "up"]
-    p = cat.validate(actions, "aws_local", {"command": "up", "keep": True, "ui": True}, repo)
-    assert cat.render(actions, "aws_local", p, "linux")[0] == ["python3", "deploy/local/rehearse.py", "up", "--keep", "--ui"]
+    p = cat.validate(actions, "aws_local", {"command": "up", "keep": True, "no_ui": True}, repo)
+    assert cat.render(actions, "aws_local", p, "linux")[0] == ["python3", "deploy/local/rehearse.py", "up", "--keep",
+                                                               "--no-ui"]
     argv, _ = cat.render(actions, "aws_local", p, "windows")
-    assert argv == cat.POWERSHELL + ["aws-local", "up", "--keep", "--ui"]
+    assert argv == cat.POWERSHELL + ["aws-local", "up", "--keep", "--no-ui"]
 
 
 def test_a_zero_is_a_value_not_an_empty_one():

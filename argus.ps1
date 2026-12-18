@@ -13,12 +13,12 @@
     .\argus.ps1 report <run>...        report.md per run + outputs/comparison.md for the runs given
     .\argus.ps1 scenarios              CRD / LLD scenarios with expected outcomes against the running scoring API
     .\argus.ps1 loadtest [rps] [sec]   end-to-end API latency at a fixed rate (OBJ-10) -> outputs/<run>/api/
-    .\argus.ps1 stream [stop]          Floci (Kinesis) + stream scorer :8003 (UI: Live stream); needs serve
+    .\argus.ps1 stream [stop]          Floci (Kinesis, web console :4567/_floci/ui) + stream scorer :8003 (UI: Live stream); needs serve
     .\argus.ps1 prefetch <profile>     download every model a profile uses (checks gated access first)
     .\argus.ps1 hyperstack <command>   train on Hyperstack (API-created VM): pipeline | create | status | push | setup |
                                        check | train | logs | upload | download | handover | ssh | delete
     .\argus.ps1 aws <command>          AWS: check | up | deploy | serve <run> | retrain | user | status | down | audit ...
-    .\argus.ps1 aws-local [up [--keep] [--ui]|verify|destroy|down]  rehearse the AWS stack on Floci, then destroy it; --ui: Floci's web console (deploy/README.md)
+    .\argus.ps1 aws-local [up [--keep] [--no-ui]|verify|destroy|down]  rehearse the AWS stack on Floci, then destroy it; with Floci's web console :4566/_floci/ui (deploy/README.md)
     .\argus.ps1 logs [service]         follow logs (platform, frontend, mlflow, scoring, explainer, stream, or a job id)
     .\argus.ps1 status                 containers, images and the latest platform jobs
     .\argus.ps1 check [--full]         health check: GPU, Docker, .env keys, data, images, runs, services (deploy/check.py)
@@ -50,6 +50,12 @@ function Run([string] $cmd) {
     Invoke-Expression $cmd
   }
   if ($LASTEXITCODE -ne 0) { throw "failed ($LASTEXITCODE): $cmd" }
+}
+
+# The stream Floci's web console: Floci removes it when it stops; this removes it should Floci have been killed instead.
+function Remove-StreamConsole {
+  $ids = docker ps -aq --filter "name=argus-stream-floci-ui"
+  if ($ids) { Run ("docker rm -f -v " + ($ids -join " ")) }
 }
 
 # An optional step (the explainer): shown like Run, never aborts; -> whether it succeeded. Same stderr rule as Run.
@@ -99,7 +105,7 @@ function Setting([string] $name, [string] $default) {
 }
 $UiPort = Setting "ARGUS_UI_PORT" "3000"; $ApiPort = Setting "ARGUS_API_PORT" "8090"
 $MlflowPort = Setting "ARGUS_MLFLOW_PORT" "5000"; $ScoringPort = Setting "ARGUS_SCORING_PORT" "8080"
-$StreamPort = Setting "ARGUS_STREAM_PORT" "8003"
+$StreamPort = Setting "ARGUS_STREAM_PORT" "8003"; $FlociPort = Setting "ARGUS_FLOCI_PORT" "4567"
 
 # The Fraud Model API tokens are required (the scoring service and the stream refuse to start without them): generate
 # random ones into .env the first time, like setup_vm.sh on a VM. Never printed. Change them on the Settings page.
@@ -213,10 +219,11 @@ switch ($Action) {
     Run "docker compose --profile serve exec -T scoring python -m argus_api.loadtest --config $config --url http://localhost:8080 --rps $rps --duration $sec"
   }
   "stream" {
-    if ($Arg1 -eq "stop") { Run "docker compose --profile stream stop stream floci" }
+    if ($Arg1 -eq "stop") { Run "docker compose --profile stream stop stream floci"; Remove-StreamConsole }
     else {
       Run "docker compose --profile stream up -d floci stream"
       Write-Host "Live stream: UI http://localhost:$UiPort/stream   API http://localhost:$StreamPort/live/docs" -ForegroundColor Green
+      Write-Host "Floci web console (Kinesis streams, SNS, CloudWatch): http://127.0.0.1:$FlociPort/_floci/ui" -ForegroundColor Green
     }
   }
   "prefetch" {
@@ -273,7 +280,7 @@ switch ($Action) {
     finally { Run "python deploy/local/test_floci.py down --test-images" }
   }
   "clean" { Run "python deploy/local/test_floci.py clean" }
-  "down" { Run "docker compose --profile serve --profile stream --profile job down" }
+  "down" { Run "docker compose --profile serve --profile stream --profile job down"; Remove-StreamConsole }
   default {   # the whole command list at the top of this file
     $lines = @(Get-Content $PSCommandPath)
     $end = (0..($lines.Count - 1) | Where-Object { $lines[$_] -match '^#>' } | Select-Object -First 1)

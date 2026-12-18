@@ -3,8 +3,8 @@
 USAGE
     python deploy/local/rehearse.py up       # apply, run every check, then terraform destroy (about 10 minutes)
     python deploy/local/rehearse.py up --keep  # the same without the destroy: the stack stays for inspection
-    python deploy/local/rehearse.py up --keep --ui  # + Floci's web console, http://127.0.0.1:4566/_floci/ui (opt-in;
-                                             #   `down` removes its container too)
+    python deploy/local/rehearse.py up --no-ui  # without Floci's web console (on by default:
+                                             #   http://127.0.0.1:4566/_floci/ui; `down` removes its container too)
     python deploy/local/rehearse.py verify   # run the checks again (after `up --keep`)
     python deploy/local/rehearse.py destroy  # terraform destroy, then check that nothing of the stack is left
     python deploy/local/rehearse.py down     # remove everything the rehearsal created (the emulator, its containers)
@@ -104,10 +104,11 @@ FLOCI_ENV = {"FLOCI_DEFAULT_REGION": "ap-south-1", "FLOCI_HOSTNAME": "aws", "FLO
              "FLOCI_SERVICES_ECR_REGISTRY_CONTAINER_NAME": f"{EMULATOR}-ecr"}
 # what Floci puts in front of the container names it is given (the ECR registry runs as floci-aws-<name>)
 FLOCI_PREFIX = "floci-aws-"
-# Floci's web console, opt-in (`up --ui`): the emulator then starts one more container, the UI, named after the
-# rehearsal so `down` removes it; its image pinned (Floci 2.7.0's own default), reachable from this machine only, and
-# stopped with the emulator. Open http://127.0.0.1:4566/_floci/ui while the emulator runs: the console starts on the
-# first visit (the first time its image downloads, about 2 minutes) and the page moves on to it, http://127.0.0.1:4500.
+# Floci's web console, on by default (`up --no-ui` leaves it out): the emulator starts one more container, the UI,
+# named after the rehearsal so `down` removes it; its image pinned (Floci 2.7.0's own default), reachable from this
+# machine only, and stopped with the emulator. Open http://127.0.0.1:4566/_floci/ui while the emulator runs: the
+# console starts on the first visit (the first time its image downloads, about 2 minutes) and the page moves on to
+# it, http://127.0.0.1:4500.
 FLOCI_UI_IMAGE = "floci/floci-ui:0.11.0"
 UI_CONTAINER = f"{EMULATOR}-ui"
 FLOCI_UI_ENV = {"FLOCI_SERVICES_UI_ENABLED": "true", "FLOCI_SERVICES_UI_IMAGE": FLOCI_UI_IMAGE,
@@ -128,10 +129,23 @@ def log(msg: str) -> None:
     print(f"\n=== {msg}", flush=True)
 
 
-def docker(*args: str, check: bool = True, capture: bool = False, quiet: bool = False, stdin: str | None = None) -> str:
+SECRET_ARG = re.compile(r"^(\w*(?:TOKEN|SECRET|PASSWORD|KEY)\w*)=.+$", re.IGNORECASE)
+
+
+def shown(arg: str) -> str:
+    """An argument as the log shows it: a secret-looking KEY=value never with its value (CLAUDE.md: no secrets)."""
+    arg = SECRET_ARG.sub(r"\1=***", arg)
+    return arg if len(arg) < 90 else arg[:87] + "..."
+
+
+def docker(*args: str, check: bool = True, capture: bool = False, quiet: bool = False, stdin: str | None = None,
+           env: dict | None = None) -> str:
+    """`env`: values for `-e NAME` arguments (no `=value`): docker reads them from its own environment, so a secret
+    is never on the command line, in the process list or in this log."""
     if not quiet:
-        print("$ docker " + " ".join(a if len(a) < 90 else a[:87] + "..." for a in args), flush=True)
-    r = subprocess.run(["docker", *args], text=True, capture_output=capture, input=stdin, encoding="utf-8")
+        print("$ docker " + " ".join(shown(a) for a in args), flush=True)
+    r = subprocess.run(["docker", *args], text=True, capture_output=capture, input=stdin, encoding="utf-8",
+                       env={**os.environ, **{k: str(v) for k, v in env.items()}} if env else None)
     if check and r.returncode != 0:
         if capture:
             sys.stderr.write((r.stderr or "") + (r.stdout or ""))
@@ -159,9 +173,9 @@ def inside(*args: str, mounts: tuple[str, ...] = (), capture: bool = False, chec
     extra = [x for m in mounts for x in ("-v", m)]
     return docker("run", "--rm", "--network", NETWORK, "-v", f"{VOLUME}:/work:ro", "-v",
                   f"{ROOT / 'deploy' / 'local' / 'inside.py'}:/inside.py:ro", *extra,
-                  *[x for k, v in {**EMULATOR_ENV, "AWS_REGION": "ap-south-1", **(env or {})}.items()
-                    for x in ("-e", f"{k}={v}")],
-                  "--entrypoint", "python", STREAM_IMAGE, "/inside.py", *args, capture=capture, check=check)
+                  *[x for k, v in {**EMULATOR_ENV, "AWS_REGION": "ap-south-1"}.items() for x in ("-e", f"{k}={v}")],
+                  *[x for k in (env or {}) for x in ("-e", k)],                  # values through the environment
+                  "--entrypoint", "python", STREAM_IMAGE, "/inside.py", *args, capture=capture, check=check, env=env)
 
 
 def wait_http(url: str, seconds: int, what: str) -> None:
@@ -220,12 +234,12 @@ def preflight() -> None:
               "rule and the check 'Fraud Model API reached from the task' will fail")
 
 
-def emulator_env(ui: bool = False) -> dict:
-    """The emulator's settings; `ui` adds Floci's web console (off unless asked for)."""
+def emulator_env(ui: bool = True) -> dict:
+    """The emulator's settings; `ui` adds Floci's web console."""
     return {**FLOCI_ENV, **(FLOCI_UI_ENV if ui else {})}
 
 
-def start_emulator(ui: bool = False) -> None:
+def start_emulator(ui: bool = True) -> None:
     log(f"AWS emulator ({FLOCI_IMAGE}) as 'aws' on {NETWORK}" + (", with its web console" if ui else ""))
     from dockerclean import remove_containers               # a previous rehearsal's emulator, with its volumes
     remove_containers([EMULATOR, *ui_containers(), *leftovers()], lambda *a: docker(*a, check=False, capture=True, quiet=True))
@@ -285,7 +299,7 @@ def run_stream() -> dict:
     inside("subscribe")
     docker("rm", "-f", STREAM, check=False, capture=True, quiet=True)
     docker("run", "-d", "--name", STREAM, "--network", NETWORK, "-p", f"127.0.0.1:{STREAM_PORT}:8003",
-           *[x for k, v in env.items() for x in ("-e", f"{k}={v}")], STREAM_IMAGE, capture=True, quiet=True)
+           *[x for k in env for x in ("-e", k)], STREAM_IMAGE, capture=True, quiet=True, env=env)  # keys: never in argv
     wait_http(f"http://127.0.0.1:{STREAM_PORT}/live/health", 90, "the stream task")
     return env
 
@@ -336,8 +350,8 @@ def inside_cmd(*args: str) -> list[str]:
 
 
 def down() -> None:
-    """Everything `up` created: the stream task, the emulator, the containers it started (RDS, ECR, Lambda, the web
-    console of `up --ui`), every volume they used (named and anonymous) and the Terraform state. Fails if anything is
+    """Everything `up` created: the stream task, the emulator, the containers it started (RDS, ECR, Lambda, the
+    web console), every volume they used (named and anonymous) and the Terraform state. Fails if anything is
     left."""
     from dockerclean import exists, remove_containers, remove_floci_networks
     log("Removing the rehearsal (emulator, the containers it started, their volumes, stream task, Terraform state)")
@@ -364,10 +378,12 @@ def main(argv=None) -> None:
     ap.add_argument("command", nargs="?", default="up", choices=["up", "verify", "destroy", "down"])
     ap.add_argument("--traffic-seconds", type=int, default=75, help="CloudWatch metrics flush every 60 s")
     ap.add_argument("--keep", action="store_true", help="up: keep the stack for inspection (no terraform destroy)")
-    ap.add_argument("--ui", action="store_true", help="up: also start Floci's web console (http://127.0.0.1:4566/_floci/ui)")
+    ap.add_argument("--no-ui", action="store_true",
+                    help="up: without Floci's web console (on by default: http://127.0.0.1:4566/_floci/ui)")
     a = ap.parse_args(argv)
-    if a.ui and a.command != "up":                                   # refused before anything runs
-        sys.exit("--ui goes with `up` (the console starts with the emulator)")
+    if a.no_ui and a.command != "up":                                # refused before anything runs
+        sys.exit("--no-ui goes with `up` (the console starts with the emulator)")
+    ui = not a.no_ui
     if a.command == "down":
         down()
         return
@@ -376,7 +392,7 @@ def main(argv=None) -> None:
     if a.command == "destroy":
         sys.exit(destroy())
     preflight()
-    start_emulator(ui=a.ui)
+    start_emulator(ui=ui)
     apply_stack()
     env = run_stream()
     traffic(env, a.traffic_seconds)
@@ -386,7 +402,7 @@ def main(argv=None) -> None:
               f"--keep).\nStill running, for inspection:\n"
               f"  stream task API   http://127.0.0.1:{STREAM_PORT}/live/docs\n"
               f"  AWS emulator      http://127.0.0.1:{EMULATOR_PORT}/_localstack/health\n"
-              + (f"  web console       http://127.0.0.1:{EMULATOR_PORT}/_floci/ui\n" if a.ui else "") +
+              + (f"  web console       http://127.0.0.1:{EMULATOR_PORT}/_floci/ui\n" if ui else "") +
               f"  checks again      python deploy/local/rehearse.py verify\n"
               f"  then destroy      python deploy/local/rehearse.py destroy\n"
               f"  remove it         python deploy/local/rehearse.py down")

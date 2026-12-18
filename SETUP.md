@@ -472,7 +472,9 @@ It runs every CRD / LLD scenario (worked example, fraud vs genuine, blocked devi
 - **Rules & policy:** change a threshold with two names (for example `test-requester` and `test-approver`) and a
   reason.
 - **Live stream:** `.\argus.ps1 stream`, then **Start traffic**. Decisions, live recall and precision, and the drift
-  panel appear.
+  panel appear. The stream runs on a local AWS emulator (Floci): open http://127.0.0.1:4567/_floci/ui to see its
+  Kinesis streams, the SNS alert topic and the CloudWatch metrics in Floci's web console (it starts on the first
+  visit and moves on to http://127.0.0.1:4501). `.\argus.ps1 stream stop` removes the console again.
 
 ### C6. Optional: load test and drift
 
@@ -500,11 +502,13 @@ audit bucket with the GOVERNANCE bypass (one archived decision is written first)
 that the state is empty and no service lists anything of the stack. You should see
 `Destroy complete! Resources: 190 destroyed.`, then `20 of 20 checks passed` and `Rehearsal PASSED`. To keep the
 stack for inspection instead, use `.\argus.ps1 aws-local up --keep`, and later `.\argus.ps1 aws-local destroy`.
-To browse the emulated AWS (buckets, streams, tables, Lambdas, logs) in Floci's web console, add `--ui`
-(`.\argus.ps1 aws-local up --keep --ui`, or tick *Floci web console* in Operations), then open
-http://127.0.0.1:4566/_floci/ui. The console starts on the first visit (the first time, its image downloads in about
-2 minutes) and the page moves on to http://127.0.0.1:4500. It runs as one more container, reachable from this machine
-only; `.\argus.ps1 aws-local down` removes it with the emulator, and `.\argus.ps1 clean` removes its image.
+Every run comes with Floci's web console, where you browse the emulated AWS like the AWS console: S3 buckets,
+Kinesis streams, Lambda functions, CloudWatch logs, metrics and alarms, Secrets Manager, SNS, ECS and so on. Open
+http://127.0.0.1:4566/_floci/ui while the emulator runs (with `--keep` it stays up:
+`.\argus.ps1 aws-local up --keep`). The console starts on the first visit (the first time, its image downloads in
+about 2 minutes) and the page moves on to http://127.0.0.1:4500. It runs as one more container, reachable from this
+machine only; `.\argus.ps1 aws-local down` removes it with the emulator, and `.\argus.ps1 clean` removes its image.
+To leave it out: `--no-ui` (in Operations: tick *no web console*).
 What an emulator cannot show (IAM enforcement, the load balancer,
 Cognito, the GPU host, quotas) is listed in [deploy/README.md, sections 8 and 9](deploy/README.md#8-rehearse-the-aws-stack-locally-no-account).
 
@@ -1110,11 +1114,11 @@ the page.
 | `.\argus.ps1 apply <service>...` | recreate services after a `.env` change | Settings → Apply |
 | `.\argus.ps1 scenarios` | every CRD / LLD scenario against the served API | Operations |
 | `.\argus.ps1 loadtest [rps] [sec]` | API latency at a fixed rate | Operations |
-| `.\argus.ps1 stream` / `stream stop` | local Kinesis (Floci) + stream scorer :8003 | Live stream |
+| `.\argus.ps1 stream` / `stream stop` | local Kinesis (Floci, web console http://127.0.0.1:4567/_floci/ui) + stream scorer :8003 | Live stream |
 | `.\argus.ps1 agent start\|stop\|status` | the operations agent (lets the UI run host commands) | – |
 | `.\argus.ps1 logs [service\|job id]` | follow logs | Runs (job logs) |
 | `.\argus.ps1 test` | every test suite, AWS on a throwaway Floci | – |
-| `.\argus.ps1 aws-local up [--keep] [--ui]` | rehearse the AWS stack on Floci, then destroy it; `--ui`: Floci's web console (http://127.0.0.1:4566/_floci/ui) | Operations |
+| `.\argus.ps1 aws-local up [--keep] [--no-ui]` | rehearse the AWS stack on Floci, then destroy it; Floci's web console comes with it (http://127.0.0.1:4566/_floci/ui), `--no-ui` leaves it out | Operations |
 | `.\argus.ps1 aws-local verify` / `destroy` / `down` | re-check a kept stack / destroy it / remove the emulator | Operations |
 | `.\argus.ps1 clean` | remove everything local AWS testing left, its cached images too | Operations |
 | `.\argus.ps1 hyperstack <command>` | = `python deploy/hyperstack/hs.py <command>` | Operations → Hyperstack |

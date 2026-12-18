@@ -163,12 +163,22 @@ services:
     restart: unless-stopped
 
   # ------------------------------------------------------------------ real-time stream (Kinesis -> Fraud Model API -> action)
-  floci:                          # local AWS emulator (Floci, MIT; here only Kinesis is used). AWS: real Kinesis
+  floci:                          # local AWS emulator (Floci, MIT): the stream's Kinesis, SNS, CloudWatch
     image: floci/floci:2.7.0      # its own healthcheck (/usr/local/bin/healthcheck.sh) gates the stream service
     profiles: ["stream"]
     environment:
       FLOCI_DEFAULT_REGION: ap-south-1
-      FLOCI_SERVICES_UI_ENABLED: "false"   # the web console needs the Docker socket, which this service does not get
+      # its web console: open http://127.0.0.1:4567/_floci/ui, it starts on the first visit and moves on to
+      # http://127.0.0.1:4501. Floci runs it as one more container (through the Docker socket), on this machine only,
+      # and removes it when it stops; `.\argus.ps1 stream stop` / `down` remove it too.
+      FLOCI_SERVICES_UI_ENABLED: "true"
+      FLOCI_SERVICES_UI_IMAGE: floci/floci-ui:0.11.0
+      FLOCI_SERVICES_UI_CONTAINER_NAME: argus-stream-floci-ui   # Floci puts floci-aws- in front
+      FLOCI_SERVICES_UI_BIND_ADDRESS: 127.0.0.1
+      FLOCI_SERVICES_UI_PORT: "${ARGUS_FLOCI_UI_PORT:-4501}"
+      FLOCI_SERVICES_UI_KEEP_RUNNING_ON_SHUTDOWN: "false"
+    ports: ["127.0.0.1:${ARGUS_FLOCI_PORT:-4567}:4566"]   # 4566 is the AWS rehearsal's (deploy/local/rehearse.py)
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock"]
     restart: unless-stopped
 
   stream:                         # producer + scorer + analytics API; the UI's Live stream page (via the platform)
@@ -180,7 +190,9 @@ services:
       KINESIS_ENABLED: "1"
       AWS_ENDPOINT_URL: http://floci:4566   # every AWS client (Kinesis, SNS, CloudWatch, S3) -> Floci, never real AWS
       KINESIS_ENDPOINT: http://floci:4566
-      KINESIS_CREATE: "1"         # creates argus-transactions / argus-decisions in the emulator
+      KINESIS_CREATE: "1"         # creates argus-transactions / argus-decisions (and the SNS topic) in the emulator
+      CW_NAMESPACE: Argus/local   # the stream's CloudWatch metrics, in Floci (its web console: CloudWatch)
+      SNS_ACTIONS_TOPIC_ARN: arn:aws:sns:ap-south-1:000000000000:argus-actions   # BLOCK alerts (CRD 10.4), in Floci
       AWS_REGION: ap-south-1
       AWS_ACCESS_KEY_ID: local
       AWS_SECRET_ACCESS_KEY: local

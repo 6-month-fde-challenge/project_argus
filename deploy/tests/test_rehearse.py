@@ -171,7 +171,7 @@ def test_operations_action_accepts_only_the_rehearsal_commands(value, ok):
     actions = ops_catalog.load(ROOT)
     if ok:
         assert ops_catalog.validate(actions, "aws_local", {"command": value}, ROOT) == {"command": value,
-                                                                                 "keep": False, "ui": False}
+                                                                                 "keep": False, "no_ui": False}
     else:
         with pytest.raises(ops_catalog.ActionError):
             ops_catalog.validate(actions, "aws_local", {"command": value}, ROOT)
@@ -326,9 +326,9 @@ def test_rehearsal_down_removes_the_emulator_its_containers_their_volumes_and_th
     assert not d.containers and d.volumes == {"argus-tf-plugins"}           # the provider cache: kept until `clean`
 
 
-def test_the_floci_web_console_is_opt_in_pinned_and_reachable_from_this_machine_only():
-    assert rehearse.emulator_env()["FLOCI_SERVICES_UI_ENABLED"] == "false"          # off unless asked for
-    env = rehearse.emulator_env(ui=True)
+def test_the_floci_web_console_is_on_by_default_pinned_and_reachable_from_this_machine_only(monkeypatch):
+    assert rehearse.emulator_env(ui=False)["FLOCI_SERVICES_UI_ENABLED"] == "false"   # `--no-ui`
+    env = rehearse.emulator_env()
     assert env["FLOCI_SERVICES_UI_ENABLED"] == "true"
     assert env["FLOCI_SERVICES_UI_IMAGE"] == rehearse.FLOCI_UI_IMAGE and re.fullmatch(r"floci/floci-ui:\d+\.\d+\.\d+",
                                                                                      rehearse.FLOCI_UI_IMAGE)  # pinned
@@ -337,13 +337,49 @@ def test_the_floci_web_console_is_opt_in_pinned_and_reachable_from_this_machine_
     assert env["FLOCI_SERVICES_UI_KEEP_RUNNING_ON_SHUTDOWN"] == "false"
     assert {k: v for k, v in env.items() if not k.startswith("FLOCI_SERVICES_UI_")} == \
         {k: v for k, v in rehearse.FLOCI_ENV.items() if not k.startswith("FLOCI_SERVICES_UI_")}   # nothing else changes
-    with pytest.raises(SystemExit, match="--ui goes with `up`"):
-        rehearse.main(["down", "--ui"])
+    with pytest.raises(SystemExit, match="--no-ui goes with `up`"):
+        rehearse.main(["down", "--no-ui"])
+    for argv, ui in ((["up"], True), (["up", "--no-ui"], False)):                    # what `up` starts the emulator with
+        steps = _flow(monkeypatch)
+        with pytest.raises(SystemExit):
+            rehearse.main(argv)
+        assert ("start_emulator", {"ui": ui}) in steps
+
+
+def test_the_live_stream_floci_opens_its_web_console_too_and_every_way_down_removes_it():
+    """`.\\argus.ps1 stream` runs a second Floci (compose service `floci`): its console is on as well, pinned like the
+    rehearsal's, on this machine only, on its own ports; stream stop / down / clean remove it under one name."""
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    floci = compose[compose.index("\n  floci:"):compose.index("\n  stream:")]
+    assert 'FLOCI_SERVICES_UI_ENABLED: "true"' in floci
+    assert f"FLOCI_SERVICES_UI_IMAGE: {rehearse.FLOCI_UI_IMAGE}" in floci              # the image clean removes
+    assert f"FLOCI_SERVICES_UI_CONTAINER_NAME: {test_floci.STREAM_CONSOLE}" in floci
+    assert "FLOCI_SERVICES_UI_BIND_ADDRESS: 127.0.0.1" in floci and 'KEEP_RUNNING_ON_SHUTDOWN: "false"' in floci
+    assert 'ports: ["127.0.0.1:${ARGUS_FLOCI_PORT:-4567}:4566"]' in floci               # not the rehearsal's 4566
+    assert "/var/run/docker.sock:/var/run/docker.sock" in floci                         # how Floci starts the console
+    ps1 = (ROOT / "argus.ps1").read_text(encoding="utf-8")
+    assert f'--filter "name={test_floci.STREAM_CONSOLE}"' in ps1
+    assert ps1.count("Remove-StreamConsole") == 3                                      # defined; stream stop; down
+
+
+def test_clean_removes_a_stream_console_a_killed_floci_left_but_not_a_running_one(monkeypatch):
+    removed = []
+    monkeypatch.setattr(test_floci, "rehearsal_down", lambda: None)
+    monkeypatch.setattr(test_floci, "down", lambda **k: None)
+    monkeypatch.setattr(test_floci, "remove_containers", lambda names, run: removed.extend(names) or [])
+    monkeypatch.setattr(test_floci, "remove_images", lambda images: [])
+    for floci_running in (True, False):
+        removed.clear()
+        monkeypatch.setattr(test_floci, "docker", lambda *a, check=True, r=floci_running:
+                            "abc" if r and a[:2] == ("ps", "-q") and "com.docker.compose.service=floci" in a[-1] else "")
+        test_floci.clean()
+        assert (test_floci.STREAM_CONSOLE in removed) is not floci_running
+        assert (test_floci.FLOCI_PREFIX + test_floci.STREAM_CONSOLE in removed) is not floci_running
 
 
 @pytest.mark.parametrize("ui_name", ["argus-aws-local-ui", "floci-aws-argus-aws-local-ui"])
 def test_rehearsal_down_removes_the_web_console_container_whatever_floci_labels_it(monkeypatch, ui_name):
-    """`up --ui` makes the emulator start one more container; `down` removes it even when Floci does not mark it as
+    """`up` makes the emulator start one more container (its web console); `down` removes it even when Floci does not mark it as
     one of its own (leftovers() would then not see it), and leaves other containers alone."""
     d = DockerState({"argus-aws-local": [], ui_name: ["ui-data"], "users-own": []},
                     volumes={"ui-data", "argus-aws-local", "argus-tf-plugins"})
@@ -534,8 +570,9 @@ def test_the_rehearsal_creates_the_compose_network_as_compose_would_and_removes_
 
 def _flow(monkeypatch, verify_code=0, destroy_code=0):
     steps = []
-    for name in ("preflight", "start_emulator", "apply_stack"):
-        monkeypatch.setattr(rehearse, name, lambda n=name, **k: steps.append(n))
+    for name in ("preflight", "apply_stack"):
+        monkeypatch.setattr(rehearse, name, lambda n=name: steps.append(n))
+    monkeypatch.setattr(rehearse, "start_emulator", lambda **k: steps.extend(["start_emulator", ("start_emulator", k)]))
     monkeypatch.setattr(rehearse, "run_stream", lambda: steps.append("run_stream") or {})
     monkeypatch.setattr(rehearse, "traffic", lambda *a: steps.append("traffic"))
     monkeypatch.setattr(rehearse, "verify", lambda: steps.append("verify") or verify_code)
@@ -636,3 +673,21 @@ def test_the_rehearsal_gives_the_stream_task_the_local_apis_budget_and_aws_keeps
     assert float(rehearse.TF_VARS["scoring_timeout_s"]) > max_deadline_s
     variables = (DEPLOY / "terraform" / "variables.tf").read_text(encoding="utf-8")
     assert re.search(r'variable "scoring_timeout_s" \{[^}]*default\s*=\s*0\.3', variables, re.S)
+
+
+def test_a_secret_never_reaches_the_command_line_or_the_log(monkeypatch, capsys):
+    """The rehearsal printed `-e REHEARSAL_SCORING_TOKEN=<the .env token>` (CLAUDE.md: never print secrets). Secrets now
+    go to docker through its environment (`-e NAME`), and the echo hides any KEY=value that looks secret."""
+    secret = "s3cr3t-token-value-0123456789"
+    seen = {}
+
+    class Done:
+        returncode, stdout, stderr = 0, "", ""
+    monkeypatch.setattr(rehearse.subprocess, "run", lambda cmd, **k: seen.update(cmd=cmd, env=k.get("env")) or Done())
+    rehearse.inside("token", env={"REHEARSAL_SCORING_TOKEN": secret})
+    out = capsys.readouterr().out
+    assert secret not in out and not any(secret in a for a in seen["cmd"])
+    assert "REHEARSAL_SCORING_TOKEN" in seen["cmd"] and seen["env"]["REHEARSAL_SCORING_TOKEN"] == secret
+    rehearse.docker("run", "-e", f"CONTROL_API_KEY={secret}", "img")                # an echo of KEY=value: masked
+    assert secret not in capsys.readouterr().out
+    assert rehearse.shown("AWS_REGION=ap-south-1") == "AWS_REGION=ap-south-1"           # the rest is shown as it is

@@ -48,6 +48,8 @@ REHEARSAL_STACK = "argus-local"           # resource ids of the rehearsal's stac
 EMULATOR_IMAGES = (IMAGE, "public.ecr.aws/lambda/python:3.13", "public.ecr.aws/amazonlinux/amazonlinux:2023",
                    "postgres:17-alpine", "registry:2", "alpine:3.21")
 HELPER_LABEL = "io.floci.helper.recipe-sha256"
+# the web console the Live stream's Floci starts (compose service `floci`, `.\argus.ps1 stream`; docker-compose.yml)
+STREAM_CONSOLE = "argus-stream-floci-ui"
 TEST_IMAGES = ("argus-platform:test", "argus-stream:test")   # rebuilt by every `argus.ps1 test` (build cache: seconds)
 
 
@@ -132,6 +134,8 @@ def clean() -> None:
     rehearsal_down()
     down(test_images=True)
     import rehearse
+    if not docker("ps", "-q", "--filter", "label=com.docker.compose.service=floci", check=False):  # left by a killed Floci
+        remove_containers([STREAM_CONSOLE, FLOCI_PREFIX + STREAM_CONSOLE], lambda *a: docker(*a, check=False))
     if docker("volume", "inspect", "--format", "{{.Name}}", rehearse.PLUGINS, check=False) == rehearse.PLUGINS:
         docker("volume", "rm", rehearse.PLUGINS, check=False)       # the Terraform provider cache
     for v in docker("volume", "ls", "-q", "--filter", "label=floci=true", "--filter", "dangling=true", check=False).split():
@@ -140,7 +144,7 @@ def clean() -> None:
     docker("builder", "prune", "-f", check=False)                   # build cache no image uses (rebuilds download again)
     helpers = docker("images", "-q", "--filter", f"label={HELPER_LABEL}", check=False).split()
     kept = remove_images([*EMULATOR_IMAGES, *helpers, rehearse.TF_IMAGE, rehearse.AWS_CLI_IMAGE,  # + the rehearsal's
-                         rehearse.FLOCI_UI_IMAGE])                                # and its opt-in web console
+                         rehearse.FLOCI_UI_IMAGE])                                # and the web console
     docker("image", "prune", "-f", check=False)
     rest = [i for i in docker("images", "--format", "{{.Repository}}:{{.Tag}}", check=False).split()
             if "floci" in i or i in (*EMULATOR_IMAGES, *TEST_IMAGES)]

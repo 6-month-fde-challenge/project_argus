@@ -421,7 +421,10 @@ class Processor(threading.Thread):
         try:
             if self.sns is None:
                 from .bus import aws_client
-                self.sns = aws_client("sns")
+                sns = aws_client("sns")
+                if os.getenv("KINESIS_CREATE") == "1":  # local only, like the streams: on AWS Terraform owns the topic
+                    sns.create_topic(Name=self.sns_topic.rsplit(":", 1)[-1])
+                self.sns = sns                          # only once the topic exists: a failure is tried again
             message = {"action": "BLOCK_AND_ALERT", "count": len(blocks),
                        "transactions": [{k: r.get(k) for k in ("transaction_id", "customer_id", "amount", "probability",
                                                                "reason_codes", "model_version")} for r in blocks[:50]]}

@@ -294,3 +294,13 @@ def test_aws_deploy_needs_two_people_and_sends_no_secret(tmp_path):
         # destroy: typed confirmation of the stack name
         assert c.post("/api/v1/aws/destroy", json={"approval": APPROVAL, "confirm": "argus"}).status_code == 400
         assert c.post("/api/v1/aws/destroy", json={"approval": APPROVAL, "confirm": "argus-prod"}).status_code == 200
+
+
+def test_a_new_floci_port_restarts_the_stream_with_its_emulator(test_setup):
+    """Floci keeps the stream's Kinesis streams and SNS topic in memory, and the stream creates them only when it
+    starts: restarting Floci alone (a new port) left the stream on streams that no longer exist."""
+    for key, port in (("ARGUS_FLOCI_PORT", "4577"), ("ARGUS_FLOCI_UI_PORT", "4511")):
+        r = test_setup.put("/api/v1/settings", json={"changes": {key: port}})
+        assert r.status_code == 200, r.text
+        assert {"floci", "stream"} <= set(r.json()["restart"])
+    assert test_setup.put("/api/v1/settings", json={"changes": {"ARGUS_FLOCI_PORT": "8090"}}).status_code == 400

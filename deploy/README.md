@@ -286,10 +286,12 @@ What it checks (PASS / FAIL each, exit 1 on any FAIL):
   and no service (S3, Kinesis, Firehose, Lambda, SNS, SQS, secrets, ECS, ECR, RDS, alarms, dashboards, log groups,
   schedules, SSM, IAM, load balancers, KMS aliases, VPCs) may list anything of the stack. `up --keep` skips it;
   `destroy` runs it later.
-- **web console (opt-in)**: `up --ui` also enables Floci's console (`FLOCI_UI_ENV` in `rehearse.py`: image
+- **web console (on by default)**: Floci's console comes with the emulator (`FLOCI_UI_ENV` in `rehearse.py`: image
   `floci/floci-ui:0.11.0` pinned, container `floci-aws-argus-aws-local-ui`, published on 127.0.0.1:4500 only, stopped
   with the emulator). Open http://127.0.0.1:4566/_floci/ui; it starts on the first visit. `down` removes it; `clean`
-  removes its image. Without `--ui` it stays off.
+  removes its image. `up --no-ui` leaves it out. The Live stream's own Floci (`.\argus.ps1 stream`, compose service
+  `floci`) has one too: http://127.0.0.1:4567/_floci/ui, moving on to 127.0.0.1:4501; `stream stop` and `down`
+  remove it.
 
 Floci runs RDS, ECR, the Lambda functions and EC2 instances as real containers; `down` removes them with their
 volumes, the Docker networks Floci made for EC2, the emulator, the stream task and the state (it fails if anything is

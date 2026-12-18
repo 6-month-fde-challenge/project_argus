@@ -127,12 +127,12 @@
     },
     "aws_local": {
       "label": "Rehearse the AWS stack locally", "group": "Stream", "approval": null, "timeout_min": 30,
-      "description": "Applies the real Terraform stack to an AWS emulator (Floci, no account), runs the stream task from its task definition, pushes traffic, checks the result, then runs terraform destroy and checks nothing is left (deploy/local/rehearse.py). 'down' removes the emulator. Tick 'keep' to leave the stack up for inspection; tick 'Floci web console' to browse the emulated AWS at http://127.0.0.1:4566/_floci/ui ('down' removes its container too).",
+      "description": "Applies the real Terraform stack to an AWS emulator (Floci, no account), runs the stream task from its task definition, pushes traffic, checks the result, then runs terraform destroy and checks nothing is left (deploy/local/rehearse.py). 'down' removes the emulator. Floci's web console comes with it: browse the emulated AWS (S3, Kinesis, Lambda, CloudWatch, ...) at http://127.0.0.1:4566/_floci/ui ('down' removes its container too). Tick 'keep' to leave the stack up for inspection; tick 'no web console' to leave the console out.",
       "params": {"command": {"type": "choice", "required": true, "label": "command", "options": ["up", "verify", "destroy", "down"], "default": "up"},
                  "keep": {"type": "bool", "label": "keep the stack (no destroy), for inspection"},
-                 "ui": {"type": "bool", "label": "Floci web console (http://127.0.0.1:4566/_floci/ui)"}},
-      "linux": ["python3", "deploy/local/rehearse.py", "{command}", "{keep?--keep}", "{ui?--ui}"],
-      "windows": ["argus.ps1", "aws-local", "{command}", "{keep?--keep}", "{ui?--ui}"]
+                 "no_ui": {"type": "bool", "label": "no web console (it is on by default: http://127.0.0.1:4566/_floci/ui)"}},
+      "linux": ["python3", "deploy/local/rehearse.py", "{command}", "{keep?--keep}", "{no_ui?--no-ui}"],
+      "windows": ["argus.ps1", "aws-local", "{command}", "{keep?--keep}", "{no_ui?--no-ui}"]
     },
     "local_clean": {
       "label": "Clean up local AWS testing", "group": "Stream", "approval": null, "timeout_min": 15,

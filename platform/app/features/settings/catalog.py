@@ -47,7 +47,7 @@ class Setting:
 
 
 PORT_KEYS = ("ARGUS_UI_PORT", "ARGUS_API_PORT", "ARGUS_MLFLOW_PORT", "ARGUS_SCORING_PORT", "ARGUS_EXPLAINER_PORT",
-             "ARGUS_STREAM_PORT")
+             "ARGUS_STREAM_PORT", "ARGUS_FLOCI_PORT", "ARGUS_FLOCI_UI_PORT")
 
 SETTINGS: list[Setting] = [
     # ------------------------------------------------------------------ serving
@@ -89,6 +89,13 @@ SETTINGS: list[Setting] = [
             default="8000", restart=("explainer",), min=1024, max=65535),
     Setting("ARGUS_STREAM_PORT", "Network and ports", "Stream API port", "port",
             "Host port of the local stream service.", default="8003", restart=("stream",), min=1024, max=65535),
+    Setting("ARGUS_FLOCI_PORT", "Network and ports", "Stream Floci port", "port",
+            "Host port of the Live stream's AWS emulator (Floci); its web console is /_floci/ui on it (this machine "
+            "only). 4566 belongs to the AWS rehearsal. Floci keeps its streams in memory: the stream restarts with it "
+            "and creates them again.", default="4567", restart=("floci", "stream"), min=1024, max=65535),
+    Setting("ARGUS_FLOCI_UI_PORT", "Network and ports", "Floci web console port", "port",
+            "Host port the Live stream Floci's web console moves on to (this machine only). 4500 belongs to the AWS "
+            "rehearsal's console.", default="4501", restart=("floci", "stream"), min=1024, max=65535),
     Setting("ARGUS_BIND", "Network and ports", "UI / platform / MLflow address", "choice",
             "Where the UI, platform, MLflow, vLLM and stream listen. 127.0.0.1: this machine only (reach them through "
             "the SSH tunnel).", default="127.0.0.1", options=("127.0.0.1",), restart=("frontend", "platform", "mlflow"),

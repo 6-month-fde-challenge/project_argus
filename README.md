@@ -601,7 +601,7 @@ Everything machine-specific is set per machine, mostly in `.env`:
 | Differs per machine | Where it is set |
 |---|---|
 | Secrets, tokens, keys | `.env` (git-ignored). `argus.ps1` generates `ARGUS_SCORING_TOKEN`, `ARGUS_SCORING_ADMIN_TOKEN` and `REDIS_PASSWORD` when missing; the Settings page can generate or rotate them |
-| A port already taken | `ARGUS_UI_PORT`, `ARGUS_API_PORT`, `ARGUS_MLFLOW_PORT`, `ARGUS_SCORING_PORT`, `ARGUS_EXPLAINER_PORT`, `ARGUS_STREAM_PORT` |
+| A port already taken | `ARGUS_UI_PORT`, `ARGUS_API_PORT`, `ARGUS_MLFLOW_PORT`, `ARGUS_SCORING_PORT`, `ARGUS_EXPLAINER_PORT`, `ARGUS_STREAM_PORT`, `ARGUS_FLOCI_PORT`, `ARGUS_FLOCI_UI_PORT` |
 | GPU size | the training profile: `smoke` for a small card, `prod_a100` for an A100; any value per run with `--set` or the Launch page |
 | vLLM GPU shares | `VLLM_SCORER_GPU_UTIL` (0.25) and `VLLM_GPU_UTIL` (0.45, explainer) |
 | Serving profile | `SCORING_CONFIG`: `configs/prod_a100.yaml` (production, default) or `configs/smoke.yaml` (test setup) |
@@ -646,7 +646,7 @@ Every `argus.ps1` action prints the command it runs. `.\argus.ps1` with no argum
 | `prefetch <profile>` | `docker compose run --rm --no-deps trainer python -m argus_ft.prefetch --config configs/<profile>.yaml` |
 | `hyperstack <command>` (alias `hs`) | `python deploy/hyperstack/hs.py <command>`: pipeline, create, status, push, setup, check, train, logs, upload, download, handover, ssh, delete |
 | `aws <command>` | `python deploy/ops.py <command>`: check, up, deploy, images, code, dataset, secrets, handover-env, serve, register, retrain, user, status, down, audit |
-| `aws-local [up\|verify\|down]` | `python deploy/local/rehearse.py <command>` (the AWS stack on Floci, no account) |
+| `aws-local [up\|verify\|destroy\|down]` | `python deploy/local/rehearse.py <command>` (the AWS stack on Floci, no account; Floci's web console at http://127.0.0.1:4566/_floci/ui) |
 | `clean` | `python deploy/local/test_floci.py clean` (everything local AWS testing left, the cached emulator images too) |
 | `logs [service or job id]` | `docker compose logs -f <service>` / `docker logs -f argus-job-<id>` |
 | `check [--full]` | `python deploy/check.py [--full]`: health check of this machine (Linux: `bash deploy/compose/check.sh`) |
