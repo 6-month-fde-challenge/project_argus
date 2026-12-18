@@ -80,7 +80,7 @@ def host(tmp_path):
     def run(script, *args, env=None):
         e = {**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}", "STUB_LOG": str(log), "HOME": str(tmp_path),
              "USER": os.environ.get("USER", "ubuntu"), **(env or {})}
-        for k in ("PROFILE", "ARGUS_PROFILE", "UPLOAD_ONLY", "RUN_NAME", "NO_UPLOAD", "FORCE"):
+        for k in ("PROFILE", "ARGUS_PROFILE", "UPLOAD_ONLY", "RUN_NAME", "NO_UPLOAD", "FORCE", "RESUME"):
             if k not in (env or {}):
                 e.pop(k, None)
         r = subprocess.run(["bash", str(repo / "deploy" / script), *args], cwd=repo, env=e,
@@ -106,14 +106,17 @@ def test_no_profile_stops_and_explains_the_choices(host):
     assert r.returncode == 1 and "Choose a profile" in r.stderr and "prod" in r.stderr and "never served" in r.stderr
 
 
-def test_only_prod_and_smoke_and_the_saved_choice(host):
+def test_prod_smoke_or_an_existing_profile_and_the_saved_choice(host):
+    """Operations offered every saved profile (custom.yaml) while the scripts refused all but prod and smoke: now a
+    profile trains when its file exists. base (the shared settings, not a run) and unknown names never do."""
     repo, _ = host
     assert bash(repo, "resolve_profile", {"PROFILE": "smoke"}).stdout.strip() == "smoke"
     (repo / ".env").write_text("ARGUS_PROFILE=prod\n")
     assert bash(repo, "resolve_profile").stdout.strip() == "prod"                       # the saved choice
     assert bash(repo, "resolve_profile", {"PROFILE": "smoke"}).stdout.strip() == "smoke"  # a one-off wins
-    for other in ("custom", "demo", "nope"):                                             # nothing else trains
-        assert bash(repo, "resolve_profile", {"PROFILE": other}).returncode == 1
+    assert bash(repo, "resolve_profile", {"PROFILE": "custom"}).stdout.strip() == "custom"
+    for other in ("base", "prod_a100", "demo", "nope", "../custom", "-x"):
+        assert bash(repo, "resolve_profile", {"PROFILE": other}).returncode == 1, other
 
 
 def test_profile_to_config_and_run(host):
@@ -239,6 +242,53 @@ def test_train_with_a_dated_run_name_and_without_upload(host):
     assert "run_name=argus_202612" in text and "upload.sh" not in text          # no hand-over settings: no upload
     r, _ = run("hyperstack/train.sh", env={"PROFILE": "prod", "RUN_NAME": "Bad Name"})
     assert r.returncode != 0 and "RUN_NAME" in r.stderr
+
+
+def test_train_resumes_only_a_run_that_has_finished_stages(host):
+    repo, run = host
+    r, _ = run("hyperstack/train.sh", env={"PROFILE": "prod", "RUN_NAME": "argus_202612", "RESUME": "1"})
+    assert r.returncode != 0 and "nothing to resume" in r.stderr
+    make_run(repo, "argus_202612", awq=False)
+    r, _ = run("hyperstack/train.sh", "--set", "pilot.max_steps=5",
+               env={"PROFILE": "prod", "RUN_NAME": "argus_202612", "RESUME": "1"})
+    assert r.returncode == 0, r.stderr
+    assert "run_name=argus_202612 --resume --set pilot.max_steps=5" in runner(repo)
+    r, _ = run("hyperstack/train.sh", env={"PROFILE": "custom", "FORCE": "1"})          # a custom profile trains too
+    assert r.returncode == 0, r.stderr
+    assert "configs/custom.yaml" in runner(repo)
+
+
+def test_a_run_that_failed_half_way_keeps_its_finished_stages_and_is_never_registered(host, floci):
+    """Before, a run with a report.json was uploaded (bundle.json -> registered) even when training failed. Now a
+    failed run goes to handover/<run>/partial.tar (to resume it), never bundle.json, and FAILED is reported."""
+    import io
+    import tarfile
+    repo, run = host
+    bucket = floci.bucket("argus-models")
+    (repo / ".env").write_text(f"ARGUS_MODEL_BUCKET={bucket}\nARGUS_HANDOVER_KEY_ID=AKIAHANDOVER\n"
+                               "ARGUS_HANDOVER_KEY_SECRET=s3cret\nAWS_REGION=ap-south-1\n")
+    d = make_run(repo, "argus_202612", awq=False, fp8=False)
+    (d / "checkpoint-10").mkdir()
+    (d / "checkpoint-10" / "optimizer.pt").write_text("x")
+    r, _ = run("hyperstack/train.sh", env={"PROFILE": "prod", "RUN_NAME": "argus_202612"})
+    assert r.returncode == 0, r.stderr
+    r, calls = run("../training/outputs/_logs/.train_runner.sh", env={"TRAIN_EXIT": "3"})
+    keys = floci.keys(bucket, "handover/argus_202612/")
+    assert "handover/argus_202612/partial.tar" in keys and "handover/argus_202612/FAILED" in keys
+    assert "handover/argus_202612/bundle.json" not in keys and "upload.sh" not in calls
+    names = tarfile.open(fileobj=io.BytesIO(floci.body(bucket, "handover/argus_202612/partial.tar"))).getnames()
+    assert "argus_202612/report.json" in names and "argus_202612/xgboost/model.json" in names
+    assert not [n for n in names if "checkpoint-" in n]
+    assert "key=AKIAHANDOVER" in calls and "s3cret" not in calls
+
+
+def test_upload_partial_refuses_a_bad_name_or_a_run_without_report(host):
+    repo, run = host
+    (repo / ".env").write_text("ARGUS_MODEL_BUCKET=b\nARGUS_HANDOVER_KEY_ID=k\nARGUS_HANDOVER_KEY_SECRET=s\n")
+    r, calls = run("hyperstack/upload_partial.sh", "Bad Name")
+    assert r.returncode != 0 and "run:" in r.stderr
+    r, calls = run("hyperstack/upload_partial.sh", "argus_none")
+    assert r.returncode != 0 and "report.json missing" in r.stderr and "aws " not in calls
 
 
 def test_train_refuses_to_replace_a_running_session_unless_forced(host):

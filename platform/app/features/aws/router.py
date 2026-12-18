@@ -15,10 +15,11 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 from ...core.container import Container, get_container
+from ...core.deployment import local_only
 from ...core.governance import Approval
 from .service import AwsService
 
-router = APIRouter(prefix="/aws", tags=["aws"])
+router = APIRouter(prefix="/aws", tags=["aws"], dependencies=[Depends(local_only)])  # refused on AWS
 
 
 class AwsAction(BaseModel):

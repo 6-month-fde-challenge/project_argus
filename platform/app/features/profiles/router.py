@@ -15,9 +15,10 @@ from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 
 from ...core.container import Container, get_container
+from ...core.deployment import local_only
 from ...core.errors import AppError, Conflict
 
-router = APIRouter(prefix="/profiles", tags=["profiles"])
+router = APIRouter(prefix="/profiles", tags=["profiles"], dependencies=[Depends(local_only)])  # refused on AWS
 
 
 class ProfileText(BaseModel):

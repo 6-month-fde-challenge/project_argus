@@ -48,10 +48,10 @@ function ladder(pres, d, n) {
     border: { type: "solid", pt: 0.5, color: "D5D8DC" }, margin: [2, 4, 2, 4] });
   d.text(s, "run_status.py is the one rule (an identical copy in the platform, kept equal by a test).", 8.45, 4.75, 4.5, 0.3,
     { fontSize: 8, italic: true, color: C.muted });
-  facts(d, s, 8.45, 5.15, 4.5, 1.6, "Pilot candidates (all ungated)", [
-    "Qwen2.5-7B, Mistral-7B-v0.3, Qwen2.5-1.5B; the winner becomes the teacher.",
-    "Every training stage keeps its best checkpoint and stops early without improvement.",
-    "A failed stage stops the run; report.json records each stage's status, minutes and error.",
+  facts(d, s, 8.45, 5.15, 4.5, 1.6, "Models, GPUs and failures", [
+    "Pilot: Qwen2.5-7B, Mistral-7B-v0.3, Qwen2.5-1.5B (all ungated); the winner becomes the teacher.",
+    "On 2+ GPUs the scorer branch (4a, 6a) runs beside the explainer branch (3, 4b, 5, 6b).",
+    "A failed stage stops the run; --resume continues from the first unfinished stage.",
   ], { fs: 9 });
   d.footer(s, n, "README section 4, training/configs/prod_a100.yaml");
 }
@@ -370,7 +370,7 @@ function uis(pres, d, n) {
     d.text(s, t.toUpperCase(), x + 0.15, 1.4, 1.6, 0.25, { fontSize: 9, bold: true, color: col, charSpacing: 2 });
     pages.forEach((p, k) => d.text(s, p, x + 0.15, 1.75 + k * 0.4, 1.7, 0.3, { fontSize: 10.5, color: C.text }));
   });
-  d.text(s, "* local only (this machine). On AWS the console signs in with Cognito and shows the group's pages.", 0.4, 4.95, 8.1, 0.3,
+  d.text(s, "* local only (this machine): hidden on AWS, and their APIs answer 409 there. The AWS console signs in with Cognito.", 0.4, 4.95, 8.1, 0.3,
     { fontSize: 9, italic: true, color: C.muted });
   d.group(s, 8.7, 1.3, 4.25, 3.55, "Where each UI runs", { color: C.ink, fs: 10 });
   d.icon(s, "laptop", 8.9, 1.75, 0.45);
@@ -385,9 +385,9 @@ function uis(pres, d, n) {
   d.text(s, "Every UI action has its command", 0.4, 5.25, 8, 0.3, { fontSize: 12, bold: true, color: C.ink });
   const head = (t) => ({ text: t, options: { bold: true, color: C.white, fill: { color: C.ink } } });
   s.addTable([[head("UI"), head("Command line")],
-    ["Operations → Train on Hyperstack", "python deploy/hyperstack/hs.py pipeline --profile prod [--replace]"],
+    ["Operations → Train on Hyperstack", "python deploy/hyperstack/hs.py pipeline --profile prod [--flavor F] [--resume] [-- --set=k=v]"],
     ["Operations → Serve a run", ".\\argus.ps1 serve <run>"],
-    ["Launch → Train on Hyperstack (AWS)", "aws lambda invoke --function-name <name>-retrain …"],
+    ["Launch → Train on Hyperstack (AWS)", "python deploy/ops.py retrain start --profile prod [--flavor F] [--set k=v] [--resume]"],
     ["Operations → Health check", ".\\argus.ps1 check [--full]"]].map((r, i) => i === 0 ? r : r.map((t, k) => ({ text: t,
       options: { fontFace: k === 1 ? "Consolas" : "Calibri", fill: { color: i % 2 ? C.white : C.paper } } }))),
     { x: 0.4, y: 5.6, w: 12.55, colW: [4.0, 8.55], fontFace: "Calibri", fontSize: 9, color: C.text, rowH: 0.27,
@@ -407,7 +407,7 @@ function setup(pres, d, n) {
     ["3", "Build and test", "all images; every suite in its own container with its own Floci", ".\\argus.ps1 build; .\\argus.ps1 test"],
     ["4", "S1: train and serve", "the smoke profile on this GPU, then serve it", ".\\argus.ps1 train smoke; serve <run>"],
     ["5", "S2: rehearse AWS", "the real Terraform on Floci, checked and destroyed", ".\\argus.ps1 aws-local up"],
-    ["6", "S3: Hyperstack", "API key and SSH key; one A100 VM per run", "hs.py pipeline --profile prod"],
+    ["6", "S3: Hyperstack", "API key and SSH key; one VM per run (1, 2 or 4 A100s)", "hs.py pipeline --profile prod"],
     ["7", "S4: AWS", "AWS account, budget alarm, bootstrap, up, secrets, serve", "python deploy/ops.py up"],
     ["8", "Remove everything", "nothing billed, nothing left", "ops.py down; hs.py delete; argus.ps1 clean"],
   ];

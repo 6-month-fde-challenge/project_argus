@@ -144,6 +144,20 @@ TYPE_TO_ENDPOINT = {
 }
 
 
+def test_the_rehearsal_applies_the_streams_capacity_settings(monkeypatch, tmp_path):
+    """A festive-peak setup (README 16b) is rehearsed as it would deploy: TF_VAR_kinesis_* / stream_batch_size from the
+    environment or .env reach Terraform; nothing else of .env does, and the rehearsal's own settings always win."""
+    for k in rehearse.CAPACITY_VARS:
+        monkeypatch.delenv(f"TF_VAR_{k}", raising=False)
+    monkeypatch.setattr(rehearse, "ROOT", tmp_path)
+    (tmp_path / ".env").write_text("TF_VAR_kinesis_shards=4\nTF_VAR_gpu_host_enabled=true\nSUPABASE_KEY=x\n", encoding="utf-8")
+    monkeypatch.setenv("TF_VAR_kinesis_mode", "PROVISIONED")
+    args = rehearse.tf_var_args()
+    assert "kinesis_shards=4" in args and "kinesis_mode=PROVISIONED" in args
+    assert "gpu_host_enabled=false" in args and "gpu_host_enabled=true" not in args
+    assert not any("SUPABASE" in a for a in args) and not any(a.startswith("stream_batch_size") for a in args)
+
+
 def test_the_rehearsal_replaces_the_gpu_host_with_the_local_api_and_applies_everything_else():
     assert rehearse.TF_VARS["gpu_host_enabled"] == "false"
     assert rehearse.TF_VARS["scoring_url_override"] == "http://scoring:8080"

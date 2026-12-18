@@ -27,7 +27,7 @@ class Setting:
     key: str
     group: str
     label: str
-    type: str                         # port | int | float | choice | text | url | host | email | repo | cidrs
+    type: str                         # port | int | float | choice | text | url | host | email | repo | cidrs | flavor
     #                                   | secret | token (secret that can be generated) | serving_config | vm_profile | run
     help: str
     default: str | None = None
@@ -126,6 +126,20 @@ SETTINGS: list[Setting] = [
     Setting("HF_TOKEN", "Secrets and keys", "Hugging Face token", "secret",
             "Only for gated models (none in the shipped profiles); also raises Hugging Face download limits.",
             restart=("platform",)),
+    # ------------------------------------------------------------------ Hyperstack (training VMs from this machine)
+    Setting("HYPERSTACK_API_KEY", "Hyperstack (training)", "Hyperstack API key", "secret",
+            "Creates and deletes the training VM (deploy/hyperstack/hs.py). For AWS runs `ops.py secrets` copies it "
+            "to Secrets Manager (the retrain Lambda)."),
+    Setting("HYPERSTACK_REGION", "Hyperstack (training)", "Region", "choice",
+            "Where training VMs are created (the flavors and images differ per region).", default="CANADA-1",
+            options=("CANADA-1", "NORWAY-1", "US-1")),
+    Setting("HYPERSTACK_FLAVOR", "Hyperstack (training)", "Default machine (flavor)", "flavor",
+            "The VM size when a run does not choose one, e.g. n3-A100x1 (1 GPU) or n3-A100x2: with 2+ GPUs the "
+            "ladder trains independent stages at once. Names: Operations -> Hyperstack flavors "
+            "(hs.py list --flavors).", default="n3-A100x1",
+            note="AWS runs choose from the Terraform variable hyperstack.flavors."),
+    Setting("HYPERSTACK_MAX_HOURS", "Hyperstack (training)", "Time limit per run (hours)", "float",
+            "hs.py stops waiting and deletes the VM after this long (overrun guard).", default="30", min=1, max=96),
     # ------------------------------------------------------------------ stream
     Setting("ARGUS_STREAM_URL", "Stream", "Stream service URL", "url",
             "Local: http://stream:8003. On AWS Terraform sets it for the console (the stream service in the VPC).",
@@ -149,6 +163,13 @@ SETTINGS: list[Setting] = [
             "CloudWatch alarms (fail-open, latency, errors, drift, ...) go here (confirm the SNS e-mail once)."),
     Setting("TF_VAR_events_per_sec", "AWS (through GitHub Actions)", "AWS traffic rate", "float",
             "Default transactions per second of the AWS producer.", min=0.1, max=50),
+    Setting("TF_VAR_kinesis_mode", "AWS (through GitHub Actions)", "Kinesis capacity mode", "choice",
+            "PROVISIONED (a fixed number of shards) or ON_DEMAND (AWS scales with the traffic: set it before a "
+            "festive season; the mode may change twice a day).", default="PROVISIONED",
+            options=("PROVISIONED", "ON_DEMAND")),
+    Setting("TF_VAR_kinesis_shards", "AWS (through GitHub Actions)", "Kinesis shards (PROVISIONED)", "int",
+            "Each shard takes 1,000 payments/s in: 1 for test traffic, 3 or more for the 2,800 TPS festive peak.",
+            default="1", min=1, max=64),
     Setting("TF_VAR_certificate_arn", "AWS (through GitHub Actions)", "TLS certificate (ACM ARN)", "text",
             "HTTPS for the AWS stream API (optional; HTTP when empty)."),
 ]
@@ -186,6 +207,9 @@ def validate(s: Setting, value: str, serving_configs: list[str], vm_profiles: li
     elif t == "vm_profile":
         if value not in vm_profiles:
             raise BadRequest(f"{s.key}: one of {vm_profiles}")
+    elif t == "flavor":
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$", value):
+            raise BadRequest(f"{s.key}: a Hyperstack flavor name, e.g. n3-A100x1")
     elif t == "run":
         if not RUN_RE.match(value):
             raise BadRequest(f"{s.key}: a run name")

@@ -16,7 +16,12 @@ from pathlib import Path
 RUN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,62}$")
 PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$")
 CONFIG_RE = re.compile(r"^configs/[A-Za-z0-9][A-Za-z0-9_-]{0,62}\.yaml$")
-VM_PROFILES = ("prod", "smoke")                 # deploy/common.sh config_for_profile
+VM_PROFILES = ("prod", "smoke")                 # deploy/common.sh config_for_profile; any other existing profile too
+NOT_VM_PROFILES = ("base", "prod_a100")         # the shared settings (not a run) / what "prod" trains (one name)
+# "key=value" settings overrides for a run (argus_ft --set): a dotted key, a value without line breaks
+OVERRIDE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*=[^\r\n\x00]{0,300}$")
+MAX_OVERRIDES = 40
+FLAVOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$")   # a Hyperstack flavor name, e.g. n3-A100x1
 RESERVED_RUNS = ("mlruns",)                      # and every name starting with "_" (platform / scoring state)
 PLACEHOLDER = re.compile(r"\{(\w+)(\*|\?[^}]*)?\}")
 POWERSHELL = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "argus.ps1"]
@@ -55,6 +60,16 @@ def _check(name: str, spec: dict, value, repo: Path):
         if not spec.get("min", value) <= value <= spec.get("max", value):
             raise ActionError(f"{name}: between {spec.get('min')} and {spec.get('max')}")
         return value
+    if t == "overrides":
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise ActionError(f"{name}: a list of key=value lines")
+        items = [v.strip() for v in value if v.strip()]
+        bad = [v for v in items if not OVERRIDE_RE.match(v)]
+        if bad:
+            raise ActionError(f"{name}: not key=value (a dotted key such as pilot.max_steps): {bad[:3]}")
+        if len(items) > MAX_OVERRIDES:
+            raise ActionError(f"{name}: at most {MAX_OVERRIDES} overrides")
+        return items
     if t in ("services", "runs"):
         if not isinstance(value, list) or not value or not all(isinstance(v, str) for v in value):
             raise ActionError(f"{name}: a non-empty list")
@@ -82,9 +97,13 @@ def _check(name: str, spec: dict, value, repo: Path):
     elif t == "profile":
         if not profile_exists(repo, value):
             raise ActionError(f"{name}: no profile training/configs/{value}.yaml")
-    elif t == "vm_profile":                       # prod = configs/prod_a100.yaml, smoke = the test profile
-        if value not in VM_PROFILES:
-            raise ActionError(f"{name}: one of {', '.join(VM_PROFILES)}")
+    elif t == "vm_profile":                       # prod = configs/prod_a100.yaml, smoke = the test profile, or any
+        if value not in VM_PROFILES and (value in NOT_VM_PROFILES or not profile_exists(repo, value)):  # another
+            raise ActionError(f"{name}: prod, smoke or an existing profile (training/configs/<name>.yaml; not base, "
+                              "prod_a100 is prod)")
+    elif t == "flavor":
+        if not FLAVOR_RE.match(value):
+            raise ActionError(f"{name}: a Hyperstack flavor name such as n3-A100x1")
     elif t == "serving_config":
         if not CONFIG_RE.match(value) or not (Path(repo) / "training" / value).is_file():
             raise ActionError(f"{name}: configs/<profile>.yaml of an existing profile")
@@ -128,7 +147,11 @@ def _render_token(tok: str, p: dict) -> list[str]:
         if flag.startswith("?"):
             return [flag[1:]] if value else []
         return [] if _empty(value) else [str(value)]
-    missing = [m.group(1) for m in PLACEHOLDER.finditer(tok) if _empty(p.get(m.group(1)))]
+    found = list(PLACEHOLDER.finditer(tok))
+    if len(found) == 1 and found[0].group(2) == "*":   # "--set={overrides*}": one token per item, inside the text
+        m = found[0]
+        return [tok[:m.start()] + str(v) + tok[m.end():] for v in p.get(m.group(1)) or []]
+    missing = [m.group(1) for m in found if _empty(p.get(m.group(1)))]
     if missing:
         return []
     return [PLACEHOLDER.sub(lambda m: str(p[m.group(1)]), tok)]

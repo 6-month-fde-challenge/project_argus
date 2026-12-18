@@ -159,6 +159,37 @@ variable "producer_source" {
   }
 }
 
+# ---------------------------------------------------------------- capacity (festive peak: README section 16b)
+variable "kinesis_mode" {
+  description = "PROVISIONED (kinesis_shards shards per stream) or ON_DEMAND (AWS scales the streams with the traffic: festive peaks)"
+  type        = string
+  default     = "PROVISIONED"
+  validation {
+    condition     = contains(["PROVISIONED", "ON_DEMAND"], var.kinesis_mode)
+    error_message = "kinesis_mode: PROVISIONED or ON_DEMAND."
+  }
+}
+
+variable "kinesis_shards" {
+  description = "Shards per stream in PROVISIONED mode (each 1,000 records/s or 1 MB/s in): 1 for test traffic, 3+ for the 2,800 TPS peak"
+  type        = number
+  default     = 1
+  validation {
+    condition     = var.kinesis_shards >= 1 && var.kinesis_shards <= 64
+    error_message = "kinesis_shards: 1 to 64."
+  }
+}
+
+variable "stream_batch_size" {
+  description = "Transactions the stream scorer reads and scores per batch (larger: more throughput, a little more latency per payment)"
+  type        = number
+  default     = 32
+  validation {
+    condition     = var.stream_batch_size >= 1 && var.stream_batch_size <= 500
+    error_message = "stream_batch_size: 1 to 500 (a Kinesis PutRecords call takes at most 500)."
+  }
+}
+
 # ---------------------------------------------------------------- Fargate sizes (vCPU units / MiB)
 variable "stream_cpu" {
   type    = number
@@ -237,13 +268,26 @@ variable "training_max_hours" {
 variable "hyperstack" {
   description = "Hyperstack settings for scheduled runs (the API key itself goes to Secrets Manager via `ops.py secrets`, never here)"
   type = object({
-    region      = optional(string, "CANADA-1")
-    flavor      = optional(string, "n3-A100x1")
+    region = optional(string, "CANADA-1")
+    flavor = optional(string, "n3-A100x1")
+    # the machine sizes the console may choose (the default flavor is always allowed); more than one GPU trains the
+    # ladder's independent stages at once (training/argus_ft/schedule.py). Names: python deploy/hyperstack/hs.py list --flavors
+    flavors     = optional(list(string), ["n3-A100x1", "n3-A100x2", "n3-A100x4"])
     image       = optional(string, "Ubuntu Server 22.04 LTS R550 CUDA 12.4 with Docker")
     environment = optional(string, "argus")
     keypair     = optional(string, "argus-operator")
   })
   default = {}
+}
+
+variable "laptop_vm_grace_hours" {
+  description = "The reaper deletes a VM started from an operator's machine (hs.py) this long after its run reached S3 or failed, if that machine has not deleted it itself"
+  type        = number
+  default     = 2
+  validation {
+    condition     = var.laptop_vm_grace_hours >= 1
+    error_message = "laptop_vm_grace_hours: at least 1 (the machine needs time to download the run)."
+  }
 }
 
 # ---------------------------------------------------------------- monitoring, audit

@@ -70,6 +70,13 @@ resolve_profile() {
     echo "  smoke  the test profile: every stage with tiny models (~20 min); its runs are tagged test, never served" >&2
     return 1
   fi
-  case "$p" in prod|smoke) ;; *) echo "unknown profile '$p': prod or smoke" >&2; return 1 ;; esac
+  # prod, smoke, or any other profile of training/configs (made on the Profiles page or by hand; base is not a run)
+  case "$p" in
+    prod|smoke) ;;
+    *) if [[ ! "$p" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$ ]] || [ "$p" = base ] || [ "$p" = prod_a100 ] \
+            || [ ! -f "training/configs/$p.yaml" ]; then
+         echo "unknown profile '$p': prod, smoke or a profile in training/configs (not base; prod_a100 is prod)" >&2; return 1
+       fi ;;
+  esac
   echo "$p"
 }

@@ -218,7 +218,7 @@ locals {
     CW_NAMESPACE        = local.cw_namespace, SNS_ACTIONS_TOPIC_ARN = aws_sns_topic.actions.arn
     STORE_PATH          = "/data/argus_stream.db", AUTO_START = "0"
     EVENTS_PER_SEC      = tostring(var.events_per_sec), FRAUD_RATE = tostring(var.fraud_rate)
-    PRODUCER_SOURCE     = var.producer_source
+    PRODUCER_SOURCE     = var.producer_source, BATCH_SIZE = tostring(var.stream_batch_size)
     DATASET_URI         = "s3://${aws_s3_bucket.this["data"].bucket}/holdout/"
   }
 }

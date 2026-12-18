@@ -11,6 +11,8 @@ output_dir: outputs
 seed: 42
 max_length: 1024            # CRD FR-FE-05: transaction prompt token cap; oldest [HIST] entries trimmed first
 gpu_memory_fraction: 0.95   # hard VRAM cap: fail with OOM instead of spilling into shared system RAM
+gpus: auto                  # stages run at once on separate GPUs when their inputs allow it (argus_ft/pipeline.py
+                            # DEPENDS): auto = every visible GPU, 1 = one stage at a time. One GPU: the ladder order.
 test_run: false             # true only in the test profile (smoke.yaml); see argus_ft/run_status.py
 
 stages: [data_checks, features, redact, xgboost, pilot, gate, cpt, sft_scorer, sft_explainer, dpo,

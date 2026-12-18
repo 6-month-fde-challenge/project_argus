@@ -13,10 +13,11 @@ from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 
 from ...core.container import Container, get_container
+from ...core.deployment import local_only
 from ...core.governance import Approval
 from .service import SettingsService
 
-router = APIRouter(prefix="/settings", tags=["settings"])
+router = APIRouter(prefix="/settings", tags=["settings"], dependencies=[Depends(local_only)])  # refused on AWS
 
 
 class SettingsChange(BaseModel):

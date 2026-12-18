@@ -101,6 +101,52 @@ def test_a_missing_function_is_an_upstream_error(client, container, floci):
 
 def test_bad_requests_never_reach_the_lambda(console):
     client, _ = console
-    assert client.post("/api/v1/training-vm/start", json={"profile": "huge", "run_name": "ok-run"}).status_code == 400
+    for profile in ("base", "prod_a100", "../x", ""):
+        assert client.post("/api/v1/training-vm/start", json={"profile": profile, "run_name": "ok-run"}).status_code == 400
+    assert client.post("/api/v1/training-vm/start", json={"run_name": "ok-run", "flavor": "a b"}).status_code == 400
     assert client.post("/api/v1/training-vm/start", json={"profile": "prod", "run_name": "Bad Name"}).status_code == 400
     assert client.post("/api/v1/training-vm/bad id!/stop").status_code in (400, 404)
+
+
+# ---- the options an operator's machine has too: overrides (checked against the deployed profiles), machine, resume
+@pytest.fixture
+def deployed(console, floci, tree):
+    """The models bucket with the profiles `ops.py deploy` uploads (code/configs/*.yaml), deleted afterwards."""
+    client, c = console
+    s3, bucket = floci_client("s3"), floci.name("argus-test-models")
+    s3.create_bucket(Bucket=bucket, CreateBucketConfiguration={"LocationConstraint": "ap-south-1"})
+    for f in tree["configs"].glob("*.yaml"):
+        s3.put_object(Bucket=bucket, Key=f"code/configs/{f.name}", Body=f.read_bytes())
+    c.settings.model_bucket = bucket
+    yield client, c, s3, bucket
+    for o in s3.list_objects_v2(Bucket=bucket).get("Contents", []):
+        s3.delete_object(Bucket=bucket, Key=o["Key"])
+    s3.delete_bucket(Bucket=bucket)
+
+
+def test_start_sends_checked_overrides_the_machine_and_resume(deployed):
+    client, c, _, _ = deployed
+    r = client.post("/api/v1/training-vm/start", json={
+        "profile": "smoke", "run_name": "argus-202612", "overrides": [" pilot.lr=1e-4 ", "", "seed=7"],
+        "flavor": "n3-A100x2", "resume": True})
+    assert r.status_code == 200, r.text
+    sent = r.json()["sent"]
+    assert sent["overrides"] == ["pilot.lr=1e-4", "seed=7"] and sent["flavor"] == "n3-A100x2" and sent["resume"] is True
+    assert c.changes.recent(1, "training")[0]["summary"] == "resumed training VM for argus-202612 (smoke)"
+
+
+@pytest.mark.parametrize("override", ["pilto.lr=1", "pilot.lrr=1", "pilot={}", "gate.mode=llm", "no-equals"])
+def test_an_unknown_or_bad_setting_is_refused_before_the_lambda(deployed, override):
+    client, c, _, _ = deployed
+    r = client.post("/api/v1/training-vm/start", json={"profile": "smoke", "run_name": "argus-x", "overrides": [override]})
+    assert r.status_code == 400 and c.changes.recent(5, "training") == []
+
+
+def test_overrides_need_the_deployed_profiles(deployed):
+    client, c, s3, bucket = deployed
+    for o in s3.list_objects_v2(Bucket=bucket).get("Contents", []):
+        s3.delete_object(Bucket=bucket, Key=o["Key"])
+    r = client.post("/api/v1/training-vm/start", json={"profile": "smoke", "run_name": "argus-x", "overrides": ["seed=1"]})
+    assert r.status_code == 400 and "ops.py deploy" in r.json()["message"]
+    r = client.post("/api/v1/training-vm/start", json={"profile": "smoke", "run_name": "argus-x"})   # none: no check
+    assert r.status_code == 200 and r.json()["sent"]["overrides"] == []

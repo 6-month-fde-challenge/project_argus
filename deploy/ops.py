@@ -15,7 +15,8 @@ Actions). Needs: aws, terraform, docker (+ gh for CI wiring).
     python deploy/ops.py handover-env [--write]   the 4 hand-over lines for the training .env (--write: into .env)
     python deploy/ops.py serve <run>              make <run> the GPU host's active run (refuses test / rejected runs)
     python deploy/ops.py register <run>           re-run the registrar for handover/<run>/ (verify, copy, MLflow)
-    python deploy/ops.py retrain start|status|stop [--profile prod|smoke] [--run R] [--vm-id ID]
+    python deploy/ops.py retrain start|status|stop [--profile prod|smoke|<profile>] [--run R] [--flavor F]
+                                                  [--set key=value ...] [--resume] [--vm-id ID]
     python deploy/ops.py user add <email> <group> [<group> ...]    console login (groups: analyst approver support mlops)
     python deploy/ops.py user list
     python deploy/ops.py status                   URLs, services, GPU host, active run, alarms
@@ -53,6 +54,7 @@ HOLDOUT = DATA / "raw" / "parquet" / "transactions" / "holdout"
 IMAGES = {"stream": ROOT / "stream", "platform": ROOT / "platform", "frontend": ROOT / "frontend",
           "mlflow": ROOT / "deploy" / "images" / "mlflow"}
 # the code tarball: what the GPU host builds scoring from and what a scheduled training VM runs
+CONFIGS_KEY = "code/configs/"   # s3://<models>/code/configs/<profile>.yaml (upload_code)
 CODE = ("docker-compose.yml", "training", "scoring_api", "deploy/common.sh", "deploy/hyperstack")
 # .env keys copied to Secrets Manager <name>/training (values never printed)
 TRAINING_KEYS = ("SUPABASE_URL", "SUPABASE_KEY", "HF_TOKEN", "HYPERSTACK_API_KEY", "PIP_INDEX_URL")
@@ -453,8 +455,8 @@ def build_push(c: Ctx, tag: str, names=tuple(IMAGES)) -> None:
 
 
 def upload_code(c: Ctx, tag: str) -> str:
-    """The code tarball -> s3://<models>/code/argus-<tag>.tar.gz; the SSM code parameter points at it (the GPU host
-    rebuilds scoring when it changes, a scheduled training VM downloads it)."""
+    """The code tarball -> s3://<models>/code/argus-<tag>.tar.gz and its training profiles -> code/configs/; the SSM
+    code parameter points at the tarball (the GPU host rebuilds scoring when it changes, a training VM downloads it)."""
     from bundle import code_tar  # deploy/hyperstack/bundle.py (standard library)
     key = f"code/argus-{tag}.tar.gz"
     log(f"Code tarball -> s3://{c.bucket('models')}/{key}")
@@ -463,6 +465,11 @@ def upload_code(c: Ctx, tag: str) -> str:
         path.write_bytes(code_tar(ROOT, CODE))
         print(f"  {path.stat().st_size / 1024 ** 2:.1f} MB ({', '.join(CODE)})")
         run(["aws", "s3", "cp", path, f"s3://{c.bucket('models')}/{key}", "--only-show-errors"])
+    # the profiles of this code, readable without unpacking it: the console lists and checks them (training VM:
+    # profile, overrides) and the retrain Lambda refuses a profile the code does not have. --delete: a profile
+    # removed from the repository is no longer offered.
+    run(["aws", "s3", "sync", ROOT / "training" / "configs", f"s3://{c.bucket('models')}/{CONFIGS_KEY}",
+         "--exclude", "*", "--include", "*.yaml", "--delete", "--only-show-errors"])
     run(["aws", "ssm", "put-parameter", "--name", f"/{c.name}/code", "--value", key, "--type", "String",
          "--overwrite"], quiet=True, capture=True)
     return key
@@ -664,13 +671,32 @@ def register(c: Ctx, run_name: str) -> None:
     print(json.dumps(invoke(out["registrar_function"], {"run": run_name}), indent=2))
 
 
-def retrain(c: Ctx, action: str, profile: str, run_name: str, vm_id: str) -> None:
+def retrain_profile(value: str) -> str:
+    """prod, smoke or a profile of this checkout's training/configs (the retrain Lambda checks it against the deployed
+    code again); never base (only extended) or prod_a100 (what prod trains)."""
+    if value in ("prod", "smoke") or (re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$", value)
+                                       and value not in ("base", "prod_a100")
+                                       and (ROOT / "training" / "configs" / f"{value}.yaml").is_file()):
+        return value
+    raise argparse.ArgumentTypeError(f"'{value}': prod, smoke or a profile in training/configs (not base; prod_a100 is prod)")
+
+
+def retrain(c: Ctx, action: str, profile: str, run_name: str, vm_id: str, flavor: str = "",
+            overrides: list[str] | None = None, resume: bool = False) -> None:
+    """The retrain Lambda, as the AWS console's Launch page calls it (MLOPS-01): the same profile, machine size,
+    overrides and resume options; the Lambda validates them all before a VM is created."""
     out = deployed_outputs(c)
     payload = {"action": action}
     if action == "start":
         payload.update(profile=profile, run_name=run_name or f"argus_{time.strftime('%Y%m%d')}",
                        requested_by=os.getenv("USER") or os.getenv("USERNAME") or "ops.py", approved_by="ops.py",
                        reason="started from deploy/ops.py")
+        if flavor:
+            payload["flavor"] = flavor
+        if overrides:
+            payload["overrides"] = list(overrides)
+        if resume:
+            payload["resume"] = True
     elif action == "stop":
         payload["vm_id"] = vm_id
     result = invoke(out["retrain_function"], payload)
@@ -827,8 +853,13 @@ def main(argv=None) -> None:
     s.add_argument("run")
     s = sub.add_parser("retrain")
     s.add_argument("action", choices=["start", "status", "stop"])
-    s.add_argument("--profile", choices=["prod", "smoke"], default="prod")
+    s.add_argument("--profile", default="prod", type=retrain_profile,
+                   help="prod, smoke or another profile of training/configs (deployed with the code)")
     s.add_argument("--run", default="")
+    s.add_argument("--flavor", default="", help="a machine size of the Terraform allowlist (hyperstack.flavors)")
+    s.add_argument("--set", dest="overrides", action="append", default=[], metavar="KEY=VALUE",
+                   help="a training override, repeatable (keys of the profile only)")
+    s.add_argument("--resume", action="store_true", help="continue the failed run from its partial.tar")
     s.add_argument("--vm-id", default="")
     s = sub.add_parser("user")
     s.add_argument("action", choices=["add", "list"])
@@ -874,7 +905,7 @@ def main(argv=None) -> None:
     elif a.cmd == "register":
         register(c, a.run)
     elif a.cmd == "retrain":
-        retrain(c, a.action, a.profile, a.run, a.vm_id)
+        retrain(c, a.action, a.profile, a.run, a.vm_id, a.flavor, a.overrides, a.resume)
     elif a.cmd == "user":
         user(c, a.action, a.email, a.groups)
     elif a.cmd == "status":

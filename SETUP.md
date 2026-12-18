@@ -83,7 +83,7 @@ The same UI (the `frontend` and `platform` images) runs in two places:
 |---|---|---|---|
 | Launch, Runs, Scoring, Rules & policy, Approvals, Live stream | the platform API | the local containers | `.\argus.ps1 up` |
 | Operations → serve / stop serving, scenarios, load test, stream, build, dataset sync, report | `argus.ps1 …` | this machine | the **operations agent**: `.\argus.ps1 agent start` |
-| Operations → Train on Hyperstack (whole run), VM status / check / download / upload / delete | `python deploy/hyperstack/hs.py …` | this machine (the VM at Hyperstack) | the agent, `HYPERSTACK_API_KEY`; **this machine on and awake for the whole run** (D5) |
+| Operations → Train on Hyperstack (whole run: profile, machine size, overrides, resume), VM status / check / download / upload / delete | `python deploy/hyperstack/hs.py …` | this machine (the VM at Hyperstack) | the agent, `HYPERSTACK_API_KEY`; **this machine on and awake for the whole run** (D5). A VM left running from this machine shows as a warning at the top of Operations |
 | Operations → Rehearse the AWS stack locally (up / verify / destroy / down), clean | `argus.ps1 aws-local …`, `argus.ps1 clean` | this machine (Floci) | the agent |
 | Operations → AWS status, serve a run on AWS, training secrets, hand-over key | `python deploy/ops.py …` | this machine, with your AWS login | the agent; the AWS CLI signed in (K5) |
 | AWS deployment → Sync, **Deploy**, **Destroy** | the GitHub workflows `deploy.yml` / `destroy.yml` | **GitHub Actions** (assumes the CI role in AWS; nothing runs on this machine) | `ARGUS_GITHUB_TOKEN` (K6) and a **bootstrapped** account (below) |
@@ -466,6 +466,11 @@ It runs every CRD / LLD scenario (worked example, fraud vs genuine, blocked devi
 400, 401, support lookup, change log), restores every change and exits non-zero on any mismatch. Results go to
 `training/outputs/_scoring/scenarios/`.
 
+Wait until `/v1/health` says `"status": "ok"` first: the vLLM servers compile for a minute or two after `serve`, and
+until then scoring answers 503. With the tiny smoke models, `known_genuine` may fail: the smoke scorer can give the
+known fraud and the known genuine transaction the same probability (both near 0), so "scored lower" cannot hold. That
+is the size of the model, not the code; the production profile is what this check is for.
+
 ### C5. Try it from the UI
 
 - **Scoring:** send a sample transaction; see the decision, reason codes and explanation.
@@ -493,14 +498,14 @@ With the smoke run still served (C3), apply the **real** Terraform stack to Floc
 
 About 10 minutes. It creates every resource of the AWS stack on the emulator, then runs the stream task from its task
 definition with real traffic against your served API. It ends with a table of checks and
-`21 of 21 checks passed` / `Rehearsal PASSED`. The checks include: all resources created, a second plan changes
-nothing, Kinesis, Firehose, secrets, the Fraud Model API reached, decisions published, the BLOCK alert on SNS, CloudWatch
-metrics and alarms, the schedules and a Lambda run.
+`24 of 24 checks passed` / `Rehearsal PASSED`. The checks include: all resources created, a second plan changes
+nothing, Kinesis (with the shard count or ON_DEMAND mode you set, README 16b), Firehose, secrets, the Fraud Model API reached, decisions published, the BLOCK alert on SNS, CloudWatch
+metrics and alarms, the schedules, a Lambda run, and the per-shard view the Live stream page draws.
 
 It then **destroys** the stack the way `python deploy/ops.py down` destroys the real one: it empties the Object Lock
 audit bucket with the GOVERNANCE bypass (one archived decision is written first), runs `terraform destroy`, and checks
 that the state is empty and no service lists anything of the stack. You should see
-`Destroy complete! Resources: 190 destroyed.`, then `20 of 20 checks passed` and `Rehearsal PASSED`. To keep the
+`Destroy complete! Resources: 191 destroyed.`, then `20 of 20 checks passed` and `Rehearsal PASSED`. To keep the
 stack for inspection instead, use `.\argus.ps1 aws-local up --keep`, and later `.\argus.ps1 aws-local destroy`.
 Every run comes with Floci's web console, where you browse the emulated AWS like the AWS console: S3 buckets,
 Kinesis streams, Lambda functions, CloudWatch logs, metrics and alarms, Secrets Manager, SNS, ECS and so on. Open
@@ -692,6 +697,19 @@ Follow it from a second window with `python deploy/hyperstack/hs.py logs`, or op
 The VM is deleted on every exit, except when a finished run exists only on the VM. Then the pipeline keeps the VM and
 says so: run `python deploy/hyperstack/hs.py download argus_prod_a100`, then `python deploy/hyperstack/hs.py delete`.
 
+**Options** (the same in Operations → Train on Hyperstack):
+
+```powershell
+python deploy/hyperstack/hs.py list --flavors                               # the machine sizes of your region
+python deploy/hyperstack/hs.py pipeline --profile prod --flavor n3-A100x2   # 2 A100s: the scorer and explainer
+                                                                            # branches train side by side
+python deploy/hyperstack/hs.py pipeline --profile prod -- --set=pilot.max_steps=30 --set=dpo.max_pairs=200
+```
+
+An override's key must be a setting of the profile (`training/configs/<profile>.yaml` or `base.yaml`): an unknown key
+stops the command before a VM is created. A bigger machine costs more per hour for fewer hours; one A100 is the
+measured default.
+
 ### D7a. Run names and training logs
 
 **The run name is the one ID of a training run.** It names the Hyperstack VM (`argus-laptop-<run>` when this machine
@@ -750,6 +768,10 @@ about 2 GB together. The 7B teacher is never served.
 python deploy/hyperstack/hs.py list      # must say: no ARGUS training VM
 ```
 
+`.\argus.ps1 check` and the Operations page also warn while this machine's VM exists (a FAIL after 24 hours). With
+the AWS stack up, its reaper deletes a VM a sleeping laptop left behind once the run is safe in S3 (2 hours after it
+landed; never a VM started with `--keep-vm`, never one whose run is saved nowhere).
+
 Then glance at **Billing** in the Hyperstack console. The environment `argus` and the key pair `argus-operator` stay
 (they cost nothing and are reused).
 
@@ -764,6 +786,18 @@ python deploy/hyperstack/hs.py delete                    # always last
 
 If training is still going, follow `logs` until it prints `finished with exit code 0`, then download and delete. Do
 not run `train` again: that would start a second run on the same VM.
+
+### D10a. If the run failed half way: resume it
+
+A failed run keeps its finished stages: the pipeline downloads them to `training/outputs/<run>`, and the VM also
+uploads them to the hand-over (`handover/<run>/partial.tar`) when it is set. Fix the cause, then:
+
+```powershell
+python deploy/hyperstack/hs.py pipeline --profile prod --run-name argus_prod_a100 --resume
+```
+
+A new VM gets this machine's copy and the ladder starts at the first unfinished stage (Operations: tick *Resume*).
+From the AWS console: Launch → *Runs to resume* (E7). On this machine's GPU: the run page → **Resume**.
 
 ### D11. Serve the trained run on this machine, with the AWS stack on Floci (no AWS account)
 
@@ -938,18 +972,25 @@ can also try transactions by hand: **Scoring** → send a sample.
 
 ### E6. Stream
 
-Console → **Live stream** → **Start traffic**. Decisions go to Kinesis, Firehose archives them to the audit bucket,
-and BLOCK actions go to SNS. The drift job runs daily on the GPU host at 00:30 UTC (06:00 IST).
+Console → **Live stream** → **Start traffic**. The page animates every transaction through the pipeline: its Kinesis
+shard, the stream scorer, the API's steps, the decision, the decisions stream and the audit (click one to trace it).
+Decisions go to Kinesis, Firehose archives them to the audit bucket, and BLOCK actions go to SNS. For a festive peak,
+raise `TF_VAR_kinesis_shards` (or set `TF_VAR_kinesis_mode=ON_DEMAND`) and `ops.py deploy` (README, section 16b). The drift job runs daily on the GPU host at 00:30 UTC (06:00 IST).
 
 ### E7. Retraining from AWS (optional)
 
-Console → **Launch** → Training VM, or:
+Console → **Launch** → Training VM (profile, machine size, overrides, resume; *Delete VM* asks first), or:
 
 ```powershell
-python deploy/ops.py retrain start --profile prod
-python deploy/ops.py retrain status
+python deploy/ops.py retrain start --profile prod [--flavor n3-A100x2] [--set pilot.max_steps=30]
+python deploy/ops.py retrain start --run argus_202612 --resume      # a failed run, from its partial.tar
+python deploy/ops.py retrain status                                 # VMs, machine sizes, profiles, runs to resume
 python deploy/ops.py retrain stop --vm-id <id>
 ```
+
+The console offers the profiles `ops.py deploy` uploaded (`code/configs/`, so a new profile needs a deploy first) and
+the machine sizes of the Terraform variable `hyperstack.flavors`; the console checks every override's key against the
+profile before the Lambda is called.
 
 The retrain Lambda creates the Hyperstack VM with the settings from Secrets Manager. The VM installs itself
 (cloud-init), trains, and uploads the bundle to `handover/<run>/` with the upload-only key; the registrar registers
@@ -964,8 +1005,10 @@ The **reaper** (every 30 minutes) deletes a training VM when:
 | Hyperstack status `ERROR` | the VM itself failed | `VM in ERROR` |
 | older than `training_max_hours` (30 h) | the overrun guard: nothing else stopped it | `over 30 h (overrun guard)` |
 
-The reaper acts only on the VMs the Lambda created (`argus-train-<run>`); a VM your machine created with `hs.py`
-(`argus-laptop-<run>`) is never touched by it. With the VM, the reaper (and `retrain stop`) deletes the VM's `.env`
+A VM your machine created with `hs.py` (`argus-laptop-<run>`) is your machine's to delete. The reaper deletes one
+only when its run reached S3 (or reported a failure) after the VM was created, more than `laptop_vm_grace_hours` (2)
+ago: the machine evidently stopped looking after it. Never one started with `--keep-vm` (label `keep=1`), never one
+whose run is saved nowhere: past `training_max_hours` it e-mails once instead. With the VM, the reaper (and `retrain stop`) deletes the VM's `.env`
 copy, `retrain/<run>/env`, with every version; a lifecycle rule removes any left after 1 day.
 
 **Watching an AWS retrain live:** console → **Runs** → the run. While it trains, the VM sends `events.jsonl`,
@@ -1130,13 +1173,13 @@ the page.
 
 | Command | What it does |
 |---|---|
-| `pipeline --profile prod\|smoke [--run-name R] [--keep-vm] [--no-download] [--replace]` | everything, unattended: create → push → setup → train → upload / download → delete. Refuses to start when `training/outputs/<run>` exists here, unless `--replace` (D7a) |
-| `create [--profile P]` | create the VM (environment, key pair, SSH open to this machine's IP only) |
-| `status` / `list [--images]` | this machine's VM / every ARGUS VM (the images offered) |
+| `pipeline --profile prod\|smoke\|<profile> [--run-name R] [--flavor F] [--resume] [--keep-vm] [--no-download] [--replace] [-- --set=k=v ...]` | everything, unattended: create → push → setup → train → upload / download → delete. Refuses to start when `training/outputs/<run>` exists here, unless `--replace` (D7a) or `--resume` (D10a) |
+| `create [--profile P] [--flavor F]` | create the VM (environment, key pair, SSH open to this machine's IP only) |
+| `status` / `list [--images] [--flavors]` | this machine's VM / every ARGUS VM (the images / machine sizes offered) |
 | `push` | copy the code and the training settings of `.env` to the VM |
 | `setup --profile P` | install on the VM: Docker image, dataset, models |
 | `check [--full]` | check the VM: is training running, the last log line (`--full`: CUDA, model access, tests) |
-| `train --profile P [--run-name R] [--wait] [--no-upload] [-- --set key=value]` | start the run on the VM |
+| `train --profile P [--run-name R] [--wait] [--no-upload] [--resume] [-- --set key=value]` | start the run on the VM |
 | `logs` | follow the VM's training log (D7a) |
 | `upload <run>` | on the VM: the run's bundle → the AWS hand-over |
 | `download <run> [--replace]` | the run's bundle → `training/outputs/<run>`, checked; refuses a local run of the same name unless `--replace` |
@@ -1159,7 +1202,7 @@ Linux: `bash deploy/hyperstack/pipeline.sh` (with `PROFILE=prod`), `vm.sh`, `bun
 | `handover-env [--write]` | the hand-over bucket and upload-only key (into `.env` with `--write`) |
 | `serve <run>` | make a `candidate` the GPU host's active run |
 | `register <run>` | re-run the registrar for a handed-over run |
-| `retrain start\|status\|stop [--profile P] [--run R] [--vm-id ID]` | a Hyperstack training VM, created from AWS |
+| `retrain start\|status\|stop [--profile P] [--run R] [--flavor F] [--set k=v] [--resume] [--vm-id ID]` | a Hyperstack training VM, created from AWS |
 | `user add <email> <group>...` / `user list` | console logins (`analyst`, `approver`, `support`, `mlops`) |
 | `status` | URLs, services, GPU host, active run, alarms |
 | `down [--all] [-y]` | destroy the stack (`--all`: also the bootstrap) |

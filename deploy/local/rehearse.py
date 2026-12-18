@@ -252,8 +252,26 @@ def start_emulator(ui: bool = True) -> None:
               f"http://127.0.0.1:4500; `down` removes it)")
 
 
+# the stream's capacity settings (README 16b) are rehearsed as they would deploy: TF_VAR_<name> from the environment or
+# .env (Settings page), so a festive-peak setup (more shards, ON_DEMAND, a larger batch) is applied to Floci too
+CAPACITY_VARS = ("kinesis_mode", "kinesis_shards", "stream_batch_size")
+
+
+def env_file_value(key: str) -> str:
+    """KEY's value in the environment, else in .env ('' when neither has it)."""
+    if os.environ.get(key):
+        return os.environ[key]
+    env = ROOT / ".env"
+    if env.exists():
+        for line in env.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.strip().startswith(f"{key}="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+
 def tf_var_args() -> list[str]:
-    return [x for k, v in TF_VARS.items() for x in ("-var", f"{k}={v}")]
+    capacity = {k: v for k in CAPACITY_VARS if (v := env_file_value(f"TF_VAR_{k}"))}
+    return [x for k, v in {**capacity, **TF_VARS}.items() for x in ("-var", f"{k}={v}")]
 
 
 def apply_stack() -> None:

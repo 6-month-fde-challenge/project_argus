@@ -27,6 +27,8 @@ class JobRequest(BaseModel):
     stages: list[str] | None = Field(None, description="subset of stages to (re)run; default = the profile's")
     skip_data_sync: bool = Field(True, description="use the cached Supabase data (sync downloads only changes)")
     allow_existing: bool = Field(False, description="continue in an existing run folder instead of refusing")
+    resume: bool = Field(False, description="continue a run that stopped half way from its first unfinished stage "
+                                            "(argus_ft.pipeline --resume: its finished stages are kept)")
 
 
 class JobService:
@@ -43,6 +45,8 @@ class JobService:
             cmd += ["--stages", ",".join(req.stages)]
         if req.skip_data_sync:
             cmd.append("--no-sync")
+        if req.resume:
+            cmd.append("--resume")
         return cmd
 
     def validate(self, req: JobRequest) -> tuple[str, dict]:
@@ -56,7 +60,9 @@ class JobService:
                 raise BadRequest(f"unknown stages: {sorted(unknown)}; known: {DEFAULT_LADDER}")
         if any(j["run_name"] == run_name for j in self.c.jobs.active()):
             raise Conflict(f"run '{run_name}' already has a queued or running job")
-        if run_name in self.c.runs.names() and not req.allow_existing and not req.stages:
+        if req.resume and not (self.c.settings.outputs_dir / run_name / "report.json").is_file():
+            raise BadRequest(f"nothing to resume: run '{run_name}' has no report.json (it never finished a stage)")
+        if run_name in self.c.runs.names() and not (req.allow_existing or req.resume) and not req.stages:
             raise Conflict(f"run '{run_name}' already exists: pick another name, re-run selected stages, "
                            "or set allow_existing to continue in it")
         return run_name, {**cfg, "run_name": run_name}  # what the job will really run with

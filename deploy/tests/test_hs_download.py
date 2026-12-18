@@ -119,7 +119,7 @@ def test_the_pipeline_refuses_before_creating_a_vm(hs, monkeypatch, capsys):
 
 def test_the_replace_flag_reaches_the_command_line_and_the_ui():
     hs_src = (HYPERSTACK / "hs.py").read_text(encoding="utf-8")
-    assert 'download(a.run, replace=a.replace)' in hs_src and "a.no_download, a.replace)" in hs_src
+    assert 'download(a.run, replace=a.replace)' in hs_src and "a.no_download, a.replace, a.flavor, a.resume)" in hs_src
     sys.path.insert(0, str(HYPERSTACK.parent))
     import ops_catalog as cat
     actions = cat.load(HYPERSTACK.parents[1])
@@ -131,8 +131,66 @@ def test_the_replace_flag_reaches_the_command_line_and_the_ui():
     assert argv[-2:] == ["--run-name=argus_202612", "--replace"]
 
 
+def test_profiles_and_machines_hs_accepts(hs):
+    import argparse
+    (hs.root / "training" / "configs" / "fast.yaml").write_text("extends: base.yaml\n")
+    assert [hs.profile_arg(p) for p in ("prod", "smoke", "fast")] == ["prod", "smoke", "fast"]
+    for bad in ("base", "prod_a100", "nope", "../fast", "fast;id"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            hs.profile_arg(bad)
+    assert hs.flavor_arg("n3-A100x2") == "n3-A100x2"
+    for bad in ("n3 A100", "-x", "a/b"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            hs.flavor_arg(bad)
+
+
+def test_the_vm_is_labelled_with_its_run_profile_machine_and_keep(hs, monkeypatch, tmp_path):
+    """The AWS reaper finds a laptop VM's run by its labels, and never deletes one kept on purpose (--keep-vm)."""
+    made = []
+
+    class API:
+        def ensure_environment(self, *a): pass
+        def ensure_keypair(self, *a): pass
+        def image_names(self, region): return []
+        def create_vm(self, name, env, flavor, image, key, user_data=None, labels=None):
+            made.append({"name": name, "flavor": flavor, "labels": labels})
+            return {"id": 5}
+    monkeypatch.setattr(hs, "api", lambda: API())
+    monkeypatch.setattr(hs, "save_state", lambda s: None)
+    monkeypatch.setattr(hs, "wait_active", lambda *a, **k: {"id": 5, "ip": "203.0.113.7"}, raising=False)
+    key = tmp_path / "id_ed25519"
+    key.write_text("k")
+    (tmp_path / "id_ed25519.pub").write_text("ssh-ed25519 AAAA me")
+    monkeypatch.setattr(hs, "ssh_key", lambda: key, raising=False)
+    monkeypatch.setenv("HYPERSTACK_FLAVOR", "n3-A100x1")
+    try:
+        hs.create("smoke", "argus_x", "n3-A100x2", keep=True)
+    except (SystemExit, Exception):  # noqa: BLE001 - only the create call itself is under test
+        pass
+    assert made and made[0]["name"] == "argus-laptop-argus-x" and made[0]["flavor"] == "n3-A100x2"
+    assert {"profile=smoke", "flavor=n3-A100x2", "run=argus_x", "keep=1"} <= set(made[0]["labels"])
+
+
 def test_vms_this_machine_creates_are_named_argus_laptop(hs):
     src = (HYPERSTACK / "hs.py").read_text(encoding="utf-8")
     assert "name = vm_name(LAPTOP_PREFIX," in src and hs.LAPTOP_PREFIX == "argus-laptop"
     lam = (HYPERSTACK.parent / "terraform" / "lambda" / "retrain.py").read_text(encoding="utf-8")
     assert f'LAPTOP_PREFIX = "{hs.LAPTOP_PREFIX}"' in lam and 'PREFIX = "argus-train"' in lam   # the reaper's own
+
+
+def test_an_unknown_override_stops_the_pipeline_before_a_vm_exists(hs, monkeypatch, capsys):
+    """The trainer ignores a key it does not read: a typo in --set would bill a whole run with the default value. The
+    command line checks the keys against the profile (extends merged), as the Operations page and the console do."""
+    (hs.root / "training" / "configs" / "base.yaml").write_text("run_name: argus_base\npilot:\n  max_steps: 10\n"
+                                                                 "lora: {r: 8, alpha: 16}\n")
+    monkeypatch.setattr(hs, "create", lambda *a, **k: pytest.fail("a VM was created"))
+    monkeypatch.setattr(hs, "rsh", lambda *a, **k: pytest.fail("the VM was asked to train"))
+    for args, why in ((["--set=pilot.max_step=3"], "'max_step' is not a setting"),
+                      (["--set", "nope=1"], "'nope' is not a setting"),
+                      (["--set=lora=1"], "a whole section"), (["--set=novalue"], "key=value")):
+        assert hs.pipeline("prod", args) == 1
+        assert why in capsys.readouterr().out
+        assert hs.train("smoke", args) == 1
+        assert why in capsys.readouterr().out
+    assert hs.override_problem("prod", ["--set=pilot.max_steps=3", "--set", "lora.r=16", "--stages", "x"]) == ""
+    assert hs.set_items(["--set=a.b=1", "--set", "c=2", "--stages", "x"]) == ["a.b=1", "c=2"]

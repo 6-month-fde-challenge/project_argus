@@ -92,6 +92,31 @@ def test_fold_failed_stage_and_rerun_resets_only_its_stages():
     assert s["status"] == "running" and s["stages"]["a"]["status"] == "ok" and s["stages"]["b"]["status"] == "pending"
 
 
+def test_fold_two_stages_at_once_on_two_gpus():
+    """argus_ft/schedule.py runs independent stages at once: the first to end must not blank the one still running."""
+    s = _empty()
+    for e in [ev("run_start", stages=["a", "b", "c"], gpus=2), ev("stage_start", "a", gpu=0),
+              ev("stage_start", "b", gpu=1), ev("stage_end", "b", status="ok")]:
+        fold(s, e)
+    assert s["running"] == ["a"] and s["current_stage"] == "a" and s["gpus"] == 2
+    assert s["stages"]["a"]["gpu"] == 0 and s["stages"]["b"]["status"] == "ok"
+    fold(s, ev("stage_end", "a", status="ok"))
+    assert s["running"] == [] and s["current_stage"] is None
+
+
+def test_fold_a_resumed_run_keeps_the_stages_of_the_earlier_attempt():
+    s = _empty()
+    for e in [ev("run_start", stages=["a", "b"]), ev("stage_start", "a"),
+              ev("metric", "a", name="pr_auc", value=0.4), ev("stage_end", "a", status="ok", minutes=3.0),
+              ev("stage_start", "b"), ev("stage_end", "b", status="failed", error="OOM"), ev("run_end", status="failed"),
+              ev("run_start", stages=["a", "b"], resumed=["a"]),
+              ev("stage_skipped", "a", reason="finished in an earlier attempt (--resume)")]:   # an older trainer
+        fold(s, e)
+    assert s["resumed"] == ["a"] and s["status"] == "running"
+    assert s["stages"]["a"]["status"] == "ok" and s["stages"]["a"]["metrics"] == {"pr_auc": 0.4}
+    assert s["stages"]["b"] == {"status": "pending"}
+
+
 def test_live_cache_is_incremental_and_detects_replacement(tree):
     repo = RunRepository(tree["outputs"])
     cache = LiveStateCache(repo)

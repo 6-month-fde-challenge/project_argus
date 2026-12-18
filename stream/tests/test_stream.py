@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -507,6 +508,39 @@ def test_kinesis_round_trip(floci, streams, monkeypatch):
     assert producer.flush() == 25 and producer.sent == 25
     got = drain(reader, 25)
     assert [e["event_id"] for e in got] == [e["event_id"] for e in sent]
+
+
+def test_the_live_page_sees_every_shard_with_its_records_lag_and_position(floci, streams):
+    """The Live stream page draws the transactions stream shard by shard (festive peak: more shards or ON_DEMAND):
+    each shard's records read, lag and last sequence number, and the decisions written, from the real Kinesis API."""
+    from argus_stream.bus import KinesisProducer, ShardReader, kinesis_client
+    from argus_stream.processor import Processor
+    tx, dec = streams
+    kin = kinesis_client()
+    for name in (tx, dec):
+        kin.create_stream(StreamName=name, ShardCount=2)
+    for name in (tx, dec):
+        for _ in range(60):
+            if kin.describe_stream_summary(StreamName=name)["StreamDescriptionSummary"]["StreamStatus"] == "ACTIVE":
+                break
+            time.sleep(0.5)
+    producer = KinesisProducer(kin)
+    for i in range(40):
+        producer.produce(tx, key=f"customer-{i}", value={"n": i})   # many keys: both shards get records
+    producer.flush()
+    reader = ShardReader(tx, kin, start="TRIM_HORIZON")
+    got = drain(reader, 40)
+    stats = reader.stats()
+    assert len(got) == 40 and len(stats) == 2 and all(s["open"] for s in stats)
+    assert sum(s["records"] for s in stats) == 40 and all(s["records"] > 0 for s in stats)
+    assert all(s["sequence"] and s["lag_ms"] is not None for s in stats)
+    producer.produce(dec, key="k", value={"d": 1})
+    producer.flush()
+    p = Processor(Store(":memory:"), client_for(), kinesis=kin)
+    k = p._kinesis(reader, producer)
+    assert k["transactions"]["stream"] == tx and k["transactions"]["open_shards"] == 2
+    assert k["transactions"]["mode"] == "PROVISIONED" and len(k["transactions"]["shards"]) == 2
+    assert k["decisions"]["stream"] == dec and k["decisions"]["written"] == 1 and k["decisions"]["throttled"] == 0
 
 
 def tagged(seq: int, shard: str = "shardId-000000000000", **kw) -> dict:

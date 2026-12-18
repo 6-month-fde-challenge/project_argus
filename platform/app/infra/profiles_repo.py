@@ -151,6 +151,25 @@ class ProfileRepository:
                 raise BadRequest(f"not saved: profile '{child}' extends '{name}' and would break: {e.message}") from e
         return cfg
 
+    def check_run_overrides(self, profile: str, overrides: list[str]) -> list[str]:
+        """Overrides for a Hyperstack run (it bills per minute, and a mistyped key would be silently ignored by the
+        trainer): every key must already be a setting of the profile it trains ("prod" trains prod_a100). A setting
+        the trainer reads with a default but no profile lists goes into a profile first. -> the overrides, stripped."""
+        name = "prod_a100" if profile == "prod" else profile
+        items = [o.strip() for o in overrides if o and o.strip()]
+        self.resolve(name, items)                # key=value form, removed settings
+        base = self.resolve(name)
+        for item in items:
+            node = base
+            for part in item.split("=", 1)[0].strip().split("."):
+                if not isinstance(node, dict) or part not in node:
+                    raise BadRequest(f"override '{item}': '{part}' is not a setting of profile '{name}' (a typo? "
+                                     "add a new setting to a profile first)")
+                node = node[part]
+            if isinstance(node, dict):
+                raise BadRequest(f"override '{item}': a whole section cannot be replaced, set its keys one by one")
+        return items
+
     def create_from(self, name: str, parent: str, overrides: list[str], description: str = "") -> dict:
         """A new profile that extends `parent` and lists only `overrides` (key=value), as YAML with a comment header."""
         if not NAME_RE.match(name):

@@ -32,7 +32,7 @@ def real_actions():
 # ------------------------------------------------------------------ catalogue
 def test_every_action_of_the_catalogue_is_well_formed():
     known_types = {"run", "runs", "run_name", "profile", "vm_profile", "serving_config", "int", "bool", "services",
-                   "choice"}
+                   "choice", "overrides", "flavor"}
     for name, a in real_actions().items():
         assert a["label"] and a["group"] and a["description"], name
         assert a.get("approval") in (None, "production"), name
@@ -66,11 +66,12 @@ def test_validation_rejects_anything_the_catalogue_does_not_allow(repo):
         cat.validate(actions, "loadtest", {"run": "argus_prod_a100", "config": "../../etc/passwd", "rps": 5, "duration": 30}, repo)
     with pytest.raises(cat.ActionError):
         cat.validate(actions, "check", {"full": "yes"}, repo)  # a bool must be a bool
-    for bad in ("nope", "prod_a100", "smoke; id"):       # Hyperstack trains prod or smoke, nothing else
+    for bad in ("nope", "prod_a100", "base", "smoke; id", "../smoke"):   # prod, smoke or another existing profile
         with pytest.raises(cat.ActionError):
             cat.validate(actions, "pipeline", {"profile": bad}, repo)
-    assert cat.validate(actions, "pipeline", {"profile": "prod"}, repo) == {"profile": "prod", "run_name": None,
-                                                                       "keep_vm": False, "replace": False}
+    assert cat.validate(actions, "pipeline", {"profile": "prod"}, repo) == {
+        "profile": "prod", "run_name": None, "overrides": None, "flavor": None, "resume": False, "keep_vm": False,
+        "replace": False}
     # a run that exists only on the training VM / in S3: a valid name is enough, never a path or a reserved name
     assert cat.validate(actions, "hs_download", {"run": "argus_202612"}, repo)["run"] == "argus_202612"
     assert cat.validate(actions, "aws_serve", {"run": "argus_202612"}, repo)["run"] == "argus_202612"
@@ -78,6 +79,28 @@ def test_validation_rejects_anything_the_catalogue_does_not_allow(repo):
         with pytest.raises(cat.ActionError):
             cat.validate(actions, "aws_serve", {"run": bad}, repo)
     assert actions["aws_serve"]["approval"] == "production"
+
+
+def test_a_hyperstack_run_takes_a_saved_profile_overrides_a_machine_and_resume(repo):
+    """Backlog: what the AWS console can start, a run from this machine can too (hs.py pipeline), from the UI."""
+    actions = real_actions()
+    (repo / "training" / "configs" / "fast.yaml").write_text("extends: base.yaml\n")
+    p = cat.validate(actions, "pipeline", {"profile": "fast", "overrides": [" pilot.lr=1e-4", "", "note=a b"],
+                                           "flavor": "n3-A100x2", "resume": True}, repo)
+    assert p["overrides"] == ["pilot.lr=1e-4", "note=a b"]
+    argv = cat.render(actions, "pipeline", p, "linux")[0]
+    assert argv[3:] == ["--profile", "fast", "--flavor=n3-A100x2", "--resume", "--", "--set=pilot.lr=1e-4",
+                        "--set=note=a b"]
+    assert "--" not in cat.render(actions, "pipeline", cat.validate(actions, "pipeline", {"profile": "prod"}, repo),
+                                  "linux")[0]                                  # no overrides: no separator
+    for bad in (["noequals"], ["a=1\nb=2"], ["-x=1"], "a=1", [f"k{i}=1" for i in range(41)], [1]):
+        with pytest.raises(cat.ActionError):
+            cat.validate(actions, "pipeline", {"profile": "prod", "overrides": bad}, repo)
+    for bad in ("n3 A100", "-x", "a;b", "x" * 70):
+        with pytest.raises(cat.ActionError):
+            cat.validate(actions, "pipeline", {"profile": "prod", "flavor": bad}, repo)
+    p = cat.validate(actions, "hs_flavors", {}, repo)
+    assert cat.render(actions, "hs_flavors", p, "windows")[0] == ["python", "deploy/hyperstack/hs.py", "list", "--flavors"]
 
 
 def test_commands_are_rendered_the_same_way_the_ui_shows_them(repo):

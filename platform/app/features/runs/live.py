@@ -18,8 +18,8 @@ STALE_AFTER_S = 900
 
 
 def _empty() -> dict:
-    return {"status": "idle", "planned": [], "current_stage": None, "stages": {}, "run_start": None,
-            "run_end": None, "last_event_ts": None, "profile": None}
+    return {"status": "idle", "planned": [], "current_stage": None, "running": [], "stages": {}, "run_start": None,
+            "run_end": None, "last_event_ts": None, "profile": None, "gpus": None, "resumed": []}
 
 
 def fold(state: dict, ev: dict) -> None:
@@ -31,20 +31,28 @@ def fold(state: dict, ev: dict) -> None:
         if state["status"] == "idle":
             state.update(planned=d.get("stages", []), profile=d.get("profile"))
     elif t == "run_start":
+        resumed = list(d.get("resumed") or [])
         state.update(status="running", planned=d.get("stages", []), run_start=ev.get("ts"), run_end=None,
-                     current_stage=None, profile=d.get("profile"))
+                     current_stage=None, running=[], profile=d.get("profile"), gpus=d.get("gpus"), resumed=resumed)
         for s in d.get("stages", []):  # a new attempt resets only the stages it will run
-            state["stages"][s] = {"status": "pending"}
-    elif t == "stage_start":
+            if s in resumed:            # --resume: finished in an earlier attempt, kept as they were
+                prev = state["stages"].get(s) or {}
+                state["stages"][s] = {**prev, "status": "ok", "resumed": True}
+            else:
+                state["stages"][s] = {"status": "pending"}
+    elif t == "stage_start":            # several at once when the run has several GPUs (argus_ft/schedule.py)
         state["current_stage"] = stage
-        st.update(status="running", started=ev.get("ts"), progress=None, last_step=None)
+        state["running"] = [s for s in state["running"] if s != stage] + [stage]
+        st.update(status="running", started=ev.get("ts"), progress=None, last_step=None, gpu=d.get("gpu"))
     elif t == "stage_end":
         st.update(status="ok" if d.get("status") == "ok" else "failed", ended=ev.get("ts"),
                   minutes=d.get("minutes"), peak_gpu_gb=d.get("peak_gpu_gb"), error=d.get("error"))
+        state["running"] = [s for s in state["running"] if s != stage]
         if state["current_stage"] == stage:
-            state["current_stage"] = None
+            state["current_stage"] = state["running"][-1] if state["running"] else None
     elif t == "stage_skipped":
-        st.update(status="skipped", reason=d.get("reason"))
+        if not (st.get("resumed") and st.get("status") == "ok"):   # an older trainer also reported resumed ones
+            st.update(status="skipped", reason=d.get("reason"))
     elif t == "progress" and st is not None:
         st["progress"] = {"label": d.get("label"), "done": d.get("done"), "total": d.get("total"), "ts": ev.get("ts")}
     elif t == "train_step" and st is not None:
@@ -54,7 +62,7 @@ def fold(state: dict, ev: dict) -> None:
         st.setdefault("metrics", {})[d.get("name")] = d.get("value")
     elif t == "run_end":
         state.update(status="succeeded" if d.get("status") == "ok" else "failed", run_end=ev.get("ts"),
-                     current_stage=None, total_minutes=d.get("total_minutes"))
+                     current_stage=None, running=[], total_minutes=d.get("total_minutes"))
 
 
 class LiveStateCache:

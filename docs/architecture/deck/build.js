@@ -3,7 +3,7 @@ const pptxgen = require("pptxgenjs");
 const { Deck, C } = require("./lib");
 const s2 = require("./slides2");
 const s3 = require("./slides3");
-const slides = [...require("./slides"), s2.scenarios, s2.network, s2.request, s2.gpuhost, s2.stream, s2.training,
+const slides = [...require("./slides"), s2.scenarios, s2.network, s2.request, s2.gpuhost, s2.stream, s2.streamPage, s2.training,
   s3.ladder, s3.handover, s3.buckets, s3.identity, s3.logs, s3.cicd, s3.local, s3.rehearsal, s3.uis, s3.setup];
 
 const out = process.argv[2] || "ARGUS_Architecture.pptx";
