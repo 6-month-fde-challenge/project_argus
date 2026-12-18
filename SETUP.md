@@ -626,8 +626,10 @@ in the console (**Key Pairs**) and run again; `hs.py` registers the new one.
 
 ### D4. Cost
 
-Hyperstack bills the VM by the hour while it exists (rates vary; check the pricing page). At about $1.35–1.40 per hour
-for `n3-A100x1` and about ₹88 per US$:
+Hyperstack quotes an hourly rate but bills on-demand VMs by the minute, from the moment the VM is created until it is
+deleted: boot, setup, download, training, upload and the laptop copy all count, not only training (rates vary; check
+the pricing page, and confirm in **Billing** after your first run). At about $1.35–1.40 per hour for `n3-A100x1` and
+about ₹88 per US$:
 
 | Run | Time (estimate) | ≈ ₹ |
 |---|---|---|

@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ARGUS Code Explorer</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="logo">◆</span> ARGUS <b>Code Explorer</b></div>
+    <nav class="tabs">
+      <button data-view="map" class="active">System map</button>
+      <button data-view="flows">Flows</button>
+    </nav>
+    <div class="search">
+      <input id="q" type="search" placeholder="Search files, modules, flows…   ( / )" autocomplete="off">
+      <div id="results" hidden></div>
+    </div>
+    <div class="tools">
+      <label>Open code in
+        <select id="target"><option value="vscode">VS Code</option><option value="github">GitHub</option></select>
+      </label>
+      <button id="fs" title="Full screen (F)">⛶</button>
+    </div>
+  </header>
+  <main>
+    <section id="map-view">
+      <div id="crumbs"></div>
+      <div id="stage"></div>
+    </section>
+    <section id="flows-view" hidden>
+      <aside id="flow-list"></aside>
+      <div id="flow-main">
+        <div id="flow-head"></div>
+        <div id="seq-wrap"><svg id="seq"></svg></div>
+        <div id="narr"></div>
+      </div>
+    </section>
+    <aside id="panel"></aside>
+  </main>
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
