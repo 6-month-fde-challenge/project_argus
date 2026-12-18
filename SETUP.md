@@ -9,20 +9,95 @@ on AWS. Follow the parts in order. Each step says what to run and what you shoul
 | [A. The machine](#a-the-machine) | Git, Docker with GPU support, the code, `.env` | 30–60 min |
 | [B. Build and start](#b-build-and-start) | the UI, the platform API and MLflow running | 30 min |
 | [C. Laptop smoke test](#c-laptop-smoke-test) | the test profile trained, served and checked; the AWS stack rehearsed on Floci | 1–2 h |
-| [D. Production training on Hyperstack](#d-production-training-on-hyperstack) | `argus_prod_a100` trained on an A100, laptop copy kept | about a day |
+| [D. Production training on Hyperstack](#d-production-training-on-hyperstack) | `argus_prod_a100` trained on an A100, laptop copy kept; optionally served on this machine with Floci (no AWS) | 6–8 h (estimate) |
 | [E. AWS: serve and stream](#e-aws-serve-and-stream) | the full stack in ap-south-1 serving a candidate | 1–2 h |
 | [F. Delete everything](#f-delete-everything) | nothing left, nothing billing: AWS, Hyperstack, this machine, the keys | 30 min |
 | [G. Linux instead of Windows](#g-linux-instead-of-windows) | the same steps with `docker compose` and `deploy/compose/*.sh` | – |
 | [H. Command reference](#h-command-reference) | every command in one table, with its UI page | – |
 
-**Which parts you need:**
+## The four scenarios
 
-| Goal | Parts |
-|---|---|
-| Run and test everything on this machine (no cloud account) | 0 (K1 only), A, B, C, F3 |
-| Also rehearse the AWS deployment locally (still no account) | the same: C7 is the rehearsal |
-| Train the production model on Hyperstack | 0 (K1–K4), A–D, F2 |
-| Serve it on AWS | 0 (all), A–F |
+ARGUS runs in four ways. Pick yours, then follow its route; each step links to its section below.
+
+| # | Scenario | Training | Serving (scoring API, vLLM, Redis) | "AWS" services (Kinesis, S3, SNS, Lambdas…) | UI | Accounts | ≈ Cost |
+|---|---|---|---|---|---|---|---|
+| **S1** | **Laptop only** | this machine's GPU, test profile `smoke` | this machine | the stream's small local Kinesis (Floci) | http://localhost:3000 | Supabase key | ₹0 |
+| **S2** | **Laptop + the AWS stack rehearsed on Floci** | as S1 | this machine | **the real Terraform applied to Floci**, checked, then destroyed | localhost | Supabase key | ₹0 |
+| **S3** | **Hyperstack training + serving on this machine with Floci** | **Hyperstack A100**, production profile | this machine | Floci, as S2 | localhost | Supabase, Hyperstack, SSH key | ≈ ₹1,000–1,500 (Hyperstack) |
+| **S4** | **Hyperstack training + real AWS** | Hyperstack A100 | **AWS EC2 GPU host** (g6.xlarge, L4) | **AWS ap-south-1** | AWS console (ALB + Cognito login) | all of part 0 | Hyperstack as S3 + AWS ≈ ₹105/h while up |
+
+Floci is an open-source AWS emulator that runs in a container on this machine: no AWS account, nothing billed. The
+same Terraform files serve S2/S3 (on Floci) and S4 (on AWS); only `deploy/local/floci_override.tf`, applied to a copy,
+points them at the emulator.
+
+**Route S1: laptop only**
+1. Keys: [K1](#k1-supabase-the-dataset) (Supabase). 2. [A](#a-the-machine): tools, code, `.env`.
+3. [B](#b-build-and-start): build, start, dataset, tests. 4. [C1–C6](#c-laptop-smoke-test): train `smoke`, serve it,
+scenarios, UI, stream. 5. [F3](#f3-this-machine): stop and clean.
+
+**Route S2: + the AWS stack on Floci**
+1. Route S1, steps 1–4. 2. [C7](#c7-rehearse-the-aws-stack-on-floci-no-aws-account): `.\argus.ps1 aws-local up`.
+3. [C8](#c8-back-to-production-settings), then [F3](#f3-this-machine).
+
+**Route S3: train on Hyperstack, serve here with Floci**
+1. Keys: [K1](#k1-supabase-the-dataset), [K3](#k3-hyperstack-training-vms), [K4](#k4-ssh-key-pair)
+   ([K2](#k2-hugging-face-token-optional) optional). 2. [A](#a-the-machine) and [B](#b-build-and-start).
+3. Recommended: route S1 first (proves the code on this machine for free).
+4. [D1–D5](#d-production-training-on-hyperstack): what is automated, settings, how keys travel, cost, keep this
+   machine awake. 5. [D6](#d6-first-a-smoke-run-on-hyperstack): smoke run on Hyperstack.
+6. [D7–D9](#d7-train): train `prod`, read the verdict, check no VM is left.
+7. [D11](#d11-serve-the-trained-run-on-this-machine-with-the-aws-stack-on-floci-no-aws-account): serve it here, stream,
+   rehearse the AWS stack on Floci. 8. [F2](#f2-hyperstack-stops-the-gpu-bill) and [F3](#f3-this-machine).
+
+**Route S4: train on Hyperstack, serve on real AWS**
+1. Keys: all of [part 0](#0-accounts-and-keys) (the AWS GPU quota can take days: request it first).
+2. Route S3, steps 2–6 (or train after step 3 below, with the hand-over set: [D2](#d2-settings)).
+3. [E1–E3](#e-aws-serve-and-stream): AWS login, `ops.py check` / `up`, console users.
+4. [E4–E6](#e4-hand-the-trained-run-over-to-aws): hand the run over, serve the candidate, stream.
+5. [F1](#f1-aws-stops-the-aws-bill), [F2](#f2-hyperstack-stops-the-gpu-bill): destroy everything the same day.
+
+**How to check that each scenario works**
+
+| Check | S1 | S2 | S3 | S4 |
+|---|---|---|---|---|
+| Code tests (no account, AWS calls go to a throwaway Floci) | `.\argus.ps1 test` ([B6](#b6-run-the-tests)) | same | same | same, before deploying |
+| API health | `curl.exe http://localhost:8080/v1/health` | same | same | `python deploy/ops.py status` (prints the active run and its health) |
+| The CRD / LLD scenarios (worked example, fraud vs genuine, blocked device, two-person thresholds, allowlist, 400, 401, support lookup, change log; each restored afterwards) | `.\argus.ps1 scenarios` ([C4](#c4-run-the-scenarios)) | same | same | on the GPU host ([E5](#e5-serve-the-candidate)) |
+| The UI | http://localhost:3000 | same | same | the console URL `ops.py up` printed (Cognito login) |
+| The AWS stack | – | `.\argus.ps1 aws-local up`: 21 checks, `terraform destroy`, 20 "gone" checks, `Rehearsal PASSED` | same | `ops.py status`; after `down --all`: `ops.py audit` lists nothing |
+| Nothing left behind | `docker ps -a` empty after `.\argus.ps1 down` | + `.\argus.ps1 aws-local down` | + `hs.py list`: no VM | + `ops.py audit` and `hs.py list` empty |
+
+## The two UIs, and what each button does
+
+The same UI (the `frontend` and `platform` images) runs in two places:
+
+| | **Local UI**: `.\argus.ps1 up`, http://localhost:3000 | **AWS console**: deployed by Terraform on ECS (scenario S4) |
+|---|---|---|
+| Who it is for | the **operator** (you): build, train, deploy, destroy | the **client's users** (groups analyst, approver, support, mlops): score, review, approve, watch |
+| Login | none (bound to this machine) | Cognito, password + MFA, only from `allowed_cidrs` |
+| Pages | every page, including **Operations**, **Settings**, **AWS deployment** | the same minus those three: an application cannot create the infrastructure it runs on, and must not be able to destroy it |
+
+**What the local UI's buttons run** (the same commands as the command line: `deploy/ops_actions.json`):
+
+| Page → button | Runs | Where it runs | Needs |
+|---|---|---|---|
+| Launch, Runs, Scoring, Rules & policy, Approvals, Live stream | the platform API | the local containers | `.\argus.ps1 up` |
+| Operations → serve / stop serving, scenarios, load test, stream, build, dataset sync, report | `argus.ps1 …` | this machine | the **operations agent**: `.\argus.ps1 agent start` |
+| Operations → Train on Hyperstack (whole run), VM status / check / download / upload / delete | `python deploy/hyperstack/hs.py …` | this machine (the VM at Hyperstack) | the agent, `HYPERSTACK_API_KEY`; **this machine on and awake for the whole run** (D5) |
+| Operations → Rehearse the AWS stack locally (up / verify / destroy / down), clean | `argus.ps1 aws-local …`, `argus.ps1 clean` | this machine (Floci) | the agent |
+| Operations → AWS status, serve a run on AWS, training secrets, hand-over key | `python deploy/ops.py …` | this machine, with your AWS login | the agent; the AWS CLI signed in (K5) |
+| AWS deployment → Sync, **Deploy**, **Destroy** | the GitHub workflows `deploy.yml` / `destroy.yml` | **GitHub Actions** (assumes the CI role in AWS; nothing runs on this machine) | `ARGUS_GITHUB_TOKEN` (K6) and a **bootstrapped** account (below) |
+
+**What only the command line does:**
+1. Start the UI and the agent: `.\argus.ps1 up`, `.\argus.ps1 agent start`.
+2. The **first** AWS setup: `python deploy/ops.py up` (or `bootstrap`) once, with your AWS login. It creates the
+   Terraform state bucket and the GitHub CI role. Until then the AWS deployment page says "Not bootstrapped" and its
+   Deploy button stays disabled.
+3. Console users: `python deploy/ops.py user add <e-mail> <group>…`.
+
+**Which code the UI deploys:** the Deploy and Destroy buttons run the workflows **from the `main` branch**, and
+`deploy.yml` also runs on **every push to `main`** once the account is bootstrapped. Work on another branch is
+deployed only from this machine: `python deploy/ops.py up` / `deploy` uses the code that is checked out.
 
 Commands are for **Windows PowerShell**, run from `01_argus\argus_solution\`. Linux users: read part G, then follow
 the same parts with the Linux commands. Every `.\argus.ps1` action prints the `docker compose` command it runs, so you
@@ -89,7 +164,7 @@ must have been approved on each model's page. `python deploy/hyperstack/hs.py ch
 
 1. Create an account at <https://console.hyperstack.cloud> and complete the sign-up checks.
 2. **Billing:** add credit or a payment method in the console. A VM cannot be created without it. An A100 80 GB
-   (`n3-A100x1`) bills by the hour while it exists; the production run takes about a day (deploy/README.md, section 2).
+   (`n3-A100x1`) bills by the hour while it exists; the production run takes about 6–8 h (an estimate; [D4](#d4-cost) has the costs).
 3. **API key:** in the console, **API Keys** (under *Manage*, bottom left) → **Generate New API Key** → name it (for
    example `argus`) → copy the value **now**: it is shown only once.
 4. Put it in `.env` as `HYPERSTACK_API_KEY`.
@@ -182,6 +257,7 @@ winget install -e --id Docker.DockerDesktop
 winget install -e --id Python.Python.3.12
 winget install -e --id Amazon.AWSCLI            # part E only
 winget install -e --id Hashicorp.Terraform      # part E only
+winget install -e --id Amazon.SessionManagerPlugin   # part E only: a shell on the AWS GPU host (E5)
 winget install -e --id GitHub.cli               # optional (K6)
 ```
 
@@ -437,15 +513,42 @@ serve a production run.
 
 ## D. Production training on Hyperstack
 
-The production run `argus_prod_a100` needs an A100 80 GB. A Hyperstack VM is created for the run through the
-Hyperstack API, trains, and is deleted afterwards. A copy of the run is downloaded to `training/outputs/` on your
-machine.
+The production run `argus_prod_a100` trains on one **A100 80 GB** VM at Hyperstack. `hs.py` creates the VM through the
+Hyperstack API, trains, downloads a copy of the run to `training/outputs/` on this machine, and deletes the VM. No
+AWS account is needed for any of it.
 
-### D1. Settings
+### D1. What is automated, and what is up to you
+
+| Step | Who does it |
+|---|---|
+| Create the Hyperstack **environment** `argus` (region `CANADA-1`) | `hs.py`, through the API (reused when it exists) |
+| Register your **public** SSH key as the key pair `argus-operator` | `hs.py`, through the API (reused when it exists, after checking it holds the same key) |
+| Create the **VM** (flavor `n3-A100x1`, image `Ubuntu Server 22.04 LTS R550 CUDA 12.4 with Docker`) | `hs.py` |
+| Open **SSH (port 22) to your public IP only** | `hs.py` (it asks `checkip.amazonaws.com` for your IP; no AWS account involved) |
+| Copy the **code** and the **training settings** to the VM | `hs.py`, over SSH (D3) |
+| Install Docker, build the training image, download the dataset and the models | the VM itself (`setup_vm.sh`) |
+| Train (all 17 stages), survive SSH drops | the VM, inside `tmux` |
+| Download the finished run to `training/outputs/<run>` | `hs.py` |
+| **Delete the VM** (billing stops) | `hs.py` |
+| Paste the Hyperstack API key into `.env`, add credit | **you**, once (D2) |
+| Keep this machine **switched on and awake** for the whole run | **you** (D5) |
+| Check that **no VM is left** afterwards | **you** (D9) |
+| Read the **verdict** (GO / NO-GO) | **you** (D8) |
+
+There is no PuTTY, PuTTYgen or WinSCP step. `hs.py` uses the OpenSSH client built into Windows
+(`C:\Windows\System32\OpenSSH\ssh.exe`), which reads the standard key `~/.ssh/id_ed25519` directly. PuTTYgen only
+converts keys for PuTTY (`.ppk`), which is not used.
+
+### D2. Settings
 
 1. The Hyperstack account, credit and API key: [K3](#k3-hyperstack-training-vms).
-2. An SSH key pair: [K4](#k4-ssh-key-pair).
-3. Optional: a Hugging Face token ([K2](#k2-hugging-face-token-optional)); no model is gated.
+2. An SSH key pair: [K4](#k4-ssh-key-pair). Check it exists:
+   ```powershell
+   type $HOME\.ssh\id_ed25519.pub              # the public key (safe to show; the private key id_ed25519 never is)
+   ssh-keygen -l -f $HOME\.ssh\id_ed25519.pub   # its fingerprint, for comparing with the console later
+   ```
+3. Optional: a Hugging Face token ([K2](#k2-hugging-face-token-optional)). No model is gated; keep the `HF_TOKEN`
+   line in `.env` (empty is fine) for later.
 4. In `.env`:
 
 | Key | Value |
@@ -453,6 +556,7 @@ machine.
 | `HYPERSTACK_API_KEY` | the API key (required) |
 | `HYPERSTACK_SSH_KEY` | only if your key is not `~/.ssh/id_ed25519` |
 | `HYPERSTACK_REGION`, `HYPERSTACK_FLAVOR`, `HYPERSTACK_IMAGE` | only to change the defaults `CANADA-1`, `n3-A100x1`, `Ubuntu Server 22.04 LTS R550 CUDA 12.4 with Docker` |
+| `HYPERSTACK_KEYPAIR`, `HYPERSTACK_ENVIRONMENT` | only to change the names `argus-operator`, `argus` |
 | `HYPERSTACK_MAX_HOURS` | only to change the overrun guard (prod 30 h, smoke 3 h) |
 | `HF_TOKEN` | optional (no model is gated; raises download limits) |
 
@@ -464,42 +568,174 @@ python deploy/hyperstack/hs.py list --images   # the image is offered in your re
 ```
 
 If the AWS stack is already up (part E), run `python deploy/ops.py handover-env --write` first. The VM then also
-uploads the finished run straight to AWS.
+uploads the finished run straight to AWS. Without it (the default), the run is only downloaded to this machine.
 
-### D2. Optional: a smoke run on Hyperstack first
+**Why an A100:** the pilot fine-tunes two 7B models (Qwen2.5-7B, Mistral-7B) with LoRA in bf16, and the 7B teacher is
+then trained through CPT, SFT and DPO: about 15 GB of weights plus training memory. The amount of data does not change
+that; it changes only the time. A 48 GB card (`n3-RTX-A6000x1`) would also fit but needs its own profile with smaller
+batch sizes (`prod_a100.yaml` sets them for 80 GB); 16–24 GB cards do not fit the 7B teacher.
+
+### D3. How the code, the keys and the data reach the VM
+
+| What | How | Where it ends up |
+|---|---|---|
+| **Code** | `hs.py push` packs `docker-compose.yml`, `training/`, `deploy/common.sh` and `deploy/hyperstack/` into a compressed archive in memory and streams it through the SSH connection. Never your dataset, outputs, `.env` or caches | `~/argus_solution` on the VM |
+| **Training settings** | only `SUPABASE_URL`, `SUPABASE_KEY`, `HF_TOKEN` (when set) and the hand-over keys (when set) are read from your `.env` and sent through the SSH connection's input, **never as a command-line argument** (no process list or shell history shows them). Never printed | the VM's `~/argus_solution/.env`, readable by its owner only (`chmod 600`) |
+| **Your public SSH key** | uploaded once as the key pair `argus-operator`; Hyperstack installs it on each new VM | the VM's `~ubuntu/.ssh/authorized_keys` |
+| **Dataset** | the VM downloads it from Supabase with the key above | the VM's disk |
+| **Model weights** | the VM downloads them from Hugging Face (all ungated) | the VM's disk |
+| **The finished run** | `hs.py download` streams it back over SSH | `training/outputs/<run>` here |
+
+When the VM is deleted, its disk goes with it: the copied `.env`, the dataset and the weights.
+
+**The VM never receives** the Hyperstack API key, your scoring tokens, the Redis password or any AWS login.
+**Nothing secret is saved in the repository:** the private key stays in `C:\Users\<you>\.ssh\`, the API key in the
+git-ignored `.env`. `hs.py` keeps two small files about the VM in the git-ignored `training/outputs/_deploy/`:
+`hyperstack_vm.json` (its id, name and IP) and `known_hosts` (its SSH host fingerprint).
+
+**Key pair check:** when `argus-operator` already exists in Hyperstack, `hs.py` compares the public key stored there
+(or its fingerprint) with your `.pub` file. If they differ (you made a new key on this machine), it stops **before**
+creating a VM with: "key pair argus-operator … holds a different public key … No VM was created". Delete the key pair
+in the console (**Key Pairs**) and run again; `hs.py` registers the new one.
+
+### D4. Cost
+
+Hyperstack bills the VM by the hour while it exists (rates vary; check the pricing page). At about $1.35–1.40 per hour
+for `n3-A100x1` and about ₹88 per US$:
+
+| Run | Time (estimate) | ≈ ₹ |
+|---|---|---|
+| Smoke run (D6) | 0.5–1 h | 90–130 |
+| Production run on the dataset kit (100,000 transactions), including setup and download (D7) | 6–8 h | 700–1,000 |
+| Both | | ≈ 800–1,150 |
+| With one rerun as a buffer | | ≈ 2,200 |
+
+Add GST and your card's foreign-transaction fee (together about +20%). Each stage's real time is written to
+`training/outputs/<run>/report.json` (`minutes`), so the first run replaces the estimate with a measurement. Serving
+the run on this machine (D11) costs nothing.
+
+### D5. Before a long run: keep this machine on and awake
+
+The VM is deleted, and the overrun guard (`HYPERSTACK_MAX_HOURS`) is enforced, by the `hs.py pipeline` process **on
+this machine**:
+
+| What happens here | Effect |
+|---|---|
+| The network drops | fine: `hs.py` retries ("SSH dropped; the run continues on the VM in tmux") |
+| The machine sleeps | `hs.py` pauses until it wakes; the VM keeps training and billing |
+| The machine shuts down, loses power or restarts (Windows Update) | **nothing deletes the VM: it keeps billing** until you do D10 |
+
+So, for the whole run:
+
+1. Plug the machine in.
+2. **Settings → System → Power → Screen and sleep → "When plugged in, put my device to sleep after": Never.**
+3. **Settings → Windows Update → Pause updates** (1 week).
+4. Leave the PowerShell window open.
+
+Put both settings back after the run.
+
+### D6. First: a smoke run on Hyperstack
 
 ```powershell
 python deploy/hyperstack/hs.py pipeline --profile smoke
 ```
 
-About 30 minutes. It proves the VM, the image and the data download work before you spend a day on production.
+About 30–60 minutes. It proves the API key, the key pair, the VM, the image, the setup and the data download before
+you pay for a production run. Its run (`smoke`) is tagged `test`: it is never served in production. Afterwards:
+`python deploy/hyperstack/hs.py list` must show no VM.
 
-### D3. Train
+### D7. Train
 
 ```powershell
 python deploy/hyperstack/hs.py pipeline --profile prod
 ```
 
 The same as `.\argus.ps1 hyperstack pipeline --profile prod`, as `PROFILE=prod bash deploy/hyperstack/pipeline.sh`
-on Linux, and as Operations → Hyperstack in the UI.
+on Linux, and as Operations → Hyperstack in the UI (with the operations agent running, B4).
 
-The pipeline runs unattended: create the VM → copy the code and training settings → setup → train → upload the bundle
-to AWS (when the hand-over is set) → download the laptop copy → delete the VM. Follow it from a second terminal with
-`python deploy/hyperstack/hs.py logs`.
+You should see, in order: `Hyperstack: environment argus (CANADA-1), key pair argus-operator` → `Create VM
+argus-train-…` → `SSH open to <your IP>/32 only` → `VM … ready` → `code and N training settings copied` → the setup
+steps 1/5 to 5/5 → the training log, stage by stage (`=== [i/17] <stage>`) → `VM -> this machine:
+training/outputs/argus_prod_a100` → the VM deleted.
+
+Follow it from a second window with `python deploy/hyperstack/hs.py logs`, or open a shell on the VM with
+`python deploy/hyperstack/hs.py ssh`.
 
 The VM is deleted on every exit, except when a finished run exists only on the VM. Then the pipeline keeps the VM and
 says so: run `python deploy/hyperstack/hs.py download argus_prod_a100`, then `python deploy/hyperstack/hs.py delete`.
 
-### D4. Check the result
+### D8. Check the result
 
 ```powershell
 .\argus.ps1 report argus_prod_a100
 ```
 
-Open **Runs** → `argus_prod_a100`. Look at the gate decision (LLM or HYBRID), the holdout verdict (GO / NO-GO) and the
-run status. Only a **candidate** (measured and GO) can be served in production.
+Open **Runs** → `argus_prod_a100`. Look at:
 
-### D5. Step by step instead
+- the **pilot**: which of the 6 pairs (Qwen2.5-7B, Mistral-7B, Qwen2.5-1.5B × 2 prompt formats) won on validation
+  PR-AUC;
+- the **gate**: LLM (the pilot winner beat XGBoost by at least 0.03 PR-AUC) or HYBRID (XGBoost scores, the LLM only
+  explains);
+- the **holdout verdict**: GO or NO-GO;
+- the **run status**: only a **candidate** (measured and GO) can be served in production. A NO-GO is a real result,
+  not a failure of the tooling.
+
+The served models are the two distilled students (Qwen2.5-0.5B scorer in FP8, Qwen2.5-1.5B explainer in AWQ 4-bit),
+about 2 GB together. The 7B teacher is never served.
+
+### D9. After every run: nothing left running
+
+```powershell
+python deploy/hyperstack/hs.py list      # must say: no ARGUS training VM
+```
+
+Then glance at **Billing** in the Hyperstack console. The environment `argus` and the key pair `argus-operator` stay
+(they cost nothing and are reused).
+
+### D10. If this machine died during a run
+
+```powershell
+python deploy/hyperstack/hs.py status                    # the VM this machine created: still running?
+python deploy/hyperstack/hs.py logs                      # is training still going, or finished?
+python deploy/hyperstack/hs.py download argus_prod_a100  # when it finished: the laptop copy
+python deploy/hyperstack/hs.py delete                    # always last
+```
+
+If training is still going, follow `logs` until it prints `finished with exit code 0`, then download and delete. Do
+not run `train` again: that would start a second run on the same VM.
+
+### D11. Serve the trained run on this machine, with the AWS stack on Floci (no AWS account)
+
+After D8 shows a candidate:
+
+```powershell
+.\argus.ps1 up                          # the UI (http://localhost:3000), platform API, MLflow
+.\argus.ps1 serve argus_prod_a100       # Redis, the FP8 scorer, the Fraud Model API, the AWQ explainer on this GPU
+curl.exe http://localhost:8080/v1/health
+.\argus.ps1 scenarios                   # every CRD / LLD scenario
+.\argus.ps1 stream                      # the Live stream page
+.\argus.ps1 aws-local up                # the real Terraform on Floci + the stream task against this API, then destroy
+.\argus.ps1 aws-local down
+```
+
+Leave `SCORING_CONFIG` unset (or `configs/prod_a100.yaml`): the production setup, which activates candidates only.
+
+| Piece | On real AWS (part E) | Here |
+|---|---|---|
+| Scoring API, vLLM scorer and explainer, Redis | the EC2 GPU host (g6.xlarge, L4) | `docker compose` on this machine's GPU |
+| The UI | ECS behind the ALB + Cognito login | `docker compose`, http://localhost:3000, no login, every page |
+| Kinesis, Firehose, S3, SNS, SQS, Secrets Manager, alarms, schedules, Lambdas | AWS | Floci (C7): the same Terraform files, checked, then destroyed |
+| Cost | ≈ $1.2/h (part E) | ₹0 |
+
+What this cannot show: the GPU host itself (its startup script, the S3 download, vLLM on an L4), the load balancer,
+the Cognito login, IAM and the quotas. Those need part E.
+
+On a 4 GB laptop GPU the two vLLM servers get 25% and 45% of the memory (`VLLM_SCORER_GPU_UTIL`, `VLLM_GPU_UTIL`): the
+students should fit, but tightly. If the explainer does not start, the API still decides every payment and explains
+with templates (`/v1/health` says `degraded`). A laptop GPU does not meet the 250 ms p99 target; the latency that counts
+is the one measured on the A100 during acceptance.
+
+### D12. Step by step instead of the pipeline
 
 ```powershell
 python deploy/hyperstack/hs.py create
@@ -519,8 +755,22 @@ VM bills by the hour.
 ## E. AWS: serve and stream
 
 Everything runs in ap-south-1: the GPU host (scoring, vLLM scorer and explainer, Redis), the console behind ALB +
-Cognito, MLflow, Kinesis and the stream, the audit archive and the alarms. Costs and details:
+Cognito, MLflow, Kinesis and the stream, the audit archive and the alarms. Details:
 [deploy/README.md](deploy/README.md).
+
+**Cost** (on-demand list prices; [deploy/README.md, section 2](deploy/README.md#2-cost) itemises them; ≈ ₹88 per US$):
+
+| While the stack is up | ≈ US$ / h | ≈ ₹ / h |
+|---|---|---|
+| Everything, GPU host on | 1.2 | 105 |
+| GPU host off (`TF_VAR_gpu_host_enabled=false`: console, MLflow, stream only) | 0.2 | 18 |
+
+| Example | ≈ ₹ |
+|---|---|
+| `up` → a 4-hour demo → `down --all` (about 5 h billed) | 530 |
+| Forgetting to destroy for a day | 2,550 |
+
+Add 18% GST (AWS India). After `ops.py down --all` nothing bills.
 
 ### E1. AWS credentials and settings
 
@@ -548,8 +798,19 @@ python deploy/ops.py up        # check -> bootstrap -> images, code, data -> ter
 (Or `.\argus.ps1 aws check` and `.\argus.ps1 aws up`.) Fix anything `check` reports before `up`. `up` prints the
 console URL at the end; the GPU host keeps building its images for some minutes after that.
 
-`up` also runs `python deploy/ops.py secrets`: it copies the training settings from `.env` to Secrets Manager, for
-retraining from AWS. The values are never printed.
+**What goes to AWS Secrets Manager** (both secrets are encrypted with the stack's own KMS key and deleted at once by
+`ops.py down`):
+
+| Secret | Key-value pairs | From |
+|---|---|---|
+| `argus-prod/training` | `SUPABASE_URL`, `SUPABASE_KEY`, `HF_TOKEN`, `HYPERSTACK_API_KEY`, `PIP_INDEX_URL` (those set) | **copied from your `.env`** by `ops.py secrets` (part of `up`), for retraining from AWS (E7) |
+| | `ARGUS_HANDOVER_KEY_ID`, `ARGUS_HANDOVER_KEY_SECRET` | created by Terraform (the upload-only S3 key) |
+| | `HYPERSTACK_SSH_PUBLIC_KEY` | your **public** SSH key (never the private one) |
+| `argus-prod/app` | `ARGUS_SCORING_TOKEN`, `ARGUS_SCORING_ADMIN_TOKEN`, `ARGUS_STREAM_CONTROL_KEY`, `REDIS_PASSWORD`, `MLFLOW_DB_PASSWORD` | **generated by Terraform**: your local tokens are not copied |
+
+Nothing else of `.env` leaves this machine. The values are written to a temporary file for the AWS CLI (never a
+command-line argument) and never printed: `ops.py` reports only the number of keys and which required ones are
+missing.
 
 ### E3. Add users
 
@@ -592,7 +853,28 @@ Check:
 python deploy/ops.py status
 ```
 
-It prints the URLs, the services, the GPU host, the active run and its health, and the alarms.
+It prints the URLs, the services, the GPU host (with its instance id), the active run and its health, and the alarms.
+
+**Run the CRD / LLD scenarios on AWS.** The Fraud Model API on AWS is reachable only from the stream and the console,
+not from your machine, so the scenarios run on the GPU host itself. The host has no SSH: you open a shell through
+AWS Systems Manager. Not yet run on a real deployment (deploy/README.md, section 9):
+
+```powershell
+winget install -e --id Amazon.SessionManagerPlugin   # once: the AWS CLI's Session Manager plugin
+python deploy/ops.py status                          # note the GPU host's instance id (i-...)
+aws ssm start-session --target i-0123456789abcdef0 --region ap-south-1
+```
+
+Then, in that shell on the GPU host:
+
+```bash
+sudo docker compose -f /opt/argus/docker-compose.yml --env-file /opt/argus/.env exec -T scoring \
+  python -m argus_api.scenarios --config configs/prod_a100.yaml --url http://localhost:8080
+exit
+```
+
+The same scenarios as C4, with the same expected outcomes; every change they make is restored. From the console you
+can also try transactions by hand: **Scoring** → send a sample.
 
 ### E6. Stream
 

@@ -75,7 +75,7 @@ tier are left out (all small at test traffic).
 | Secrets Manager, KMS, alarms, logs, Lambda, Firehose, S3 | | < 0.02 |
 | **Total** | GPU host on | **≈ 1.2 / h** (≈ $29 / day) |
 | | `gpu_host_enabled = false` (console, MLflow, stream only) | ≈ 0.2 / h |
-| Hyperstack training | n3-A100x1, only while a run trains (prod ≈ 10–20 h, smoke ≈ 0.5 h) | ≈ 1.35–1.6 / h |
+| Hyperstack training | n3-A100x1, only while a run trains (prod on the dataset kit ≈ 6–8 h, an estimate until the first run's `report.json`; smoke ≈ 0.5–1 h) | ≈ 1.35–1.6 / h |
 
 **Cheapest choices made here (and how to change them):**
 

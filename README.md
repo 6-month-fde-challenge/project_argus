@@ -21,6 +21,20 @@ tools (the operations agent, Hyperstack and AWS commands, the AWS rehearsal).
 > **New here? Start with [SETUP.md](SETUP.md)**: from a clean machine to a served model, then Hyperstack training
 > and AWS, in numbered steps.
 
+**Four ways to run it** (each has a step-by-step route in [SETUP.md, "The four scenarios"](SETUP.md#the-four-scenarios)):
+
+| # | Scenario | Training | Serving | AWS services | Accounts | ≈ Cost |
+|---|---|---|---|---|---|---|
+| S1 | Laptop only | this GPU, test profile `smoke` | this machine | local stream emulator | Supabase | ₹0 |
+| S2 | Laptop + the AWS stack rehearsed on Floci | as S1 | this machine | the real Terraform on Floci (an AWS emulator in a container), checked, then destroyed | Supabase | ₹0 |
+| S3 | Hyperstack training, serving here with Floci | Hyperstack A100, production profile | this machine | Floci, as S2 | Supabase, Hyperstack, SSH key | ≈ ₹1,000–1,500 |
+| S4 | Hyperstack training, real AWS | Hyperstack A100 | AWS GPU host (g6.xlarge, L4) | AWS ap-south-1 | all ([SETUP.md, part 0](SETUP.md#0-accounts-and-keys)) | S3 + AWS ≈ ₹105/h while up |
+
+Every scenario runs from the UI or the command line; both run the same commands (`deploy/ops_actions.json`).
+The **local UI** (http://localhost:3000) is the operator's: it trains on Hyperstack, rehearses on Floci and deploys to
+AWS. The **AWS console** is the same app for the client's users, without those pages. What each button runs, and the
+few steps that need the command line: [SETUP.md, "The two UIs"](SETUP.md#the-two-uis-and-what-each-button-does).
+
 **The order of work for a release:**
 
 1. **Laptop smoke test.** `.\argus.ps1 train smoke`, then serve it in the test setup. Proves the code end to end.
