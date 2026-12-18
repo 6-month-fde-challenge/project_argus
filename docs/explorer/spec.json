@@ -1,0 +1,611 @@
+{
+  "title": "ARGUS Code Explorer",
+  "repo": "https://github.com/6-month-fde-challenge/project_argus/blob/main/",
+  "zones": [
+    {"id": "outside", "name": "Outside services", "x": 20, "y": 50, "w": 230, "h": 720},
+    {"id": "laptop", "name": "Your laptop (Windows / Linux)", "x": 280, "y": 50, "w": 400, "h": 720},
+    {"id": "hyperstack", "name": "Hyperstack (one GPU VM per run)", "x": 710, "y": 50, "w": 300, "h": 720},
+    {"id": "aws", "name": "AWS ap-south-1", "x": 1040, "y": 50, "w": 340, "h": 720}
+  ],
+  "externals": [
+    {"id": "supabase", "name": "Supabase", "sub": "dataset bucket + tables", "x": 45, "y": 100},
+    {"id": "github", "name": "GitHub Actions", "sub": "ci.yml · deploy.yml", "x": 45, "y": 400},
+    {"id": "payments", "name": "Payment systems", "sub": "bank / Payment API", "x": 45, "y": 660},
+    {"id": "hsapi", "name": "Hyperstack API", "sub": "create / delete VMs", "x": 790, "y": 570}
+  ],
+  "edges": [
+    ["frontend", "platform", "/api/v1 (HTTP)"],
+    ["platform", "deploy", "queued actions → agent"],
+    ["root", "training", "train · sync · prefetch"],
+    ["deploy", "hsapi", "hs.py: create / delete VM"],
+    ["deploy", "training", "push code · train in tmux"],
+    ["supabase", "training", "dataset"],
+    ["training", "scoring_api", "bundle → S3"],
+    ["deploy", "scoring_api", "ops.py deploy / serve"],
+    ["github", "deploy", "deploy.yml → ops.py deploy"],
+    ["payments", "stream", "transactions (Kinesis)"],
+    ["stream", "scoring_api", "POST /v1/fraud/score"],
+    ["platform", "scoring_api", "HTTP, tokens server-side"],
+    ["platform", "stream", "Live stream page"]
+  ],
+  "parts": [
+    {
+      "id": "root", "name": "Command line & repo", "folder": "(repository root)", "zone": "laptop", "x": 330, "y": 90,
+      "color": "#5b8def",
+      "summary": "The front door on Windows (argus.ps1), every local container (docker-compose.yml), the settings file, the CI/CD workflows and the documentation.",
+      "runs": "Your laptop; the workflows run on GitHub.",
+      "entries": [
+        ["argus.ps1: the one switch every command goes through", "argus.ps1", "switch \\(\\$Action\\) \\{"],
+        ["docker-compose.yml: the trainer service (profile job)", "docker-compose.yml", "^  trainer:"],
+        ["deploy.yml: push to main deploys", ".github/workflows/deploy.yml", "ops.py deploy --tag"]
+      ],
+      "groups": [
+        {"name": "Commands & containers", "summary": "How you start anything on your machine.", "files": [
+          ["argus.ps1", "Windows command line: every .\\argus.ps1 <command> (CRLF line endings).", [
+            ["the switch", "switch \\(\\$Action\\) \\{"], ["train", "\"train\" \\{"], ["hyperstack", "\\{ \\$_ -in \"hyperstack\", \"hs\" \\}"],
+            ["aws", "\"aws\" \\{"], ["aws-local", "\"aws-local\" \\{"], ["test", "\"test\" \\{"], ["serve", "\"serve\" \\{"], ["agent", "\"agent\" \\{"]]],
+          ["docker-compose.yml", "Every local service, grouped by profile: none = UI (frontend, platform, mlflow); serve = scoring, vLLM, redis; stream = floci, stream; job = trainer.", [
+            ["trainer", "^  trainer:"], ["scoring", "^  scoring:"], ["stream", "^  stream:"], ["platform", "^  platform:"]]],
+          [".env.example", "Every setting with an explanation; copy to .env (never committed)."]
+        ]},
+        {"name": "CI/CD", "summary": "What GitHub runs on a push.", "files": [
+          [".github/workflows/ci.yml", "Every test suite against a throwaway Floci, plus Terraform, shellcheck and compose checks."],
+          [".github/workflows/deploy.yml", "Push to main → tests → ops.py deploy (once ops.py up has set AWS_ROLE_ARN).", [["deploy step", "ops.py deploy --tag"]]],
+          [".github/workflows/destroy.yml", "Manual teardown of the AWS stack, with a typed confirmation."]
+        ]},
+        {"name": "Docs & rules", "summary": "What to read, and the rules of the repository.", "files": [
+          ["README.md", "Design, requirements coverage, APIs, file contracts, deviations from the client documents."],
+          ["SETUP.md", "From a clean machine to a served model, then Hyperstack and AWS, step by step."],
+          ["CLAUDE.md", "The rules for working on this repository."],
+          ["deploy/README.md", "Deployment guide: Hyperstack, AWS, the local rehearsal, costs."],
+          ["docs/README.md", "Links to the client documents and write-ups."],
+          ["docs/explorer/", "This explorer: spec.json (the data), build.py (resolves line numbers into data.js), index.html, app.js, style.css."],
+          ["docs/architecture/", "The architecture deck: build scripts, slides and icons."],
+          ["ARGUS_Architecture.pptx", "The architecture deck."],
+          [".gitattributes", "LF line endings everywhere except argus.ps1."],
+          [".gitignore", ".env, data, outputs, caches."]
+        ]}
+      ]
+    },
+    {
+      "id": "frontend", "name": "frontend", "folder": "frontend/", "zone": "laptop", "x": 330, "y": 240, "color": "#22b8cf",
+      "summary": "The operator UI (React + Vite, served by nginx). Every page calls the platform under /api/v1.",
+      "runs": "Your laptop (:3000); on AWS the same UI is the console on Fargate behind a login.",
+      "entries": [
+        ["main.tsx: start-up", "frontend/src/main.tsx", "^createRoot\\("],
+        ["features.ts: the list of pages", "frontend/src/app/features.ts", "export const FEATURES"],
+        ["AppShell.tsx: side menu (hides local-only pages on AWS)", "frontend/src/app/AppShell.tsx", "localOnly"]
+      ],
+      "groups": [
+        {"name": "App shell", "summary": "Start-up, routes and the side menu.", "files": [
+          ["frontend/src/main.tsx", "Start-up: query client, tooltips, router.", [["createRoot", "^createRoot\\("]]],
+          ["frontend/src/app/router.tsx", "Routes from every feature, error boundary, 404."],
+          ["frontend/src/app/AppShell.tsx", "Layout and side menu; hides localOnly pages on AWS.", [["localOnly filter", "localOnly"]]],
+          ["frontend/src/app/feature.ts", "The feature definition type; lazy page loading."],
+          ["frontend/src/app/features.ts", "The feature registry: one line per page area.", [["FEATURES", "export const FEATURES"]]],
+          ["frontend/src/features/*/index.ts", "Each page area's menu entry and routes."]
+        ]},
+        {"name": "Training pages", "summary": "Launch runs, watch them live, compare them.", "files": [
+          ["frontend/src/features/overview/OverviewPage.tsx", "Overview: the big picture and live status."],
+          ["frontend/src/features/pipeline/PipelinePage.tsx", "Pipeline: the stage ladder with each stage's live status."],
+          ["frontend/src/features/launch/LaunchPage.tsx", "Launch (local): profile, parameter editor, queue a run.", [["queue a job", "api.post<Job>\\(\"/jobs\""]]],
+          ["frontend/src/features/launch/params.ts", "The tunable knobs, derived from the resolved profile."],
+          ["frontend/src/features/launch/TrainingVm.tsx", "Launch (AWS): a Hyperstack VM through the retrain Lambda."],
+          ["frontend/src/features/runs/pages/RunsPage.tsx", "Every run; live runs update in place."],
+          ["frontend/src/features/runs/pages/RunDetailPage.tsx", "One run: ladder, loss curves, stage sections, config."],
+          ["frontend/src/features/runs/components/", "LadderTimeline, LossChart, Consoles (events, job log), sections (per-stage report renderers)."],
+          ["frontend/src/features/runs/api.ts", "Run queries."],
+          ["frontend/src/features/compare/ComparePage.tsx", "Runs side by side: scorers, recall, gate, explainers."],
+          ["frontend/src/features/registry/RegistryPage.tsx", "MLflow tracking and registry."],
+          ["frontend/src/features/profiles/ProfilesPage.tsx", "Profiles editor (local only)."]
+        ]},
+        {"name": "Serving pages", "summary": "Score, set rules, watch the stream.", "files": [
+          ["frontend/src/features/scoring/ScoringPage.tsx", "Scoring playground, active model, audit lookup."],
+          ["frontend/src/features/rules/RulesPage.tsx", "Thresholds, lists, change log."],
+          ["frontend/src/features/stream/StreamPage.tsx", "Live stream: Kinesis → API → decisions."],
+          ["frontend/src/features/stream/DriftPanel.tsx", "Daily drift (PSI)."],
+          ["frontend/src/features/system/SystemPage.tsx", "GPU telemetry; start / stop serving."]
+        ]},
+        {"name": "Operations pages", "summary": "Run commands, change settings, deploy.", "files": [
+          ["frontend/src/features/ops/OperationsPage.tsx", "Every action, its command and its live log (local only).", [["submit an action", "\"/ops/actions\""]]],
+          ["frontend/src/features/settings/SettingsPage.tsx", ".env settings and the change history (local only)."],
+          ["frontend/src/features/aws/AwsPage.tsx", "Deploy / destroy through GitHub Actions (local only)."],
+          ["frontend/src/features/approvals/ApprovalsPage.tsx", "Two-person approval with a login (AWS console)."],
+          ["frontend/src/features/data/DataPage.tsx", "The dataset: splits and sizes."],
+          ["frontend/src/features/docs/DocsPage.tsx", "The client documents and diagrams."]
+        ]},
+        {"name": "Shared code", "summary": "API client, design system, helpers.", "files": [
+          ["frontend/src/shared/api/client.ts", "Typed client for /api/v1."],
+          ["frontend/src/shared/api/queries.ts", "Query keys and shared queries."],
+          ["frontend/src/shared/api/types.ts", "Shapes returned by the platform API."],
+          ["frontend/src/shared/api/useEventStream.ts", "Server-sent events hook (live logs)."],
+          ["frontend/src/shared/ui/core.tsx", "Design-system primitives."],
+          ["frontend/src/shared/ui/overlays.tsx", "Tabs, dialogs, tooltips."],
+          ["frontend/src/shared/ui/content.tsx", "Markdown, JSON and code views."],
+          ["frontend/src/shared/ui/governance.tsx", "Two-person approval widgets, serving-mode badge."],
+          ["frontend/src/shared/charts/EChart.tsx", "Chart wrapper."],
+          ["frontend/src/shared/lib/stages.ts", "Every stage's label and story."],
+          ["frontend/src/shared/lib/reasons.ts", "Reason-code texts (CRD 9.3)."],
+          ["frontend/src/shared/lib/utils.ts", "Formatting helpers."],
+          ["frontend/src/styles/index.css", "Styles (Tailwind)."]
+        ]},
+        {"name": "Build & tests", "summary": "Image, settings and tests.", "files": [
+          ["frontend/Dockerfile", "Build, test and nginx stages."],
+          ["frontend/nginx.conf", "Serves the app; proxies /api to the platform."],
+          ["frontend/package.json", "Pinned dependencies and scripts."],
+          ["frontend/package-lock.json", "Exact dependency tree."],
+          ["frontend/tsconfig.json", "TypeScript settings."],
+          ["frontend/vite.config.ts", "Vite settings (dev proxy to the platform)."],
+          ["frontend/index.html", "The page shell."],
+          ["frontend/public/argus.svg", "The logo."],
+          ["frontend/.gitignore", "Build output."],
+          ["frontend/.dockerignore", "Keeps node_modules out of the image."],
+          ["frontend/src/test/setup.ts", "Test setup."],
+          ["frontend/src/*.test.ts", "Tests: API client, utilities, router, parameters."],
+          ["frontend/src/*.test.tsx", "Tests: shared UI."]
+        ]}
+      ]
+    },
+    {
+      "id": "platform", "name": "platform", "folder": "platform/", "zone": "laptop", "x": 330, "y": 390, "color": "#4dabf7",
+      "summary": "The UI's back end (FastAPI): runs, jobs, profiles, settings, operations, approvals. It reads training/outputs and talks to scoring, stream and MLflow over HTTP.",
+      "runs": "Your laptop (:8090); on AWS inside the console task on Fargate.",
+      "entries": [
+        ["main.py: create_app()", "platform/app/main.py", "def create_app\\("],
+        ["features/__init__.py: ROUTERS", "platform/app/features/__init__.py", "ROUTERS = \\["],
+        ["core/container.py: every adapter", "platform/app/core/container.py", "class Container"]
+      ],
+      "groups": [
+        {"name": "App core", "summary": "Start-up, settings, sign-in, approvals.", "files": [
+          ["platform/app/main.py", "create_app(): routers under /api/v1, errors, sign-in, the local job scheduler.", [["create_app", "def create_app\\("]]],
+          ["platform/app/core/config.py", "Settings from ARGUS_* environment variables (deployment = local / aws, auth, paths)."],
+          ["platform/app/core/container.py", "Builds every adapter once and hands it to the routers.", [["Container", "class Container"], ["get_container", "def get_container"]]],
+          ["platform/app/core/auth.py", "Roles from Cognito groups; ALB / Cognito token check."],
+          ["platform/app/core/access.py", "Sign-in middleware and the two-person approval queue (AWS console)."],
+          ["platform/app/core/governance.py", "Two-person approval rules; production vs test serving mode."],
+          ["platform/app/core/errors.py", "One error shape for the whole API."],
+          ["platform/app/core/sse.py", "Server-sent events with heartbeats."],
+          ["platform/app/*__init__.py", "Package markers; each feature's __init__.py exports its router."],
+          ["platform/app/features/__init__.py", "ROUTERS: one line per feature.", [["ROUTERS", "ROUTERS = \\["]]]
+        ]},
+        {"name": "Training & runs", "summary": "Runs, local jobs, the AWS training VM, profiles, MLflow.", "files": [
+          ["platform/app/features/runs/router.py", "Runs: list, detail, ladder, loss series, events (live)."],
+          ["platform/app/features/runs/service.py", "Run views: ladder with per-stage status, series, comparisons."],
+          ["platform/app/features/runs/live.py", "Live run state folded from events.jsonl."],
+          ["platform/app/features/jobs/router.py", "Local training jobs: launch, list, cancel, logs."],
+          ["platform/app/features/jobs/service.py", "Validate a run request, queue it, schedule it.", [["build_command", "def build_command\\(self"], ["scheduler", "async def scheduler_loop"]]],
+          ["platform/app/features/training_vm/router.py", "AWS console: start / watch / stop a Hyperstack VM through the retrain Lambda."],
+          ["platform/app/features/profiles/router.py", "Training profiles: read, validate, edit, create, delete."],
+          ["platform/app/features/registry/router.py", "MLflow tracking and registry for the UI."]
+        ]},
+        {"name": "Serving & stream", "summary": "The Fraud Model API and the stream, through the platform.", "files": [
+          ["platform/app/features/scoring/router.py", "The Fraud Model API through the platform (tokens stay server-side)."],
+          ["platform/app/features/scoring/samples.py", "Playground samples."],
+          ["platform/app/features/stream/router.py", "Relays the Live stream page to the stream service."],
+          ["platform/app/features/system/router.py", "Health, GPU telemetry, start / stop serving."]
+        ]},
+        {"name": "Operations & settings", "summary": "Commands, .env, AWS, approvals, documents.", "files": [
+          ["platform/app/features/ops/router.py", "The Operations page: catalogue, preview, queue, logs.", [["POST /actions", "@router.post\\(\"/actions\"\\)"]]],
+          ["platform/app/features/ops/service.py", "Queue one action, with its approval.", [["submit", "async def submit\\(self"]]],
+          ["platform/app/features/settings/router.py", ".env through the UI."],
+          ["platform/app/features/settings/service.py", "Validate and write changes, queue apply."],
+          ["platform/app/features/settings/catalog.py", "Every setting: its checks and what it restarts."],
+          ["platform/app/features/aws/router.py", "The AWS page."],
+          ["platform/app/features/aws/service.py", "Deploy / destroy through GitHub Actions."],
+          ["platform/app/features/approvals/router.py", "Who is signed in; the approval queue."],
+          ["platform/app/features/knowledge/router.py", "Dataset overview, client documents, diagrams."]
+        ]},
+        {"name": "Infrastructure adapters", "summary": "Files, Docker, HTTP, GitHub, AWS.", "files": [
+          ["platform/app/infra/runs_repo.py", "Reads training/outputs/<run>/ (cached)."],
+          ["platform/app/infra/events.py", "Reads events.jsonl incrementally."],
+          ["platform/app/infra/profiles_repo.py", "training/configs/*.yaml: resolve, validate, write."],
+          ["platform/app/infra/job_store.py", "_platform/jobs.json."],
+          ["platform/app/infra/job_runner.py", "Starts trainer containers through the Docker socket.", [["launch", "def launch\\(self, job_id: str, run_name: str, command: list\\[str\\]\\) -> str:$"]]],
+          ["platform/app/infra/ops_queue.py", "The platform side of the operations agent (file queue).", [["submit", "def submit\\(self, action"]]],
+          ["platform/app/infra/env_file.py", "Edits .env in place, keeping comments and order."],
+          ["platform/app/infra/change_log.py", "Audit trail of every UI change (secrets redacted)."],
+          ["platform/app/infra/run_status.py", "Identical copy of training/argus_ft/run_status.py (a test compares them)."],
+          ["platform/app/infra/http_clients.py", "Clients for scoring, MLflow, stream, explainer."],
+          ["platform/app/infra/gpu.py", "NVML telemetry, read-only."],
+          ["platform/app/infra/docs_repo.py", "Client documents (.docx → HTML) and diagrams."],
+          ["platform/app/infra/github.py", "GitHub REST: workflows and variables."],
+          ["platform/app/infra/aws_serving.py", "SSM active-run parameter and the GPU host's install command."],
+          ["platform/app/infra/fs.py", "Writes into the host's repository without taking files from the host user."]
+        ]},
+        {"name": "Container & tests", "summary": "Image, settings and tests.", "files": [
+          ["platform/Dockerfile", "The platform image."],
+          ["platform/requirements.txt", "Pinned dependencies."],
+          ["platform/requirements-dev.txt", "Test dependencies."],
+          ["platform/pytest.ini", "Test settings."],
+          ["platform/tests/__init__.py", "Test package marker."],
+          ["platform/tests/conftest.py", "Temporary outputs / configs / docs tree, fake job runner."],
+          ["platform/tests/test_api.py", "Every router: happy path and edge cases."],
+          ["platform/tests/test_auth.py", "ALB / Cognito sign-in and the approval queue."],
+          ["platform/tests/test_aws_serving.py", "Activating a run on AWS: only a candidate."],
+          ["platform/tests/test_events_and_live.py", "Event tailing and the live-state fold."],
+          ["platform/tests/test_fs.py", "Files written into the repository stay owned by the host user."],
+          ["platform/tests/test_governance.py", "Settings, Operations queue, profiles, AWS, approval in production."],
+          ["platform/tests/test_gpu.py", "GPU telemetry degrades per metric."],
+          ["platform/tests/test_profiles_and_jobs.py", "Profiles and the job service."],
+          ["platform/tests/test_stream.py", "The stream relay (and the run_status copy check)."],
+          ["platform/tests/test_training_vm.py", "The console invokes the retrain Lambda, never Hyperstack itself."]
+        ]}
+      ]
+    },
+    {
+      "id": "deploy", "name": "deploy", "folder": "deploy/", "zone": "laptop", "x": 330, "y": 540, "color": "#845ef7",
+      "summary": "Everything that creates infrastructure or moves code and models: the Hyperstack and AWS command lines, Terraform, Lambdas, the operations agent, the local AWS rehearsal, the health check.",
+      "runs": "Your laptop; parts run on the training VM (hyperstack/*.sh) and in AWS (Lambdas, GPU host templates).",
+      "entries": [
+        ["hs.py pipeline(): a whole Hyperstack run", "deploy/hyperstack/hs.py", "def pipeline\\(profile"],
+        ["ops.py deploy(): code to AWS", "deploy/ops.py", "def deploy\\(c"],
+        ["agent.py: runs the UI's actions", "deploy/agent.py", "def serve_forever\\(self\\)"],
+        ["rehearse.py: AWS on your laptop (Floci)", "deploy/local/rehearse.py", "def apply_stack\\(\\)"]
+      ],
+      "groups": [
+        {"name": "Hyperstack: from your laptop", "summary": "Create the VM, push, train, download, delete.", "files": [
+          ["deploy/hyperstack/hs.py", "Hyperstack command line; pipeline() is the whole run.", [
+            ["main", "def main\\(argv=None\\)"], ["pipeline", "def pipeline\\(profile"], ["create", "def create\\(profile"], ["push", "def push\\(\\)"],
+            ["setup", "def setup\\(profile"], ["train", "def train\\(profile"], ["follow (live log)", "def follow\\(max_hours"],
+            ["download", "def download\\(run"], ["delete", "def delete\\(yes"], ["files pushed", "PUSH = \\("], ["VM state file", "STATE = ROOT"]]],
+          ["deploy/hyperstack/hyperstack_api.py", "Hyperstack REST client (also packed into the retrain Lambda).", [["create_vm", "def create_vm\\(self"], ["allow_ssh", "def allow_ssh\\(self"]]],
+          ["deploy/hyperstack/bundle.py", "Code tarball; bundle.json build and verify."],
+          ["deploy/hyperstack/pipeline.sh", "Bash wrapper: the whole run (PROFILE, KEEP_VM, RUN_NAME)."],
+          ["deploy/hyperstack/vm.sh", "Bash wrapper: one step at a time."],
+          ["deploy/hyperstack/bundle.sh", "Bash wrapper: download / upload / handover a run."]
+        ]},
+        {"name": "Hyperstack: on the VM", "summary": "What runs on the training VM itself.", "files": [
+          ["deploy/hyperstack/setup_vm.sh", "Docker, NVIDIA, the trainer image, the dataset, the models.", [["build trainer", "compose build trainer"], ["prefetch models", "argus_ft.prefetch"]]],
+          ["deploy/hyperstack/train.sh", "One run in tmux, then upload or failure report.", [["the pipeline command", "CMD=\\(\\$DOCKER compose run"], ["tmux", "tmux new-session -d -s train"]]],
+          ["deploy/hyperstack/check.sh", "Is the VM ready to train? What is it doing?"],
+          ["deploy/hyperstack/upload.sh", "Bundle → S3 hand-over, bundle.json last.", [["bundle.json", "step \"bundle.json for \\$RUN\""]]],
+          ["deploy/hyperstack/live_upload.sh", "During training: progress to S3 every 60 s."],
+          ["deploy/hyperstack/report_failure.sh", "On failure: writes handover/<run>/FAILED."],
+          ["deploy/hyperstack/handover_cli.sh", "Sourced: the AWS CLI with the upload-only key."]
+        ]},
+        {"name": "AWS command line", "summary": "ops.py and the Linux wrappers.", "files": [
+          ["deploy/ops.py", "AWS command line: up, check, bootstrap, deploy, images, code, secrets, serve, register, retrain, user, status, down, audit.", [
+            ["bootstrap", "def bootstrap\\(c"], ["deploy", "def deploy\\(c"], ["build_push (ECR)", "def build_push\\(c"], ["upload_code", "def upload_code\\(c"],
+            ["run_refusal", "def run_refusal\\("], ["serve", "def serve\\(c"], ["retrain", "def retrain\\(c"]]],
+          ["deploy/check.py", "One-screen health check (argus.ps1 check)."],
+          ["deploy/common.sh", "Shared bash helpers, sourced by every deploy script."],
+          ["deploy/compose/serve.sh", "Linux: serve a run (argus.ps1 serve)."],
+          ["deploy/compose/apply.sh", "Linux: restart services after a settings change."],
+          ["deploy/compose/check.sh", "Linux: the health check."],
+          ["deploy/images/mlflow/Dockerfile", "The MLflow image for AWS (PostgreSQL + S3)."]
+        ]},
+        {"name": "Operations agent", "summary": "How a UI button runs a command.", "files": [
+          ["deploy/agent.py", "Runs the UI's queued actions on this machine, without a shell.", [["serve_forever", "def serve_forever\\(self\\)"], ["execute", "def execute\\(self, f"], ["Popen", "proc = subprocess.Popen"]]],
+          ["deploy/ops_actions.json", "Every UI action: parameters, approval, argv for Linux and Windows.", [["pipeline", "\"pipeline\": \\{"], ["aws_local", "\"aws_local\": \\{"]]],
+          ["deploy/ops_catalog.py", "Validates parameters and renders the argv."]
+        ]},
+        {"name": "AWS infrastructure (Terraform)", "summary": "The whole AWS stack, as code.", "files": [
+          ["deploy/terraform/versions.tf", "Pinned providers, S3 backend."],
+          ["deploy/terraform/variables.tf", "Every setting of the stack."],
+          ["deploy/terraform/network.tf", "VPC, subnets, NAT, endpoints, security groups."],
+          ["deploy/terraform/alb.tf", "HTTPS load balancer and the Cognito login (the only public entry)."],
+          ["deploy/terraform/ecs.tf", "ECR, SSM parameters, Fargate services (console, MLflow, stream), roles."],
+          ["deploy/terraform/gpu.tf", "The g6.xlarge GPU host (Fraud Model API, vLLM, Redis)."],
+          ["deploy/terraform/kinesis.tf", "Transactions and decisions streams; Firehose to the audit bucket."],
+          ["deploy/terraform/lambda.tf", "Registrar, retrain and weekly-report Lambdas; schedules; S3 trigger."],
+          ["deploy/terraform/monitoring.tf", "SNS topics, alarms, dashboard."],
+          ["deploy/terraform/rds.tf", "PostgreSQL for MLflow."],
+          ["deploy/terraform/secrets.tf", "Secrets Manager: app secrets and training secrets."],
+          ["deploy/terraform/storage.tf", "KMS, the four buckets, the upload-only hand-over user."],
+          ["deploy/terraform/outputs.tf", "What ops.py and the workflows read."],
+          ["deploy/terraform/bootstrap/main.tf", "State bucket and the GitHub deploy role."],
+          ["deploy/terraform/templates/gpu_user_data.sh.tftpl", "GPU host first boot: compose file, refresh script, systemd timers."],
+          ["deploy/terraform/templates/gpu_compose.yml.tftpl", "The GPU host's services."],
+          ["deploy/terraform/templates/gpu_refresh.sh.tftpl", "refresh.sh: images, models, the active run, every 5 min.", [["apply_run", "apply_run\\(\\) \\{"]]],
+          ["deploy/terraform/templates/outputs_sync.sh", "The console's sidecar: run reports from S3 every 60 s."],
+          ["deploy/terraform/.gitignore", "Local state and plugin caches."]
+        ]},
+        {"name": "AWS Lambdas", "summary": "Code that runs inside AWS on events and schedules.", "files": [
+          ["deploy/terraform/lambda/registrar.py", "A bundle arrives: verify sha256 → copy → register in MLflow → notify.", [["handler", "def handler\\(event, _context\\)"], ["register", "def register\\(run"], ["verify + copy", "def _verify_copy\\("]]],
+          ["deploy/terraform/lambda/retrain.py", "Start, list, stop and reap Hyperstack training VMs.", [["handler", "def handler\\(event, _context\\)"], ["start", "def start\\(event"], ["reap", "def reap\\(_event"]]],
+          ["deploy/terraform/lambda/weekly_report.py", "The weekly performance e-mail from CloudWatch (MLOPS-03)."]
+        ]},
+        {"name": "Local AWS rehearsal (Floci)", "summary": "The real Terraform on an AWS emulator, on your laptop.", "files": [
+          ["deploy/local/rehearse.py", "Terraform on Floci, the stream, ~20 checks, destroy, down.", [["start_emulator", "def start_emulator\\("], ["apply_stack", "def apply_stack\\(\\)"], ["run_stream", "def run_stream\\(\\)"], ["traffic", "def traffic\\("], ["verify", "def verify\\(\\) -> int"], ["destroy", "def destroy\\(\\) -> int"], ["down", "def down\\(\\) -> None"]]],
+          ["deploy/local/inside.py", "The rehearsal's checks from inside the emulator network.", [["verify", "def verify\\(\\) -> int"]]],
+          ["deploy/local/floci_override.tf", "Points every Terraform endpoint at Floci (rehearsal only)."],
+          ["deploy/local/test_floci.py", "The throwaway Floci for the test suites and CI; clean."],
+          ["deploy/local/dockerclean.py", "Removes containers together with their volumes."]
+        ]},
+        {"name": "Tests", "summary": "Tests for everything above (AWS parts on Floci).", "files": [
+          ["deploy/tests/requirements.txt", "Pinned test dependencies."],
+          ["deploy/tests/conftest.py", "Every AWS call goes to Floci."],
+          ["deploy/tests/test_ops.py", "ops.py: settings, allow-list, serve refusals, AWS commands."],
+          ["deploy/tests/test_agent.py", "The agent and the catalogue: what the UI can make the host run."],
+          ["deploy/tests/test_check.py", "The health check."],
+          ["deploy/tests/test_hs_download.py", "A VM run never mixes with a local run of the same name."],
+          ["deploy/tests/test_hyperstack_api.py", "The key-pair check, with a fake API transport."],
+          ["deploy/tests/test_lambdas.py", "The Lambdas against Floci."],
+          ["deploy/tests/test_rehearse.py", "The rehearsal's logic and the stream's IAM check."],
+          ["deploy/tests/test_scripts.py", "Every shell script run for real under bash."],
+          ["deploy/tests/test_explorer.py", "This explorer stays complete and its code links stay valid."]
+        ]}
+      ]
+    },
+    {
+      "id": "training", "name": "training", "folder": "training/", "zone": "hyperstack", "x": 760, "y": 250, "color": "#be4bdb",
+      "summary": "The model ladder: data checks → features → fine-tuning → distillation → quantisation → acceptance → registry. Also argus_features, the feature library live scoring imports.",
+      "runs": "A Hyperstack A100 VM (or your own GPU), inside the trainer container.",
+      "entries": [
+        ["pipeline.py main(): the runner", "training/argus_ft/pipeline.py", "def main\\(\\)"],
+        ["stages/__init__.py: LADDER", "training/argus_ft/stages/__init__.py", "LADDER = \\{"],
+        ["run_status.py: may this run go live?", "training/argus_ft/run_status.py", "def status\\(run_dir"]
+      ],
+      "groups": [
+        {"name": "Pipeline runner", "summary": "Arguments, settings, one process per stage.", "files": [
+          ["training/argus_ft/pipeline.py", "Runs the stage ladder end to end, one process per stage.", [["parse_args", "def parse_args\\("], ["main", "def main\\(\\)"], ["run_stage (spawn)", "def run_stage\\("], ["dataset sync", "sync\\(cfg.data_dir\\)"]]],
+          ["training/argus_ft/config.py", "Loads a YAML profile: extends:, --set overrides, refuses removed settings.", [["load_config", "def load_config\\("]]],
+          ["training/argus_ft/context.py", "Ctx: config, output paths, cached data and predictions, shared by every stage."],
+          ["training/argus_ft/stages/__init__.py", "LADDER: stage name → run(ctx).", [["LADDER", "LADDER = \\{"]]],
+          ["training/argus_ft/stages/common.py", "Shared Trainer arguments, best checkpoint, early stopping, multi-head scorer training."],
+          ["training/argus_ft/__init__.py", "Package: the ARGUS-LM fine-tuning pipeline."]
+        ]},
+        {"name": "The stage ladder", "summary": "The stages in run order; the gate decides which branch runs.", "files": [
+          ["training/argus_ft/stages/data_checks.py", "Stage 0: leakage and data checks before any training.", [["run", "def run\\(ctx"]]],
+          ["training/argus_ft/stages/features.py", "Stage 0b: point-in-time features and prompts by event replay.", [["run", "def run\\(ctx"]]],
+          ["training/argus_ft/stages/redact.py", "Stage 0c: PII redaction, de-duplication, the leak audit.", [["run", "def run\\(ctx"]]],
+          ["training/argus_ft/stages/xgboost_baseline.py", "Stage 1: the XGBoost baseline, the bar the LLM must beat.", [["run", "def run\\(ctx"]]],
+          ["training/argus_ft/stages/pilot.py", "Stage 2: candidate models × prompt formats; picks the teacher.", [["run", "def run\\(ctx"]]],
+          ["training/argus_ft/stages/gate.py", "The week-8 GO/NO-GO gate: LLM or HYBRID.", [["the decision", "decision = \"LLM\" if uplift"]]],
+          ["training/argus_ft/stages/cpt.py", "Stage 3: continued pre-training on the fraud text corpus.", [["run", "def run\\(ctx"]]],
+          ["training/argus_ft/stages/sft_scorer.py", "Stage 4a: the teacher scorer (fraud head + 8 reason heads).", [["run", "def run\\(ctx"]]],
+          ["training/argus_ft/stages/sft_explainer.py", "Stage 4b: the explainer (prompt → JSON reason codes + explanation).", [["run", "def run\\(ctx"]]],
+          ["training/argus_ft/stages/dpo.py", "Stage 5: DPO on reviewer preference pairs.", [["run", "def run\\(ctx"]]],
+          ["training/argus_ft/stages/distill_scorer.py", "Stage 6a: teacher → ~0.5B student scorer.", [["run", "def run\\(ctx"]]],
+          ["training/argus_ft/stages/distill_explainer.py", "Stage 6b: explainer → ~1.5B student explainer.", [["run", "def run\\(ctx"]]],
+          ["training/argus_ft/stages/quantize.py", "Stage 7: FP8 scorer and AWQ 4-bit explainer.", [["run", "def run\\(ctx"]]],
+          ["training/argus_ft/stages/memorisation.py", "Stage 7b: the memorisation probe (FR-ML-13).", [["run", "def run\\(ctx"]]],
+          ["training/argus_ft/stages/calibrate.py", "Stage 8: Platt or isotonic calibration of every scorer.", [["run", "def run\\(ctx"]]],
+          ["training/argus_ft/stages/acceptance.py", "Stage 9: the served scorer against the CRD targets → GO / NO-GO.", [["run", "def run\\(ctx"], ["verdict", "verdict = \"GO\" if not failing"]]],
+          ["training/argus_ft/stages/registry.py", "MLflow entries and bundle.json.", [["run", "def run\\(ctx"], ["write_bundle", "bundle = write_bundle\\("]]]
+        ]},
+        {"name": "Shared feature library", "summary": "argus_features: imported by training AND the live scoring API.", "files": [
+          ["training/argus_features/__init__.py", "The one feature and prompt library (FR-FE-02)."],
+          ["training/argus_features/schema.py", "Inputs: transaction, location, outcome; money in paise, time in UTC ms."],
+          ["training/argus_features/state.py", "Customer state and its update rules."],
+          ["training/argus_features/compute.py", "FE-01..FE-10 and the reason-code flags.", [["compute_features", "def compute_features\\("]]],
+          ["training/argus_features/encoding.py", "FE-08: merchant-category target encoding."],
+          ["training/argus_features/serialise.py", "Prompt formats fmt-v1 / fmt-v2, token cap, sanitising."],
+          ["training/argus_features/replay.py", "Event replay: point-in-time features in time order.", [["replay", "def replay\\("]]],
+          ["training/argus_features/keys.py", "Redis key design for the serving feature store."],
+          ["training/argus_features/drift.py", "Reference distributions and PSI."]
+        ]},
+        {"name": "Data & models", "summary": "Download, load and build.", "files": [
+          ["training/argus_ft/supabase_data.py", "Downloads the dataset: bucket → data/raw, tables → data/db.", [["sync", "def sync\\("], ["fetch_tables", "def fetch_tables\\("]]],
+          ["training/argus_ft/data.py", "Loads the training files into tokenised datasets."],
+          ["training/argus_ft/db.py", "Joined views over the table snapshots."],
+          ["training/argus_ft/prefetch.py", "Downloads every model a profile uses, before training."],
+          ["training/argus_ft/modeling.py", "Load models, LoRA / QLoRA, merge, predict, generate."]
+        ]},
+        {"name": "Quality & governance", "summary": "Metrics, PII, explanation guard, memorisation.", "files": [
+          ["training/argus_ft/metrics.py", "PR-AUC, ECE, thresholds, fairness."],
+          ["training/argus_ft/pii.py", "PII redaction (DR-01) and the leak audit (DR-03)."],
+          ["training/argus_ft/grounding.py", "Explanation schema and grounding checks, template fallback."],
+          ["training/argus_ft/memorisation.py", "The verbatim memorisation test (FR-ML-13)."]
+        ]},
+        {"name": "Run status, bundle & reports", "summary": "What a finished run is, and whether it may go live.", "files": [
+          ["training/argus_ft/run_status.py", "THE rule: test / unverified / rejected / candidate.", [["status", "def status\\(run_dir"], ["measured", "def measured\\(run_dir"], ["activation_refusal", "def activation_refusal\\("]]],
+          ["training/argus_ft/bundle.py", "bundle.json: every served file with its sha256."],
+          ["training/argus_ft/events.py", "events.jsonl: live progress for the UI.", [["EventLog", "class EventLog"]]],
+          ["training/argus_ft/runs.py", "Housekeeping inside one run folder."],
+          ["training/argus_ft/compare.py", "report.md per run, comparison.md side by side."],
+          ["training/argus_ft/backfill_events.py", "Rebuilds events.jsonl for an old run."]
+        ]},
+        {"name": "Profiles", "summary": "Training settings: base ← profile ← --set.", "files": [
+          ["training/configs/base.yaml", "Every setting, with the production values of the client documents.", [["stages", "stages: \\[data_checks"]]],
+          ["training/configs/prod_a100.yaml", "The production run on one A100: batch sizes only."],
+          ["training/configs/smoke.yaml", "The test profile: tiny models; runs tagged test."]
+        ]},
+        {"name": "Container & tests", "summary": "The training image and its tests.", "files": [
+          ["training/Dockerfile", "The argus-training image (PyTorch + CUDA); the scoring image builds on it."],
+          ["training/requirements.txt", "Pinned dependencies."],
+          ["training/pytest.ini", "Test settings."],
+          ["training/.gitignore", "Data, outputs, caches."],
+          ["training/tests/__init__.py", "Test package marker."],
+          ["training/tests/test_argus_features.py", "Features, prompts, FE-08, drift, Redis keys, training/serving parity."],
+          ["training/tests/test_dataset_presence.py", "A fresh machine downloads the dataset even with --no-sync."],
+          ["training/tests/test_db.py", "Table joins: every column from exactly one table."],
+          ["training/tests/test_governance_and_checkpoints.py", "Redaction, memorisation, checkpoints, answer key, bundle."],
+          ["training/tests/test_tiny_training.py", "A real tiny training loop on the CPU."],
+          ["training/tests/test_training_logic.py", "Metrics, calibration, prompt formats, profiles, acceptance."]
+        ]}
+      ]
+    },
+    {
+      "id": "scoring_api", "name": "scoring_api", "folder": "scoring_api/", "zone": "aws", "x": 1090, "y": 380, "color": "#f76707",
+      "summary": "The Fraud Model API: one payment in, ALLOW / REVIEW / BLOCK out, with probability, reason codes and an explanation, in under 250 ms.",
+      "runs": "The AWS GPU host (g6.xlarge, with vLLM and Redis); locally with .\\argus.ps1 serve.",
+      "entries": [
+        ["app.py: POST /v1/fraud/score", "scoring_api/argus_api/app.py", "@app.post\\(\"/v1/fraud/score\""],
+        ["app.py: startup", "scoring_api/argus_api/app.py", "async def lifespan\\("],
+        ["rules.py: decide()", "scoring_api/argus_api/rules.py", "def decide\\(self, prob"]
+      ],
+      "groups": [
+        {"name": "API & startup", "summary": "Routes, contract, tokens, load shedding.", "files": [
+          ["scoring_api/argus_api/app.py", "Startup and every route; score() orchestrates one decision.", [
+            ["lifespan (startup)", "async def lifespan\\("], ["POST /v1/fraud/score", "@app.post\\(\"/v1/fraud/score\""],
+            ["hard rule first", "if hit := rules.hard_match\\(txn.device_id\\):\\n        decision, codes"], ["admission", "if not await admission.acquire"],
+            ["after the reply", "background.add_task\\(state\\[\"store\"\\].apply_payment"]]],
+          ["scoring_api/argus_api/schemas.py", "Request and response contract (CRD 10.2 / 10.3)."],
+          ["scoring_api/argus_api/auth.py", "Service and admin bearer tokens, constant-time check."],
+          ["scoring_api/argus_api/admission.py", "A bounded number of scorings at once; 503 before the deadline."],
+          ["scoring_api/argus_api/__init__.py", "Package: the online scoring path."]
+        ]},
+        {"name": "Decision path", "summary": "Features → model → decision → explanation.", "files": [
+          ["scoring_api/argus_api/features.py", "Live features from Redis through argus_features.", [["lookup", "def lookup\\(self"], ["_vector", "def _vector\\(self"]]],
+          ["scoring_api/argus_api/scorer.py", "A run's scorer (FP8 LLM or XGBoost) and calibrator.", [["score", "def score\\(self, fv"], ["Calibrator", "class Calibrator"]]],
+          ["scoring_api/argus_api/vllm_scorer.py", "The FP8 scorer through vLLM, with micro-batching."],
+          ["scoring_api/argus_api/rules.py", "Hard rules, lists, thresholds, per-MCC overrides, change log.", [["hard_match", "def hard_match\\(self"], ["decide", "def decide\\(self, prob"]]],
+          ["scoring_api/argus_api/explainer.py", "The AWQ explainer via vLLM: checked JSON, circuit breaker, fallback.", [["explain", "async def explain\\(self"]]]
+        ]},
+        {"name": "Models & runs", "summary": "Which run serves; activate, shadow, rollback.", "files": [
+          ["scoring_api/argus_api/deployments.py", "Which runs can serve; warm models; activate, shadow, rollback.", [["_remote_for (vLLM or in-process)", "def _remote_for\\("]]],
+          ["scoring_api/argus_api/runs.py", "Facts about a run that serving depends on (wraps run_status)."]
+        ]},
+        {"name": "Audit & monitoring", "summary": "Every decision recorded; daily drift.", "files": [
+          ["scoring_api/argus_api/audit.py", "One JSON line per decision; async explanations appended."],
+          ["scoring_api/argus_api/drift.py", "Daily PSI against the run's reference; to CloudWatch."]
+        ]},
+        {"name": "Command-line tools", "summary": "Run against a live API.", "files": [
+          ["scoring_api/argus_api/scenarios.py", "The CRD / LLD scenarios against a running API."],
+          ["scoring_api/argus_api/loadtest.py", "Latency at a fixed arrival rate (OBJ-10)."]
+        ]},
+        {"name": "Container & tests", "summary": "Image and tests.", "files": [
+          ["scoring_api/Dockerfile", "Built on argus-training, so models load exactly as trained."],
+          ["scoring_api/requirements.txt", "Pinned extras."],
+          ["scoring_api/tests/__init__.py", "Test package marker."],
+          ["scoring_api/tests/conftest.py", "Shared fixtures."],
+          ["scoring_api/tests/test_contract.py", "Validation, rules engine, reason codes, deployments, scenarios."],
+          ["scoring_api/tests/test_features.py", "Redis feature store equals the training replay."],
+          ["scoring_api/tests/test_explainer_startup.py", "The explainer as the API builds it at startup."],
+          ["scoring_api/tests/test_drift_publish.py", "Drift metrics reach CloudWatch (on Floci)."]
+        ]}
+      ]
+    },
+    {
+      "id": "stream", "name": "stream", "folder": "stream/", "zone": "aws", "x": 1090, "y": 590, "color": "#fab005",
+      "summary": "Reads payments from Kinesis, asks the Fraud Model API over HTTP, publishes decisions, BLOCK alerts (SNS) and metrics (CloudWatch). Fail-open when the API cannot answer.",
+      "runs": "AWS Fargate; locally against the Floci emulator (.\\argus.ps1 stream).",
+      "entries": [
+        ["processor.py run(): the main loop", "stream/argus_stream/processor.py", "def run\\(self\\) -> None"],
+        ["processor.py handle(): one batch", "stream/argus_stream/processor.py", "def handle\\(self, events"],
+        ["api.py: startup", "stream/argus_stream/api.py", "async def lifespan\\("]
+      ],
+      "groups": [
+        {"name": "Service", "summary": "HTTP API and start-up.", "files": [
+          ["stream/argus_stream/api.py", "/live HTTP API; starts the processor and the traffic producer.", [["lifespan", "async def lifespan\\("]]],
+          ["stream/argus_stream/__init__.py", "Stream names, the fail-open limit, decision → action."]
+        ]},
+        {"name": "Processing loop", "summary": "Read → score → publish → store → alert → measure.", "files": [
+          ["stream/argus_stream/processor.py", "The main loop, the API client, fail-open, metrics.", [
+            ["run", "def run\\(self\\) -> None"], ["handle", "def handle\\(self, events"], ["score_event", "def score_event\\("],
+            ["ScoringClient", "class ScoringClient"], ["fail_open", "def fail_open\\("], ["_notify (SNS)", "def _notify\\(self"], ["Metrics", "class Metrics"]]],
+          ["stream/argus_stream/bus.py", "Kinesis: put with retries, shard reader, stream creation.", [["ShardReader", "class ShardReader"], ["ensure_streams", "def ensure_streams\\("]]],
+          ["stream/argus_stream/store.py", "SQLite store, checkpoints, the Live stream analytics.", [["insert", "def insert\\(self"], ["save_checkpoints", "def save_checkpoints\\(self"]]]
+        ]},
+        {"name": "Traffic", "summary": "Test traffic and attack waves.", "files": [
+          ["stream/argus_stream/producer.py", "Publishes transactions and attack waves while switched on."],
+          ["stream/argus_stream/generator.py", "Sources: synthetic, holdout (parquet or S3), mixed."]
+        ]},
+        {"name": "Container & tests", "summary": "Image and tests.", "files": [
+          ["stream/Dockerfile", "The stream image."],
+          ["stream/requirements.txt", "Pinned dependencies."],
+          ["stream/requirements-dev.txt", "Test dependencies."],
+          ["stream/pytest.ini", "Test settings."],
+          ["stream/tests/__init__.py", "Test package marker."],
+          ["stream/tests/conftest.py", "Every AWS call goes to Floci."],
+          ["stream/tests/test_stream.py", "Generator, client, fail-open, store, API, every AWS call on Floci."]
+        ]}
+      ]
+    }
+  ],
+  "flows": [
+    {
+      "id": "hyperstack", "title": "A training run on Hyperstack", "trigger": "UI: Train on Hyperstack · CLI: .\\argus.ps1 hs pipeline --profile prod",
+      "actors": [["you", "Laptop: hs.py"], ["hsapi", "Hyperstack API"], ["vm", "A100 VM"], ["supa", "Supabase"], ["s3", "S3 hand-over"], ["out", "training/outputs"]],
+      "steps": [
+        ["you", "you", "Start: refuse if a local run of that name exists", "pipeline() reads the run name from the profile and stops before any VM is created if training/outputs/<run> exists.", "deploy/hyperstack/hs.py", "def pipeline\\(profile"],
+        ["you", "hsapi", "Create the VM", "Environment, key pair (refuses one holding another key), the A100 VM, then SSH opened only from your IP.", "deploy/hyperstack/hs.py", "def create\\(profile"],
+        ["hsapi", "vm", "VM is ACTIVE", "The VM id is saved in training/outputs/_deploy/hyperstack_vm.json so status, logs and delete find it.", "deploy/hyperstack/hs.py", "STATE = ROOT"],
+        ["you", "vm", "Push the code", "A tarball of docker-compose.yml, training/ and deploy/hyperstack, plus only the listed .env keys.", "deploy/hyperstack/hs.py", "PUSH = \\("],
+        ["you", "vm", "Set up the VM", "setup_vm.sh: Docker and NVIDIA checks, then builds the trainer image.", "deploy/hyperstack/setup_vm.sh", "compose build trainer"],
+        ["vm", "supa", "Download data and models", "The dataset from Supabase, then every model the profile uses, so GPU time is not spent downloading.", "deploy/hyperstack/setup_vm.sh", "argus_ft.prefetch"],
+        ["you", "vm", "Train in tmux", "train.sh runs python -m argus_ft.pipeline in the trainer container, inside tmux so a dropped SSH does not stop it.", "deploy/hyperstack/train.sh", "CMD=\\(\\$DOCKER compose run"],
+        ["vm", "you", "Live log", "Your laptop tails train.log every 60 s until the finished line, with an hours guard.", "deploy/hyperstack/hs.py", "def follow\\(max_hours"],
+        ["vm", "s3", "Upload the bundle", "Every file first, bundle.json last, with the upload-only key: AWS only ever sees a complete bundle.", "deploy/hyperstack/upload.sh", "step \"bundle.json for \\$RUN\""],
+        ["vm", "out", "Laptop copy", "Streamed to a temporary folder, every file checked against bundle.json, then renamed into place.", "deploy/hyperstack/hs.py", "def download\\(run"],
+        ["you", "hsapi", "Delete the VM", "Billing stops. Kept only with --keep-vm, or if the run could be neither uploaded nor downloaded.", "deploy/hyperstack/hs.py", "def delete\\(yes"]
+      ]
+    },
+    {
+      "id": "ladder", "title": "Inside a training run: the stage ladder", "trigger": "python -m argus_ft.pipeline --config configs/<profile>.yaml [--set k=v]",
+      "actors": [["cli", "pipeline.py"], ["cfg", "config.py"], ["supa", "Supabase"], ["stage", "stage process"], ["gate", "gate"], ["out", "outputs/{run}"]],
+      "steps": [
+        ["cli", "cfg", "Read the settings", "base.yaml ← the profile (extends:) ← --set key=value. Removed settings stop the run.", "training/argus_ft/config.py", "def load_config\\("],
+        ["cli", "supa", "Download the dataset", "Skipped with --no-sync, except on a fresh machine with no data.", "training/argus_ft/pipeline.py", "sync\\(cfg.data_dir\\)"],
+        ["cli", "stage", "Each stage in a fresh process", "run_stage() spawns a process per stage, so GPU memory is fully released between stages.", "training/argus_ft/pipeline.py", "def run_stage\\("],
+        ["stage", "out", "Data checks, features, redaction", "Leakage checks, point-in-time features by event replay (the same code live scoring uses), PII redaction.", "training/argus_ft/stages/features.py", "def run\\(ctx"],
+        ["stage", "out", "XGBoost baseline", "The bar the LLM must beat.", "training/argus_ft/stages/xgboost_baseline.py", "def run\\(ctx"],
+        ["stage", "out", "Pilot", "Candidate models × prompt formats; picks the teacher and the format.", "training/argus_ft/stages/pilot.py", "def run\\(ctx"],
+        ["stage", "gate", "The week-8 gate", "LLM if the pilot beats XGBoost by min_uplift, otherwise HYBRID: XGBoost scores and the LLM-scorer stages are skipped.", "training/argus_ft/stages/gate.py", "decision = \"LLM\" if uplift"],
+        ["gate", "stage", "Fine-tune, distil, quantise", "CPT → SFT scorer and explainer → DPO → distillation → FP8 scorer and AWQ explainer.", "training/argus_ft/stages/quantize.py", "def run\\(ctx"],
+        ["stage", "out", "Calibrate", "Platt or isotonic, whichever has the lower ECE.", "training/argus_ft/stages/calibrate.py", "def run\\(ctx"],
+        ["stage", "out", "Acceptance on the holdout", "The served scorer against the CRD targets: GO or NO-GO in acceptance/verdict.json.", "training/argus_ft/stages/acceptance.py", "verdict = \"GO\" if not failing"],
+        ["stage", "out", "Registry and bundle", "MLflow entries and bundle.json with every served file's sha256.", "training/argus_ft/stages/registry.py", "bundle = write_bundle\\("],
+        ["out", "out", "May it go live?", "run_status: test, unverified, rejected or candidate. Only a candidate is ever served.", "training/argus_ft/run_status.py", "def status\\(run_dir"]
+      ]
+    },
+    {
+      "id": "score", "title": "Scoring one payment", "trigger": "POST /v1/fraud/score (from the stream, the UI, or a bank)",
+      "actors": [["caller", "Caller"], ["app", "app.py"], ["rules", "rules.py"], ["feat", "features (Redis)"], ["model", "scorer / vLLM"], ["expl", "explainer"]],
+      "steps": [
+        ["caller", "app", "The request arrives", "Bearer token checked; the transaction time must be within ±15 minutes.", "scoring_api/argus_api/app.py", "@app.post\\(\"/v1/fraud/score\""],
+        ["app", "rules", "Hard rule first", "A blocklisted device is BLOCKed before any model runs.", "scoring_api/argus_api/app.py", "if hit := rules.hard_match\\(txn.device_id\\):\\n        decision, codes"],
+        ["app", "app", "Admission", "If no slot frees up before the deadline, answer 503 now; the caller applies fail-open.", "scoring_api/argus_api/app.py", "if not await admission.acquire"],
+        ["app", "feat", "Features", "One Redis read of the customer's history, then argus_features builds the features and the prompt.", "scoring_api/argus_api/features.py", "def lookup\\(self"],
+        ["app", "model", "Model + calibration", "The fine-tuned scorer (vLLM or in-process) or XGBoost, then the calibrator.", "scoring_api/argus_api/scorer.py", "def score\\(self, fv"],
+        ["app", "rules", "Decision", "Probability → risk level → ALLOW / REVIEW / BLOCK, with per-MCC thresholds.", "scoring_api/argus_api/rules.py", "def decide\\(self, prob"],
+        ["app", "expl", "Explanation", "For REVIEW and BLOCK, within the cut-off; otherwise a template now and the real one in the background.", "scoring_api/argus_api/explainer.py", "async def explain\\(self"],
+        ["app", "caller", "Reply", "Decision, probability, reason codes, explanation.", "scoring_api/argus_api/app.py", "background.add_task\\(state\\[\"store\"\\].apply_payment"],
+        ["app", "feat", "After the reply", "The payment joins the customer's history (FR-FE-03) and the decision goes to the audit log.", "scoring_api/argus_api/features.py", "def _vector\\(self"]
+      ]
+    },
+    {
+      "id": "stream", "title": "The live stream", "trigger": ".\\argus.ps1 stream (local, Floci) · Fargate service on AWS",
+      "actors": [["kin", "Kinesis"], ["proc", "processor.py"], ["api", "Fraud Model API"], ["dec", "decisions stream"], ["sns", "SNS alerts"], ["cw", "CloudWatch"]],
+      "steps": [
+        ["proc", "kin", "Start and resume", "Creates the streams locally, rebuilds the store, resumes from the last checkpoint.", "stream/argus_stream/processor.py", "def run\\(self\\) -> None"],
+        ["kin", "proc", "Read a batch", "GetRecords per shard.", "stream/argus_stream/bus.py", "class ShardReader"],
+        ["proc", "api", "Score each payment", "HTTP POST /v1/fraud/score; the stream never imports scoring code.", "stream/argus_stream/processor.py", "def score_event\\("],
+        ["api", "proc", "Fail-open if needed", "API down or late: ALLOW under ₹10,000, otherwise REVIEW.", "stream/argus_stream/processor.py", "def fail_open\\("],
+        ["proc", "dec", "Publish decisions", "Then store and advance the checkpoint; if publishing fails the checkpoint does not move.", "stream/argus_stream/processor.py", "def handle\\(self, events"],
+        ["proc", "sns", "Alert on BLOCK", "Every BLOCK to the SNS actions topic, at most one message per second.", "stream/argus_stream/processor.py", "def _notify\\(self"],
+        ["proc", "cw", "Metrics", "Counters, lag and API latency every 60 s; the AWS alarms watch these.", "stream/argus_stream/processor.py", "class Metrics"]
+      ]
+    },
+    {
+      "id": "aws", "title": "Shipping to AWS and putting a model live", "trigger": "git push main · ops.py deploy · ops.py serve <run>",
+      "actors": [["gh", "GitHub Actions"], ["ops", "ops.py"], ["aws", "ECR · S3 · Terraform"], ["reg", "registrar Lambda"], ["gpu", "GPU host"]],
+      "steps": [
+        ["gh", "ops", "Push to main", "deploy.yml runs every test, then ops.py deploy.", ".github/workflows/deploy.yml", "ops.py deploy --tag"],
+        ["ops", "aws", "Images and code", "Four images to ECR; the code tarball to S3 (the GPU host builds the API from it).", "deploy/ops.py", "def upload_code\\(c"],
+        ["ops", "aws", "terraform apply", "The whole stack, then wait until the services are stable.", "deploy/ops.py", "def deploy\\(c"],
+        ["aws", "reg", "A model bundle lands", "When bundle.json reaches handover/<run>/, the registrar Lambda starts.", "deploy/terraform/lambda/registrar.py", "def handler\\(event, _context\\)"],
+        ["reg", "aws", "Verify, copy, register", "Every sha256 checked, copied to models/<run>/, registered in MLflow. Any mismatch: nothing copied.", "deploy/terraform/lambda/registrar.py", "def register\\(run"],
+        ["ops", "ops", "Only a candidate", "ops.py serve refuses test, unverified and rejected runs.", "deploy/ops.py", "def run_refusal\\("],
+        ["ops", "gpu", "Put it live", "SSM active-run parameter, then the GPU host refreshes through SSM Run Command.", "deploy/ops.py", "def serve\\(c"],
+        ["gpu", "gpu", "Refresh", "Syncs the run from S3 and starts scoring, Redis and vLLM. A timer runs this every 5 min.", "deploy/terraform/templates/gpu_refresh.sh.tftpl", "apply_run\\(\\) \\{"]
+      ]
+    },
+    {
+      "id": "button", "title": "A UI button running a command", "trigger": "Operations page (local UI)",
+      "actors": [["page", "OperationsPage.tsx"], ["plat", "platform"], ["queue", "actions folder"], ["agent", "agent.py"], ["cmd", "the command"]],
+      "steps": [
+        ["page", "plat", "Click Run", "POST /api/v1/ops/actions with the action and its parameters.", "frontend/src/features/ops/OperationsPage.tsx", "\"/ops/actions\""],
+        ["plat", "plat", "Approval if production", "Actions marked production need two named people.", "platform/app/features/ops/service.py", "async def submit\\(self"],
+        ["plat", "queue", "Queue it", "Validated against deploy/ops_actions.json, written as <id>.json with status queued.", "platform/app/infra/ops_queue.py", "def submit\\(self, action"],
+        ["agent", "queue", "The agent picks it up", "Heartbeat for the UI; the oldest queued action.", "deploy/agent.py", "def serve_forever\\(self\\)"],
+        ["agent", "cmd", "Run without a shell", "Re-validated, argv for this OS, output to <id>.log; cancel and timeout kill the process tree.", "deploy/agent.py", "def execute\\(self, f"],
+        ["cmd", "page", "Live log", "The page polls the log while it runs.", "frontend/src/features/ops/OperationsPage.tsx", "/log\\?offset="]
+      ]
+    },
+    {
+      "id": "rehearsal", "title": "The local AWS rehearsal (Floci)", "trigger": ".\\argus.ps1 aws-local up",
+      "actors": [["you", "rehearse.py"], ["floci", "Floci emulator"], ["tf", "Terraform"], ["stream", "stream task"], ["checks", "inside.py"]],
+      "steps": [
+        ["you", "floci", "Start the emulator", "floci/floci on 127.0.0.1:4566, with its web console on :4500.", "deploy/local/rehearse.py", "def start_emulator\\("],
+        ["you", "tf", "Apply the real Terraform", "The same deploy/terraform, with every endpoint pointed at Floci; a second plan must change nothing.", "deploy/local/rehearse.py", "def apply_stack\\(\\)"],
+        ["tf", "floci", "The stack exists", "VPC, Kinesis, Lambdas, alarms, secrets… inside the emulator.", "deploy/local/floci_override.tf", "endpoints"],
+        ["you", "stream", "Run the stream", "The stream task as ECS would run it, against the emulator.", "deploy/local/rehearse.py", "def run_stream\\(\\)"],
+        ["you", "stream", "Traffic", "Real payments, a blocklisted device and an attack wave.", "deploy/local/rehearse.py", "def traffic\\("],
+        ["checks", "floci", "Verify", "About twenty checks: alarms, Lambdas, Kinesis, SNS alert, CloudWatch metrics, IAM.", "deploy/local/inside.py", "def verify\\(\\) -> int"],
+        ["you", "tf", "Destroy and clean up", "terraform destroy, check nothing is left, then remove containers, networks and volumes.", "deploy/local/rehearse.py", "def destroy\\(\\) -> int"]
+      ]
+    }
+  ]
+}
