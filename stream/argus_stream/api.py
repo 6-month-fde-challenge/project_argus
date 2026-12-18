@@ -71,7 +71,9 @@ def pipeline() -> dict:
     return {**p.state, "uptime_s": round(time.time() - p.state["started"]),
             "scoring": {"url": c.url, "status": c.status, "model_version": c.model_version, "active_run": c.active_run,
                         "scored": c.scored, "errors": c.errors, "breaker_open": time.monotonic() < c.open_until,
-                        "shadow_run": c.shadow_run, "shadow_status": c.shadow_status},
+                        "shadow_run": c.shadow_run, "shadow_status": c.shadow_status, "shadow_skipped": c.shadow_skipped,
+                        "outcomes_sent": c.outcomes_sent, "outcomes_failed": c.outcomes_failed,
+                        "setup": c.setup, "active_run_status": c.active_run_status},
             "producer": t.status() if t else {"running": False}}
 
 

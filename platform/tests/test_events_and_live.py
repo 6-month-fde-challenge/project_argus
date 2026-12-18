@@ -95,20 +95,20 @@ def test_fold_failed_stage_and_rerun_resets_only_its_stages():
 def test_live_cache_is_incremental_and_detects_replacement(tree):
     repo = RunRepository(tree["outputs"])
     cache = LiveStateCache(repo)
-    assert cache.get("demo_run")["status"] == "succeeded"
-    path = repo.events_path("demo_run")
+    assert cache.get("sample_run")["status"] == "succeeded"
+    path = repo.events_path("sample_run")
     write_events(path, [ev("run_start", stages=["x"])])  # file replaced by a shorter one: start over
-    st = cache.get("demo_run")
+    st = cache.get("sample_run")
     assert st["status"] == "running" and st["live"] is True
 
 
 def test_silent_running_run_becomes_interrupted(tree):
     repo = RunRepository(tree["outputs"])
-    path = repo.events_path("demo_run")
+    path = repo.events_path("sample_run")
     write_events(path, [ev("run_start", stages=["x"]), ev("stage_start", "x")])
     old = time.time() - 3600
     os.utime(path, (old, old))
-    st = LiveStateCache(repo).get("demo_run")
+    st = LiveStateCache(repo).get("sample_run")
     assert st["status"] == "interrupted" and st["live"] is False
 
 

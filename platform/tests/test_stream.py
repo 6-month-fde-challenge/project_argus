@@ -19,7 +19,7 @@ def test_stream_inputs_are_validated_before_any_call(client):
     assert client.post("/api/v1/stream/inject", json={"n": 0}).status_code == 400
     assert client.get("/api/v1/stream/summary?minutes=0").status_code == 400
     assert client.post("/api/v1/stream/shadow", json={"run": "../../etc"}).status_code == 400
-    assert client.post("/api/v1/stream/shadow", json={"run": "argus_demo_hybrid"}).status_code == 502  # valid, stream down
+    assert client.post("/api/v1/stream/shadow", json={"run": "argus_prod_a100"}).status_code == 502  # valid, stream down
 
 
 def test_ports_and_origins_come_from_the_environment(monkeypatch):
@@ -32,28 +32,66 @@ def test_ports_and_origins_come_from_the_environment(monkeypatch):
     assert s.mlflow_public_url == "http://localhost:5001"
 
 
-def test_branch_is_what_the_run_did_not_only_what_the_gate_measured(client, tree):
+def test_branch_and_status_follow_the_one_rule(client, tree):
+    """branch: what the run did (LLM when its scorer trained); run_status: argus_ft/run_status.py (same as the API)."""
     import json
-    for name, (mode, stages) in {
-        "forced_llm": ("llm", {"gate": {"status": "ok", "decision": "HYBRID", "branch": "HYBRID", "mode": "hybrid",  # reused
-                                        "uplift": -0.05}, "sft_scorer": {"status": "ok"}}),
-        "hybrid": ("auto", {"gate": {"status": "ok", "decision": "HYBRID", "branch": "HYBRID", "uplift": -0.05}}),
-        "reuses_llm": ("auto", {"gate": {"status": "ok", "decision": "LLM", "uplift": 0.04},
-                                "sft_scorer": {"status": "ok", "reused_from": "x"}}),
-        "auto_on_forced_gate": ("auto", {"gate": {"status": "ok", "decision": "HYBRID", "mode": "llm", "uplift": -0.05},
-                                         "sft_scorer": {"status": "ok"}}),
-    }.items():
-        (tree["outputs"] / name).mkdir()
-        (tree["outputs"] / name / "report.json").write_text(json.dumps({"config": {"gate": {"mode": mode}}, "stages": stages}))
-    gates = {r["name"]: r["gate"] for r in client.get("/api/v1/runs").json() if r["name"] != "demo_run"}
-    assert gates["forced_llm"]["decision"] == "HYBRID" and gates["forced_llm"]["branch"] == "LLM"
-    assert gates["hybrid"]["branch"] == "HYBRID" and gates["reuses_llm"]["branch"] == "LLM"
-    # "forced" comes from the run's own config, not from the (reused) gate entry
-    assert gates["forced_llm"]["forced"] and gates["forced_llm"]["mode"] == "llm"
-    assert not gates["hybrid"]["forced"] and not gates["reuses_llm"]["forced"]
-    # an auto run that reuses a forced gate decision (and so serves a branch the gate never measured) is a demo too
-    assert gates["auto_on_forced_gate"]["forced"] and "reused" in gates["auto_on_forced_gate"]["forced_reason"]
-    assert gates["hybrid"]["forced_reason"] is None
+    go = {"status": "ok", "verdict": "GO"}
+    runs = {
+        # name: (config, stages, gate/decision.json, serves the LLM scorer)
+        "candidate": ({}, {"gate": {"status": "ok", "decision": "HYBRID", "branch": "HYBRID"}, "acceptance": go},
+                      {"decision": "HYBRID"}, False),
+        "rejected": ({}, {"gate": {"status": "ok", "decision": "LLM", "branch": "LLM"}, "sft_scorer": {"status": "ok"},
+                          "acceptance": {**go, "verdict": "NO-GO", "failing": ["OBJ-03"]}}, {"decision": "LLM"}, True),
+        "smoke": ({"test_run": True}, {"gate": {"status": "ok", "decision": "HYBRID", "branch": "LLM", "test_run": True},
+                                       "sft_scorer": {"status": "ok"}, "acceptance": go},
+                  {"decision": "HYBRID", "test_run": True}, True),
+        "half": ({}, {"gate": {"status": "ok", "decision": "HYBRID", "branch": "HYBRID"}}, {"decision": "HYBRID"}, False),
+        "mismatch": ({}, {"gate": {"status": "ok", "decision": "HYBRID", "branch": "HYBRID"}, "acceptance": go},
+                     {"decision": "HYBRID"}, True),
+    }
+    for name, (config, stages, decision, llm) in runs.items():
+        d = tree["outputs"] / name
+        (d / "gate").mkdir(parents=True)
+        (d / "gate" / "decision.json").write_text(json.dumps(decision))
+        (d / "report.json").write_text(json.dumps({"config": config, "stages": stages}))
+        if llm:
+            (d / "scorer_student" / "fp8").mkdir(parents=True)
+    got = {r["name"]: r for r in client.get("/api/v1/runs").json() if r["name"] in runs}
+    assert {n: r["run_status"] for n, r in got.items()} == {
+        "candidate": "candidate", "rejected": "rejected", "smoke": "test", "half": "unverified", "mismatch": "unverified"}
+    assert got["candidate"]["run_status_reason"] is None and "acceptance" in got["half"]["run_status_reason"]
+    assert got["smoke"]["gate"]["branch"] == "LLM" and got["smoke"]["gate"]["decision"] == "HYBRID"
+    assert got["smoke"]["gate"]["test_run"] is True and got["candidate"]["gate"]["test_run"] is False
+
+
+def test_the_platform_copy_of_the_status_rule_is_identical_to_trainings():
+    """platform/app/infra/run_status.py is a copy of training/argus_ft/run_status.py (the platform image does not
+    contain the training code): they must never drift."""
+    from pathlib import Path
+    here = Path(__file__).resolve().parents[1] / "app" / "infra" / "run_status.py"
+    for training in (Path(__file__).resolve().parents[2] / "training" / "argus_ft" / "run_status.py",
+                     Path("/training/argus_ft/run_status.py")):  # CI checkout | argus.ps1 test mount
+        if training.exists():
+            assert here.read_text(encoding="utf-8") == training.read_text(encoding="utf-8")
+            return
+    import pytest
+    pytest.skip("training/argus_ft is not available to compare with")
+
+
+def test_the_platform_ladder_is_the_training_ladder():
+    """DEFAULT_LADDER lists the training stages (argus_ft/stages/__init__.py LADDER) in the same order."""
+    import re
+    from pathlib import Path
+
+    from app.features.runs.service import DEFAULT_LADDER
+    for training in (Path(__file__).resolve().parents[2] / "training" / "argus_ft" / "stages" / "__init__.py",
+                     Path("/training/argus_ft/stages/__init__.py")):
+        if training.exists():
+            text = training.read_text(encoding="utf-8").split("LADDER = {", 1)[1].split("}", 1)[0]
+            assert DEFAULT_LADDER == re.findall(r'^\s*"(\w+)":', text, re.M)
+            return
+    import pytest
+    pytest.skip("training/argus_ft is not available to compare with")
 
 
 def test_services_report_the_stream(client):

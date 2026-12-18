@@ -24,8 +24,8 @@ def run(ctx) -> dict:
     ids, teacher_logits = ctx.load_preds("teacher_distill_train")
     assert list(ids) == [r["transaction_id"] for r in rows], "teacher logits do not match the distillation rows"
 
-    model = train_scorer(ctx, "scorer_student", student_base, tok, rows, c, lora={**cfg.lora, **c.lora},
-                         teacher_logits=teacher_logits, alpha=c.alpha, temperature=c.temperature)
+    model, checkpoints = train_scorer(ctx, "scorer_student", student_base, tok, rows, c, lora={**cfg.lora, **c.lora},
+                                      teacher_logits=teacher_logits, alpha=c.alpha, temperature=c.temperature)
     adapter = ctx.path("scorer_student", "adapter")
     save_adapter(model, tok, adapter)
     del model
@@ -42,4 +42,5 @@ def run(ctx) -> dict:
     return {
         "student": student_base, "train_rows": len(rows), "alpha_hard": c.alpha, "temperature": c.temperature,
         "validation": scorer_metrics(val_logits, np.array([D.head_targets(r) for r in val])),
+        "checkpoints": checkpoints,
     }

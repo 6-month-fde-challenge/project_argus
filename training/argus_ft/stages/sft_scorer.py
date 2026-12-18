@@ -18,7 +18,7 @@ from .common import train_scorer
 def run(ctx) -> dict:
     c, cfg, tok = ctx.cfg.sft_scorer, ctx.cfg, ctx.tokenizer
     rows = ctx.fitted(ctx.scorer_train_rows("sft_scorer"))
-    model = train_scorer(ctx, "scorer_teacher", ctx.teacher_base, tok, rows, c, method=c.method)
+    model, checkpoints = train_scorer(ctx, "scorer_teacher", ctx.teacher_base, tok, rows, c, method=c.method)
     save_adapter(model, tok, ctx.path("scorer_teacher", "adapter"))
 
     def score(rows_: list[dict], label: str) -> np.ndarray:
@@ -36,4 +36,5 @@ def run(ctx) -> dict:
         "base": ctx.teacher_base, "method": c.method,
         "train_rows": len(rows), "train_fraud": sum(r["fraud_label"] for r in rows),
         "validation": scorer_metrics(val_logits, np.array([D.head_targets(r) for r in val])),
+        "checkpoints": checkpoints,
     }

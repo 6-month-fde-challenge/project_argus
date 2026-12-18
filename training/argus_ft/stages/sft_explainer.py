@@ -15,7 +15,7 @@ from .. import data as D
 from ..grounding import ExplanationGuard
 from ..metrics import explanation_metrics
 from ..modeling import add_lora, free_gpu, generate, load_model, quant_for, save_adapter
-from .common import training_args
+from .common import BestCheckpointCallback, best_checkpoint, train_keeping_best, training_args
 
 CHAT_OVERHEAD = 96  # system prompt + chat-template tokens around the transaction prompt
 
@@ -25,31 +25,35 @@ def explainer_max_length(cfg) -> int:
 
 
 def train_explainer(ctx, stage: str, base: str, tok, rows: list[dict], c, answer_key: str = "target"):
-    """LoRA SFT of a chat model on (prompt, JSON answer) rows; returns the trained model."""
-    ds = D.build_explainer_dataset(ctx.fitted(rows, tok), tok, explainer_max_length(ctx.cfg), answer_key)
+    """LoRA SFT of a chat model on (prompt, JSON answer) rows -> (model, checkpoint summary or None).
+    checkpoints.eval_fraction of the rows is held out to pick the best checkpoint (stages/common.py)."""
+    train_rows, eval_rows = ctx.checkpoint_split(rows, salt=1)
+    build = lambda rs: D.build_explainer_dataset(ctx.fitted(rs, tok), tok, explainer_max_length(ctx.cfg), answer_key)  # noqa: E731
+    ds, eval_ds = build(train_rows), (build(eval_rows) if eval_rows else None)
     model = load_model(base, "causal", quant_for(c.method))
     model = add_lora(model, "causal", c.method, {**ctx.cfg.lora, **c.get("lora", {})}, c.gradient_checkpointing)
+    best = best_checkpoint(ctx, len(eval_rows)) if eval_ds is not None else None
     trainer = Trainer(
-        model=model, args=training_args(ctx, stage, c, causal=True), train_dataset=ds,
-        data_collator=DataCollatorForSeq2Seq(tok, label_pad_token_id=-100, pad_to_multiple_of=8),
-        callbacks=[ctx.events.trainer_callback()],
+        model=model, args=training_args(ctx, stage, c, causal=True, evaluate=best is not None), train_dataset=ds,
+        eval_dataset=eval_ds, data_collator=DataCollatorForSeq2Seq(tok, label_pad_token_id=-100, pad_to_multiple_of=8),
+        callbacks=[ctx.events.trainer_callback()] + ([BestCheckpointCallback(best)] if best else []),
     )
-    trainer.train()
+    summary = train_keeping_best(trainer, best)
     del trainer
     free_gpu()
-    return model
+    return model, summary
 
 
 def explainer_eval_rows(ctx, tok=None) -> list[dict]:
     """The held-out gold cases (latest transactions) every explainer variant is judged on."""
     c = ctx.cfg.sft_explainer
-    _, val_rows = D.load_gold(ctx.cfg.data_dir, c.val_rows)
+    _, val_rows = ctx.gold()
     return ctx.fitted(val_rows[: c.eval_rows], tok)
 
 
 def score_explanations(ctx, rows: list[dict], gens: list[str]) -> tuple[dict, list[dict]]:
     """Raw model quality (JSON validity, reason codes) plus what the guardrail did (TR-LLM-07)."""
-    train_rows, _ = D.load_gold(ctx.cfg.data_dir, ctx.cfg.sft_explainer.val_rows)
+    train_rows, _ = ctx.gold()
     guard = ExplanationGuard(train_rows)
     # fallback codes: the gold codes stand in for the scorer's reason-code heads used in production
     guarded = [guard.guard(g, r["prompt"], r["target"]["reason_codes"]) for r, g in zip(rows, gens)]
@@ -76,12 +80,13 @@ def evaluate_explainer(ctx, model, tok=None) -> tuple[dict, list[dict]]:
 
 def run(ctx) -> dict:
     c, tok = ctx.cfg.sft_explainer, ctx.tokenizer
-    train_rows, _ = D.load_gold(ctx.cfg.data_dir, c.val_rows)
+    train_rows, _ = ctx.gold()
     train_rows = random.Random(ctx.cfg.seed).sample(train_rows, min(c.max_rows, len(train_rows)))
 
-    model = train_explainer(ctx, "explainer_sft", ctx.teacher_base, tok, train_rows, c)
+    model, checkpoints = train_explainer(ctx, "explainer_sft", ctx.teacher_base, tok, train_rows, c)
     save_adapter(model, tok, ctx.path("explainer", "sft_adapter"))
 
     metrics, samples = evaluate_explainer(ctx, model)
     ctx.save_json("explainer/sft_samples.json", samples)
-    return {"base": ctx.teacher_base, "method": c.method, "train_rows": len(train_rows), "validation": metrics}
+    return {"base": ctx.teacher_base, "method": c.method, "train_rows": len(train_rows), "validation": metrics,
+            "checkpoints": checkpoints}

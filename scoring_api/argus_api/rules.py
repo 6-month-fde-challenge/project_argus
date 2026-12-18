@@ -94,8 +94,8 @@ class RulesEngine:
     # ------------------------------------------------------------ admin (LLD 4.4)
 
     def set_thresholds(self, thresholds: dict, mcc: str | None, requested_by: str, approved_by: str, reason: str) -> dict:
-        # Two-person rule on normalised names ("Alice " and "alice" are one person). With a shared admin token this is
-        # an audit control, not authentication: production puts each name behind SSO + MFA (NFR-09).
+        # Two-person rule on normalised names ("Test-Approver " and "test-approver" are one person). With a shared
+        # admin token this is an audit control, not authentication: production puts each name behind SSO + MFA (NFR-09).
         requested, approved = person(requested_by), person(approved_by)
         if not requested or not approved:
             raise ValueError("requested_by and approved_by are required")

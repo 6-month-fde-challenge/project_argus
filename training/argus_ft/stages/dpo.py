@@ -7,6 +7,9 @@ plus `rpo_alpha` x the length-normalised NLL of the chosen answer (the "RPO" ter
 it, easy preference pairs drive the DPO loss to 0 and the policy drifts away from well-formed answers.
 Memory: sequences are left-padded so every answer ends at the last position, and the model computes vocabulary
 logits only for the answer span (`logits_to_keep`) instead of the whole prompt.
+Best checkpoint: checkpoints.eval_fraction of the training pairs is held out; their DPO loss is measured every
+checkpoints.eval_steps optimiser steps and at the end, the best adapter weights are kept and training stops early
+after checkpoints.patience evaluations without improvement (stages/common.py).
 Keep-the-best: the DPO explainer replaces the SFT explainer only if it is at least as good on the held-out gold
 cases (guard acceptance, then reason-code F1). The kept one is merged into explainer/merged - the stage-6b teacher.
 """
@@ -21,6 +24,7 @@ import torch.nn.functional as F
 
 from .. import data as D
 from ..modeling import DTYPE, GC_KWARGS, free_gpu, load_with_adapter, merge_adapter, quant_for, save_adapter
+from .common import BestCheckpoint, best_checkpoint
 from .sft_explainer import evaluate_explainer, explainer_max_length
 
 
@@ -64,38 +68,77 @@ def _pair_logps(model, pairs, pad_id, bs) -> tuple[torch.Tensor, torch.Tensor, t
     return torch.cat(chosen), torch.cat(rejected), torch.cat(chosen_len)
 
 
-def train_dpo(model, pairs, ref_c, ref_r, c, pad_id: int, seed: int, events=None) -> list[float]:
-    """Plain PyTorch loop: only the LoRA weights are trainable; returns the per-batch losses."""
+def dpo_loss(model, pairs, ref_c, ref_r, c, pad_id: int) -> torch.Tensor:
+    """DPO + RPO loss of a batch of encoded pairs against their reference log-probs."""
+    pol_c, pol_r, n_c = _pair_logps(model, pairs, pad_id, c.batch_size)
+    margin = (pol_c - ref_c) - (pol_r - ref_r)
+    nll_chosen = -(pol_c / n_c.clamp(min=1)).mean()  # keeps the policy on well-formed, grounded answers
+    return -F.logsigmoid(c.beta * margin).mean() + c.rpo_alpha * nll_chosen
+
+
+@torch.no_grad()
+def heldout_loss(model, pairs, ref_c, ref_r, c, pad_id: int) -> float:
+    """Mean DPO loss over the checkpoint-evaluation pairs (pair-weighted)."""
+    was_training = model.training
+    model.eval()
+    total = 0.0
+    for i in range(0, len(pairs), c.batch_size):
+        chunk = pairs[i : i + c.batch_size]
+        total += dpo_loss(model, chunk, ref_c[i : i + len(chunk)], ref_r[i : i + len(chunk)], c, pad_id).item() * len(chunk)
+    if was_training:
+        model.train()
+    return total / max(len(pairs), 1)
+
+
+def train_dpo(model, pairs, ref_c, ref_r, c, pad_id: int, seed: int, events=None,
+              best: BestCheckpoint | None = None, eval_set=None) -> tuple[list[float], dict | None]:
+    """Plain PyTorch loop: only the LoRA weights are trainable. `eval_set` = (pairs, ref_c, ref_r) held out for the
+    best-checkpoint rule. Returns the per-batch losses and the checkpoint summary (None without an eval set)."""
     params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=c.lr)
     model.train()
     losses = []
+    opt_steps, stop = 0, False
+
+    def optimiser_step() -> bool:
+        nonlocal opt_steps
+        torch.nn.utils.clip_grad_norm_(params, 1.0)
+        opt.step()
+        opt.zero_grad()
+        opt_steps += 1
+        if best is not None and eval_set and opt_steps % best.eval_steps == 0:
+            return best.update(model, opt_steps, heldout_loss(model, *eval_set, c, pad_id))
+        return False
+
     for epoch in range(c.epochs):
+        if stop:
+            break
         order = np.random.default_rng(seed + epoch).permutation(len(pairs))
         for step, i in enumerate(range(0, len(order), c.batch_size), 1):
             idx = torch.as_tensor(order[i : i + c.batch_size], device=ref_c.device)
-            pol_c, pol_r, n_c = _pair_logps(model, [pairs[j] for j in idx.tolist()], pad_id, c.batch_size)
-            margin = (pol_c - ref_c[idx]) - (pol_r - ref_r[idx])
-            nll_chosen = -(pol_c / n_c.clamp(min=1)).mean()  # keeps the policy on well-formed, grounded answers
-            loss = -F.logsigmoid(c.beta * margin).mean() + c.rpo_alpha * nll_chosen
+            loss = dpo_loss(model, [pairs[j] for j in idx.tolist()], ref_c[idx], ref_r[idx], c, pad_id)
             (loss / c.grad_accum).backward()
             losses.append(loss.item())
             if step % c.grad_accum == 0:
-                torch.nn.utils.clip_grad_norm_(params, 1.0)
-                opt.step()
-                opt.zero_grad()
+                stop = optimiser_step()
                 if events:
                     events.emit("train_step", step=step // c.grad_accum,
                                 max_steps=len(order) // (c.batch_size * c.grad_accum), epoch=epoch + i / len(order),
                                 loss=float(np.mean(losses[-c.grad_accum:])), learning_rate=c.lr)
             if step % 20 == 0:
                 print(f"dpo step {step}: loss {np.mean(losses[-20:]):.4f}")
-        if len(order) and step % c.grad_accum:  # the epoch's last, partial accumulation: apply it now, never carry it over
-            torch.nn.utils.clip_grad_norm_(params, 1.0)
-            opt.step()
-            opt.zero_grad()
+            if stop:
+                break
+        if len(order) and not stop and step % c.grad_accum:  # the epoch's last, partial accumulation: apply it now
+            stop = optimiser_step()
+    opt.zero_grad()  # an early stop can leave a partial accumulation: never applied
+    summary = None
+    if best is not None and eval_set:
+        if not (best.evaluations and best.evaluations[-1][0] == opt_steps):
+            best.update(model, opt_steps, heldout_loss(model, *eval_set, c, pad_id))
+        summary = best.finish(model, opt_steps)
     model.eval()
-    return losses
+    return losses, summary
 
 
 @torch.no_grad()
@@ -112,9 +155,11 @@ def _quality(metrics: dict) -> tuple[float, float]:
 def run(ctx) -> dict:
     c, tok = ctx.cfg.dpo, ctx.tokenizer
     pad, bs = tok.pad_token_id, c.batch_size
-    train_pairs, eval_pairs = D.load_dpo(ctx.cfg.data_dir, c.eval_pairs)
+    train_pairs, eval_pairs = ctx.dpo_pairs()
     train_pairs = random.Random(ctx.cfg.seed).sample(train_pairs, min(c.max_pairs, len(train_pairs)))
+    train_pairs, ckpt_pairs = ctx.checkpoint_split(train_pairs, salt=2)  # held out to pick the best checkpoint
     train_enc, eval_enc = _encode_pairs(ctx, train_pairs), _encode_pairs(ctx, eval_pairs)
+    ckpt_enc = _encode_pairs(ctx, ckpt_pairs) if ckpt_pairs else []
 
     # policy = SFT explainer with its adapter trainable; reference = the same model before any DPO step
     model = load_with_adapter(ctx.teacher_base, str(ctx.run_dir / "explainer" / "sft_adapter"), "causal",
@@ -125,8 +170,10 @@ def run(ctx) -> dict:
 
     ref_c, ref_r = frozen_logps(model, train_enc, pad, bs)
     ev_ref_c, ev_ref_r = frozen_logps(model, eval_enc, pad, bs)
+    eval_set = (ckpt_enc, *frozen_logps(model, ckpt_enc, pad, bs)) if ckpt_enc else None
 
-    losses = train_dpo(model, train_enc, ref_c, ref_r, c, pad, ctx.cfg.seed, ctx.events)
+    losses, checkpoints = train_dpo(model, train_enc, ref_c, ref_r, c, pad, ctx.cfg.seed, ctx.events,
+                                    best=best_checkpoint(ctx, len(ckpt_enc)) if eval_set else None, eval_set=eval_set)
     free_gpu()  # optimizer state is gone once train_dpo returns
     save_adapter(model, tok, ctx.path("explainer", "dpo_adapter"))
 
@@ -156,4 +203,5 @@ def run(ctx) -> dict:
         "heldout_prefers_chosen_after": round(float((ev_c > ev_r).float().mean()), 4),
         "heldout_reward_accuracy": round(float((((ev_c - ev_ref_c) - (ev_r - ev_ref_r)) > 0).float().mean()), 4),
         "validation": metrics,
+        "checkpoints": checkpoints,
     }

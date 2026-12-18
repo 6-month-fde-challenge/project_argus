@@ -1,332 +1,328 @@
-# ARGUS deployment: GPU VM (Hyperstack) + AWS (ap-south-1)
+# ARGUS deployment: Hyperstack trains, AWS (ap-south-1) serves
 
-The main [README](../README.md) runs everything on one machine with Docker. This folder takes the same solution to
-real infrastructure:
+The main [README](../README.md) runs everything on one machine with Docker ([SETUP.md](../SETUP.md)). This folder
+takes the same solution to real infrastructure (Plan D):
 
-- **a GPU VM** (Hyperstack, or any Ubuntu host with an NVIDIA GPU) trains the ladder and serves the Fraud Model API;
-- **AWS ap-south-1** runs the real-time path around it: Amazon Kinesis → stream scorer → decision → action, with an
-  S3 audit archive, SNS alerts and CloudWatch monitoring;
-- **GitHub Actions** tests every push and deploys `main` to AWS without stored AWS keys.
+- **Hyperstack** (an A100 VM, created and deleted through the Hyperstack API) **only trains**. A finished run's bundle
+  goes to an S3 hand-over prefix, and a laptop copy is kept.
+- **AWS ap-south-1** runs everything else: the admin console behind a Cognito login, the Fraud Model API on a GPU host,
+  MLflow, the real-time stream (Kinesis → scorer → decision → action), the audit archive, monitoring and scheduled
+  retraining.
+- **GitHub Actions** tests every push and deploys `main` without stored AWS keys.
+- **`terraform destroy` removes everything**, including what other stacks keep "persistent": models, the audit
+  archive, the database, secrets and registries. The laptop copy of each run lets you bring a model back without
+  retraining.
 
 ```
- GPU VM (deploy/hyperstack)                           AWS ap-south-1 (deploy/terraform, own VPC 10.50.0.0/16)
- ┌───────────────────────────────────────┐            ┌──────────────────────────────────────────────────────────┐
- │ training jobs (argus_ft ladder)       │            │ Kinesis  argus-prod-transactions ──► stream scorer (ECS  │
- │ Fraud Model API :8080  (public,       │◄── HTTP ───┤          Fargate, /live API behind an ALB)               │
- │   bearer token) + vLLM explainer      │  + token   │            │ decision + action                          │
- │ UI :3000, platform :8090, MLflow :5000│            │ Kinesis  argus-prod-decisions ──► Firehose ──► S3 audit  │
- │   (127.0.0.1 only: SSH tunnel)        │── HTTP ───►│ SNS: BLOCK actions, alarms · CloudWatch dashboard + alarms│
- └───────────────────────────────────────┘  Live     └──────────────────────────────────────────────────────────┘
-          ▲ the platform proxies the AWS stream to the UI's Live stream page
- GitHub ── push to main ──► ci.yml (all tests, Terraform, shellcheck) ──► deploy.yml (OIDC role) ──► ops.py deploy
+ Hyperstack (deploy/hyperstack)          AWS ap-south-1 (deploy/terraform, own VPC)
+ ┌──────────────────────────────┐        ┌──────────────────────────────────────────────────────────────────────┐
+ │ A100 VM, training only       │ upload │ S3 models/handover/<run>/ ──► registrar Lambda (sha256 check) ──►      │
+ │ hs.py: create → setup →      │──only──►   models/<run>/ + MLflow registry (RDS PostgreSQL) + SNS e-mail      │
+ │ train → upload → download →  │  key   │                                                                       │
+ │ delete (billing stops)       │        │ ALB (HTTPS) + Cognito (MFA) ──► console (Fargate: frontend + platform) │
+ └──────────────▲───────────────┘        │                             ├─► /mlflow (Fargate) · /live (stream)    │
+     laptop copy │ training/outputs/<run>│ GPU host g6.xlarge (L4): Fraud Model API :8080, vLLM scorer + explainer│
+                 │                       │   redis; images built on the host from the code in S3; models from S3  │
+ retrain Lambda ─┘ (monthly / quarterly, │ Kinesis transactions ─► stream (Fargate) ─► decisions ─► Firehose ─► S3 │
+  off by default; reaper every 30 min)   │   audit (Object Lock) · SNS actions · CloudWatch alarms + dashboard    │
+                                         └──────────────────────────────────────────────────────────────────────┘
 ```
 
-### Contents
-
-[1. What runs where](#1-what-runs-where) · [2. Isolation](#2-isolation-what-this-touches-in-the-aws-account) ·
-[3. Configuration checklist](#3-configuration-checklist) · [4. Runbook](#4-runbook-in-this-order) ·
-[5. Script reference](#5-script-reference) · [6. Data, audit and monitoring](#6-data-audit-and-monitoring) ·
-[7. Security](#7-security) · [8. Cost](#8-cost) · [9. Troubleshooting](#9-troubleshooting)
+| Part | Sections |
+|---|---|
+| Understand it | [1. What runs where](#1-what-runs-where) · [2. Cost](#2-cost) · [3. Isolation and security](#3-isolation-and-security) |
+| Do it | [4. Settings](#4-settings) · [5. Runbook](#5-runbook) · [6. Script reference](#6-script-reference) |
+| Reference | [7. Monitoring](#7-monitoring-and-alarms) · [8. Rehearse locally](#8-rehearse-the-aws-stack-locally-no-account) · [9. What is not verified yet](#9-first-real-deployment-what-only-aws-and-hyperstack-can-confirm) · [10. Troubleshooting](#10-troubleshooting) |
 
 ---
 
 ## 1. What runs where
 
-| Where | What | Why there |
+| Where | What | Notes |
 |---|---|---|
-| GPU VM | the whole Docker stack of the main README: training jobs, MLflow, Fraud Model API, vLLM explainer, UI, platform | training and serving need the GPU; CRD: models self-hosted |
-| AWS Fargate | `stream/` (image `argus-<env>/stream`): Kinesis producer (off until started), scorer, analytics API under `/live` | the online event path of CRD 11 / LLD 3.3 in VKPayments' AWS account |
-| AWS managed | Kinesis Data Streams, Kinesis Firehose, S3, SNS, CloudWatch, ECR, SSM | no servers to patch |
-| GitHub | `.github/workflows/ci.yml`, `deploy.yml`, `destroy.yml` | every push tested, `main` deployed |
+| Hyperstack VM (n3-A100x1) | `training` image: the argus_ft ladder for `PROFILE=prod` (configs/prod_a100.yaml) or `smoke` (the test profile) | created per run, deleted after it (`pipeline` always deletes unless `KEEP_VM=1`; it keeps the VM, loudly, only if the run would otherwise be lost) |
+| AWS EC2 g6.xlarge (NVIDIA L4 24 GB), public subnet, no inbound from the internet | Docker Compose: `scoring` (Fraud Model API), `vllm-scorer` (the run's FP8 scorer), `explainer` (AWQ), `redis` | Deep Learning AMI; builds `argus-training` / `argus-scoring` from the code tarball in S3; syncs `s3://…-models/models/` every 5 min; daily drift job (`argus_api.drift --publish`) |
+| AWS Fargate | `console` (frontend nginx + platform + an S3 sync sidecar), `mlflow`, `stream` | console and MLflow on Fargate Spot; the stream on-demand |
+| AWS managed | ALB + ACM, Cognito, RDS PostgreSQL 17 (db.t4g.micro), Kinesis ×2, Firehose, S3 ×4, KMS, Secrets Manager, SSM, ECR ×4, Lambda ×3, EventBridge Scheduler, SNS, CloudWatch | everything in Terraform state, everything destroyed by `down` |
+| Laptop | `training/outputs/<run>` copies of every trained run; `deploy/ops.py`, `deploy/hyperstack/hs.py` | the only place a model survives a full destroy |
 
-**One decision path.** The stream calls the same `POST /v1/fraud/score` as everyone else, so it always scores with
-whatever run is active on the Fraud Model API (switch it on the Scoring page; the stream needs no restart). Each CRD
-10.4 decision becomes an action on the decisions stream:
+**Model flow.** Train on Hyperstack → `upload.sh` sends the bundle with an upload-only key (files first, `bundle.json`
+last) → the registrar Lambda checks every sha256, copies the run to `models/<run>/`, registers it in MLflow (model
+`argus-fraud`, tags `run` and `status`) and e-mails you → you review it in the console and activate it (or
+`python deploy/ops.py serve <run>`) → the GPU host serves it. Test runs (smoke) and rejected runs are refused.
 
-| Decision | Risk level | Action |
+**Decisions.** The stream calls `POST /v1/fraud/score` on the GPU host. ALLOW → `APPROVE` (or `APPROVE_STEP_UP` at
+MEDIUM risk), REVIEW → `HOLD_FOR_REVIEW`, BLOCK → `BLOCK_AND_ALERT` (also to SNS `argus-<env>-fraud-actions`). API down:
+the CRD fail-open rule (approve below ₹10,000, otherwise hold; `FAIL_OPEN`). Token rejected: hold everything
+(`AUTH_ERROR`).
+
+## 2. Cost
+
+ap-south-1 on-demand list prices, rounded, December 2026: check the
+[AWS pricing calculator](https://calculator.aws/) before you rely on them. Data transfer, request charges and the free
+tier are left out (all small at test traffic).
+
+| Item | Size | ≈ USD / hour while up |
 |---|---|---|
-| ALLOW | LOW | `APPROVE` |
-| ALLOW | MEDIUM | `APPROVE_STEP_UP` (step-up OTP where the merchant supports it) |
-| REVIEW | HIGH | `HOLD_FOR_REVIEW` |
-| BLOCK | CRITICAL | `BLOCK_AND_ALERT` (also published to SNS `argus-<env>-fraud-actions`) |
-| API unavailable | – | CRD fail-open rule (FR-API-01): approve below ₹10,000, otherwise `HOLD_FOR_REVIEW`; `decision_source: FAIL_OPEN` |
-| API rejects the token (401) | – | a misconfiguration, never an approval: `HOLD_FOR_REVIEW` for every amount; `decision_source: AUTH_ERROR`, `scoring-auth` alarm |
+| GPU host | g6.xlarge on-demand (`gpu_spot = true`: ~60% less, may be interrupted) | 1.00 |
+| GPU host disk | 150 GB gp3 | 0.02 |
+| Fargate | stream 0.5 vCPU / 1 GB on-demand; console + MLflow 0.5 vCPU / 1 GB each on Spot | 0.05 |
+| Load balancer | ALB + ~1 LCU | 0.03 |
+| RDS | db.t4g.micro + 20 GB gp3 | 0.03 |
+| Kinesis | 2 provisioned shards | 0.04 |
+| Public IPv4 addresses | ALB (2), tasks (3), GPU host (1) | 0.03 |
+| VPC interface endpoint | SNS, 1 AZ (only with `nat_mode = none`: the registrar Lambda needs it) | 0.01 |
+| Secrets Manager, KMS, alarms, logs, Lambda, Firehose, S3 | | < 0.02 |
+| **Total** | GPU host on | **≈ 1.2 / h** (≈ $29 / day) |
+| | `gpu_host_enabled = false` (console, MLflow, stream only) | ≈ 0.2 / h |
+| Hyperstack training | n3-A100x1, only while a run trains (prod on the dataset kit ≈ 6–8 h, an estimate until the first run's `report.json`; smoke ≈ 0.5–1 h) | ≈ 1.35–1.6 / h |
 
-## 2. Isolation: what this touches in the AWS account
+**Cheapest choices made here (and how to change them):**
 
-| Guarantee | How |
-|---|---|
-| Own network | new VPC `10.50.0.0/16` with its own subnets, internet gateway, ALB and security groups; no peering |
-| Own names | every resource is named `argus-<env>-*` (cluster, ALB, ECR `argus-<env>/*`, IAM roles, log groups, SSM `/argus-<env>/*`, Kinesis, Firehose, buckets) |
-| Own tags | every resource carries `Project=argus`, `ManagedBy=terraform` |
-| Own state | Terraform state in its own bucket `argus-tfstate-<account>-<region>`; `down` can only remove what is in that state |
-| Checked first | `ops.py check` (read-only) verifies that no existing resource uses these names, that a VPC slot is free (default quota 5 per region), that the Fraud Model API answers **and accepts the token**; `up` refuses to start if it fails |
-| Clean teardown | `ops.py down` destroys exactly this stack (images, buckets and the audit archive included); `ops.py audit` lists anything still tagged `Project=argus` |
+| Choice | Default | Alternative |
+|---|---|---|
+| NAT | `nat_mode = none`: tasks and the GPU host sit in public subnets with a public IP; their security groups accept nothing from the internet. S3 via a free gateway endpoint | `instance` (a t4g.nano NAT, ≈ $0.005 / h) or `gateway` (managed NAT, ≈ $0.06 / h + data): private subnets |
+| Scoring images | built ON the GPU host from a 1–2 MB code tarball | pushing the 13 GB scoring image from a laptop is what this avoids |
+| Certificate | self-signed (the browser warns once) when `domain_name` / `certificate_arn` are empty | your domain + ACM certificate |
+| Audit lock | GOVERNANCE, 1 day (destroyable) | `audit_lock_mode = "COMPLIANCE"`, `audit_lock_days = 1827` (5 years) for production: then **nobody**, root included, can delete the audit bucket before the retention ends |
 
-Account-wide items (IAM is global): the role `argus-github-deploy`, and the GitHub OIDC provider
-`token.actions.githubusercontent.com`, created only if the account has none and removed by `down --all` only if this
-project created it. The deploy role can be assumed only by this repository's `main` branch or `production`
-environment, and may manage IAM only for names starting with `argus-`.
+**After `python deploy/ops.py down --all`: nothing is left and nothing bills.** KMS keys sit in "pending deletion"
+for 7 days (the AWS minimum; free in that state). Only a COMPLIANCE-mode audit lock would keep its objects.
 
-## 3. Configuration checklist
+## 3. Isolation and security
 
-| # | Setting | Where it comes from | Goes into |
-|---|---|---|---|
-| 1 | `SUPABASE_URL`, `SUPABASE_KEY` | the Supabase project with the `argus-data` bucket | `.env` on the **VM** (and your PC) |
-| 2 | `HF_TOKEN` | Hugging Face account that accepted the Llama 3.2 and Gemma 2 licences | `.env` on the VM, `PROFILE=prod` only |
-| 3 | `ARGUS_SCORING_TOKEN`, `ARGUS_SCORING_ADMIN_TOKEN`, `ARGUS_STREAM_CONTROL_KEY` | generated once by `setup_vm.sh` | `.env` on the VM (never in git) |
-| 4 | `TF_VAR_scoring_host`, `TF_VAR_scoring_token` | the VM: `training/outputs/_deploy/aws.env`, written by `pipeline.sh` | `.env` on your PC |
-| 5 | AWS credentials | `aws configure` (admin rights for the first `up`) | your PC, once |
-| 6 | GitHub CLI login | `gh auth login` | your PC, once |
-| 7 | *(optional)* `TF_VAR_alert_email`, `AWS_REGION`, `TF_VAR_allowed_cidrs` | you | `.env` on your PC |
+- Every name starts with `<project>-<environment>` (default `argus-prod`), every resource is tagged
+  `Project=<project>`, and the stack has its own VPC. `ops.py check` refuses to deploy over names it does not own;
+  `ops.py audit` lists anything still tagged.
+- Only `allowed_cidrs` (default: your public IP) reaches the load balancer. The GPU host, the tasks and RDS accept
+  traffic only from the security groups that need them (stream/console → GPU host 8080, console → 8000, ALB → tasks,
+  MLflow → RDS 5432, registrar Lambda → MLflow).
+- Login: Cognito user pool (admin-created users only, TOTP MFA required, groups `analyst`, `approver`, `support`,
+  `mlops`). The ALB authenticates every request (`authenticate-cognito`, 8 h session) before the console, `/mlflow`
+  or `/live` see it; the platform verifies the ALB's signed headers and reads the groups.
+- Secrets: Secrets Manager (KMS), never in an image, a log, Terraform variables or GitHub.
+  `<name>/app` (generated): scoring tokens, stream control key, MLflow DB password, Redis password.
+  `<name>/training` (from your `.env` via `ops.py secrets`): Supabase, HF token, Hyperstack key, hand-over key,
+  SSH public key.
+- Hyperstack gets an **upload-only** key: `PutObject` under `handover/` and nothing else (no read, no list outside
+  it, no delete). Scheduled training VMs never get the Hyperstack API key; their `.env` comes from a presigned URL
+  valid for 6 hours and is deleted when the VM is reaped.
+- S3: all buckets private, TLS-only, encrypted (the model bucket with the stack's KMS key), the model bucket
+  versioned and access-logged (every model download is recorded).
+- CI: GitHub OIDC role, usable only by the `production` environment, which deploys from `main` only.
 
-Terraform creates the rest: the Kinesis streams, Firehose, buckets, the stream control key in SSM, and (through
-`ops.py up`) the GitHub variables and secrets for CI/CD.
+## 4. Settings
 
-**Tools on your PC:** Python 3.10+, Git, Docker Desktop, AWS CLI v2, Terraform ≥ 1.10, GitHub CLI.
+Everything comes from the git-ignored `.env` at the repository root (or the environment). Only AWS credentials and,
+for Hyperstack, its API key are required.
 
----
+| Setting | Used by | Default / note |
+|---|---|---|
+| AWS credentials | ops.py | `aws configure` / `aws login` / SSO; an admin-like identity for the first `up` |
+| `AWS_REGION`, `PROJECT`, `ENVIRONMENT` | ops.py | `ap-south-1`, `argus`, `prod` |
+| `TF_VAR_allowed_cidrs` | Terraform | `["<your IP>/32"]` (found automatically) |
+| `TF_VAR_alert_email` | Terraform | alarms, registrations, the weekly report (confirm the SNS mail) |
+| `TF_VAR_gpu_host_enabled` | Terraform | `true`; `false` = no GPU cost (every payment fail-open) |
+| `TF_VAR_gpu_spot` | Terraform | `false` |
+| `TF_VAR_nat_mode` | Terraform | `none` (see [Cost](#2-cost)) |
+| `TF_VAR_domain_name`, `TF_VAR_certificate_arn` | Terraform | empty: self-signed certificate on the ALB name |
+| `TF_VAR_retrain_enabled` | Terraform | `false`; `true` = monthly refresh + quarterly retrain on Hyperstack |
+| `TF_VAR_audit_lock_mode`, `TF_VAR_audit_lock_days` | Terraform | `GOVERNANCE`, `1` |
+| `HYPERSTACK_API_KEY` | hs.py, retrain Lambda | Hyperstack console → API keys |
+| `HYPERSTACK_SSH_KEY` | hs.py | `~/.ssh/id_ed25519` (create one with `ssh-keygen -t ed25519`) |
+| `HYPERSTACK_REGION`, `HYPERSTACK_FLAVOR`, `HYPERSTACK_IMAGE` | hs.py | `CANADA-1`, `n3-A100x1`, `Ubuntu Server 22.04 LTS R550 CUDA 12.4 with Docker` (`hs.py list --images` shows the names) |
+| `SUPABASE_URL`, `SUPABASE_KEY`, `HF_TOKEN` | training VM | the dataset; `HF_TOKEN` is optional (every model is ungated; a token raises download limits) |
+| `ARGUS_MODEL_BUCKET`, `ARGUS_HANDOVER_KEY_ID`, `ARGUS_HANDOVER_KEY_SECRET` | training VM | written by `python deploy/ops.py handover-env --write` after `up` |
 
-## 4. Runbook (in this order)
+## 5. Runbook
 
-### Step 1: the GPU VM
+Commands from the repository root. Windows PowerShell: `python`; Linux / macOS: `python3`.
 
-1. In the Hyperstack console create (or restore) a VM: one NVIDIA GPU (an A100 80GB for `PROFILE=prod`; ≥ 16 GB for
-   the demo profile), an **Ubuntu image "… CUDA … with Docker"** (Docker and the driver preinstalled; `setup_vm.sh`
-   installs whatever is missing), your SSH key and a public IP.
-   **Disk:** ≥ 60 GB free for Docker images (Docker's data-root, normally on the root disk) and ≥ 40 GB for the
-   repository (data, model cache, runs). Do **not** clone into `/ephemeral`: Hyperstack wipes the ephemeral disk on
-   hibernate, and `setup_vm.sh` refuses it. If the root disk is too small, pick a large-root-disk flavour or attach a
-   persistent volume.
-2. Firewall: inbound **TCP 22 and 8080** only. The UI, platform and MLflow listen on 127.0.0.1 and are reached through
-   an SSH tunnel; 8080 is the token-protected Fraud Model API (AWS Fargate has no fixed IP to allow-list).
-3. Note the public IP. It can change after a hibernate / restore (Step 7).
-
-### Step 2: train and serve on the VM (one command, unattended)
-
-From your PC (Git Bash), pushing this repository:
-```bash
-export HS_HOST=<VM_IP> HS_KEY=~/.ssh/<key>
-bash deploy/hyperstack/remote.sh push               # code + configs (+ .env the first time)
-bash deploy/hyperstack/remote.sh pipeline demo      # or: prod | smoke
-bash deploy/hyperstack/remote.sh logs pipeline      # wait for "PIPELINE DONE" (Ctrl-C only stops following)
-```
-Or on the VM itself:
-```bash
-git clone <this repo> argus_solution && cd argus_solution    # or remote.sh push
-cp -n .env.example .env && nano .env                         # first time: SUPABASE_URL, SUPABASE_KEY (+ HF_TOKEN)
-bash deploy/hyperstack/pipeline.sh                           # PROFILE=prod / smoke to change; runs in tmux
-tail -f training/outputs/_logs/pipeline.log
-```
-
-`pipeline.sh` runs six steps by itself:
-
-1. **Setup:** Docker, the NVIDIA Container Toolkit, `.env` secrets, all images, the data from Supabase and every model
-   of the profile (gated access checked first, so paid GPU time never waits on a download or a licence).
-2. **Health check** (`check.sh`).
-3. **Train** the profile's runs with the normal ladder (`argus_ft.pipeline`, so they appear live in the UI):
-   `demo` → `demo_hybrid` then `demo_llm_scorer`; `prod` → `prod_a100`; `smoke` → `smoke`.
-4. **Reports:** `report.md` per run and `comparison.md`, including the holdout acceptance verdict (stage 9).
-5. **Serve** the result: Fraud Model API on :8080 + vLLM explainer + UI, all restarting by themselves.
-6. **Exercise it:** the CRD / LLD scenarios (`argus_api.demo`) and a 30-second load test (`argus_api.loadtest`),
-   then write `training/outputs/_deploy/aws.env` for your PC.
-
-| Variant | Command |
-|---|---|
-| demo profile (default) | `bash deploy/hyperstack/pipeline.sh` |
-| production profile, one A100 80GB | `PROFILE=prod bash deploy/hyperstack/pipeline.sh` |
-| quick health run of every stage | `PROFILE=smoke bash deploy/hyperstack/pipeline.sh` |
-| VM restarted, models already trained | `SKIP_TRAIN=1 bash deploy/hyperstack/pipeline.sh` |
-| serve another run | `SERVE_RUN=<run> SKIP_TRAIN=1 bash deploy/hyperstack/pipeline.sh` |
-| health of GPU, data, images, runs, services | `bash deploy/hyperstack/check.sh` (`--full` adds CUDA, model access, test suites) |
-
-**Open the UI** from your PC: `bash deploy/hyperstack/remote.sh tunnel`, then http://localhost:3000.
-
-### Step 3: your PC (repository root)
+**Step 1: deploy AWS (≈ 25 min; the GPU host then builds its images in the background, ≈ 15–25 min).**
 
 ```bash
-# Git Bash (not PowerShell: Windows PowerShell's >> writes UTF-16, which docker compose cannot read)
-bash deploy/hyperstack/remote.sh awsenv >> .env   # or paste the 2 lines of the VM's training/outputs/_deploy/aws.env
-python deploy/ops.py check                        # read-only; must end with "ready to deploy"
+python deploy/ops.py check                 # read-only: tools, identity, quotas (G/VT vCPUs for g6.xlarge), name clashes
+python deploy/ops.py up                    # bootstrap (state bucket, CI role) -> images -> code + data -> terraform apply
+python deploy/ops.py user add you@example.com mlops approver    # e-mailed temporary password; MFA set at first sign-in
+python deploy/ops.py handover-env --write  # the upload-only key into .env (for Hyperstack)
 ```
-A key written twice in `.env` takes its last value (as in docker compose), so appending a new value is enough.
 
-### Step 4: deploy to AWS (one command)
+The first `up` prints the console URL. A new AWS account has a G/VT vCPU quota of 0: `check` says so; request 4
+(Service Quotas → EC2 → *Running On-Demand G and VT instances*) a day ahead.
 
-```powershell
-python deploy/ops.py up          # or: .\argus.ps1 aws up
-```
-It runs (about 15–20 minutes the first time):
-
-1. **check:** tools, AWS identity, the Fraud Model API and its token, isolation in ap-south-1;
-2. **bootstrap:** state bucket, GitHub OIDC deploy role, GitHub variables and the `SCORING_TOKEN` secret;
-3. **ECR + buckets**, then **build and push** the stream image;
-4. **dataset:** the labelled holdout (`parquet/transactions/holdout`) to the data bucket, for replay;
-5. **terraform apply:** VPC, ALB, Kinesis ×2, Firehose → S3 audit, ECS Fargate, CloudWatch alarms + dashboard, SNS;
-6. **wait** until the service is stable, then **print the URLs**.
-
-### Step 5: use it
-
-1. `python deploy/ops.py platform-env` prints `ARGUS_STREAM_URL` and `ARGUS_STREAM_CONTROL_KEY`. Append them to the
-   VM's `.env` (where the platform runs) and restart the platform: `docker compose up -d platform`.
-2. UI → **Live stream** → **Start traffic** (rate in transactions per second). **Inject attack wave** sends one fraud
-   ring's burst (account takeover, card testing, mule account, impossible travel).
-3. Watch the pipeline strip (producer → Kinesis → Fraud Model API → action → decisions stream), live recall and
-   precision at BLOCK against the producer's ground truth, API p99, the decision mix and the live feed.
-4. **Shadow a candidate (MLOPS-06):** on the same page pick another trained run under *Shadow run*. Every transaction
-   is then also scored by it (`POST /v1/fraud/shadow/{run}`), never deciding, and the card compares it with the live
-   model: agreement, recall, precision at BLOCK. The platform first has the Fraud Model API load the run as its shadow
-   (admin token), so loading never happens on the scoring path. Promote it afterwards on Scoring → Deployments.
-5. AWS console: CloudWatch dashboard `argus-prod` (decisions, API latency p50/p95/p99 against the 250 ms line, Kinesis
-   lag, Firehose deliveries, errors), alarms to SNS `argus-prod-alerts`, and the archive in `s3://argus-prod-audit-*/decisions/`.
-6. **Stop traffic** when done. The stream is idle (no records, no scoring) until started again.
-
-### Step 6: change code → automatic deployment
-
-`git push` to `main` runs `deploy.yml`: every test suite (platform, stream, training logic + scoring contract on CPU,
-frontend), `terraform fmt` / `validate` for both stacks, shellcheck and the compose file, then OIDC → `ops.py deploy
---tag <sha>`: image build + push, `terraform apply`, Fargate rollout with automatic rollback on failure.
-
-| Workflow | Trigger | Does |
-|---|---|---|
-| `ci.yml` | every PR / push | all tests + Terraform + shellcheck + compose |
-| `deploy.yml` | push to `main`, or *Run workflow* | ci → OIDC role → `python deploy/ops.py deploy` (skipped until `up` ran once) |
-| `destroy.yml` | manual, type `argus-prod` | `python deploy/ops.py down -y` |
-
-The GPU VM is not redeployed by CI (it holds training state): after a push, `remote.sh push` then `serve.sh <run>`.
-
-### Step 7: the VM restarted and its IP changed
+**Step 2: train on Hyperstack (unattended; the VM is deleted at the end).**
 
 ```bash
-# VM
-cd argus_solution && SKIP_TRAIN=1 bash deploy/hyperstack/pipeline.sh
-```
-```powershell
-# PC: put the new IP in .env (TF_VAR_scoring_host), then
-python deploy/ops.py deploy      # updates SCORING_URL and the allow-list, and (with gh logged in) the GitHub variables
-                                 # SCORING_HOST / ALLOWED_CIDRS / TF_VARS + the token secret, so CI deploys the same
+PROFILE=smoke bash deploy/hyperstack/pipeline.sh      # first: the test profile proves the whole path (~30 min)
+PROFILE=prod  bash deploy/hyperstack/pipeline.sh      # the production run (A100, 10-20 h)
+# Windows: python deploy/hyperstack/hs.py pipeline --profile prod
 ```
 
-### Step 8: shut down (stops all costs)
+It creates the VM (SSH open to your IP only), copies the code and the training settings, runs `setup_vm.sh` and
+`train.sh`, uploads the bundle to the hand-over, downloads the laptop copy to `training/outputs/<run>` (checked
+against `bundle.json`) and deletes the VM. Every step also exists alone (`vm.sh`, `bundle.sh`,
+[section 6](#6-script-reference)) and in the UI (Operations → Hyperstack).
 
-```powershell
-python deploy/ops.py down        # type argus-prod; removes only this project's AWS resources (Kinesis, S3 audit included)
-python deploy/ops.py audit       # confirms nothing tagged Project=argus is left
-python deploy/ops.py down --all  # also the state bucket + the GitHub deploy role
+**Step 3: activate the run.** The registrar e-mails you when the run is registered. Review it in the console (Runs),
+then activate it there (Scoring → Deployments; a second signed-in user approves it on the Approvals page), or:
+
+```bash
+python deploy/ops.py serve argus_prod_a100   # refuses anything but a candidate; waits for /v1/health
 ```
-On the VM: `bash deploy/hyperstack/serve.sh stop`, `tmux kill-server`, then **hibernate the VM** (it bills hourly).
 
----
+Only a `candidate` (measured and GO on the holdout) is accepted. Both ways record the run in the SSM parameter
+`active_run_parameter`, which the GPU host reads every 5 minutes and after every restart:
 
-## 5. Script reference
-
-### GPU VM: `deploy/hyperstack/`
-
-| Script | Runs on | Does |
+| The GPU host... | Console activation | `ops.py serve` |
 |---|---|---|
-| `setup_vm.sh` | VM | Docker + NVIDIA Container Toolkit, `.env` secrets and bindings, all images, data, model weights (`PROFILE=demo\|prod\|smoke`) |
-| `check.sh [--full]` | VM | host, `.env`, data, images, runs (with holdout verdicts), services; `--full`: CUDA in the training image, gated-model access, test suites |
-| `train.sh <profile> [args]` | VM | one ladder run in tmux `train` (stops serving first); args go to `argus_ft.pipeline` (`--stages`, `--set`) |
-| `serve.sh [run\|stop]` | VM | UI + platform + MLflow + Fraud Model API + vLLM for a run (newest servable by default); waits until healthy |
-| `pipeline.sh` | VM | everything above, unattended in tmux `pipeline`, then `aws.env` |
-| `remote.sh <cmd>` | your PC | `push`, `setup`, `pipeline`, `train`, `logs`, `status`, `tunnel`, `pull`, `awsenv`, `ssh` over SSH |
+| already has the run loaded | the API switches at once (200); the SSM parameter records it, so a restart keeps it | sets the parameter, runs `refresh.sh models`, waits for health |
+| does not have it yet | the platform checks the run's synced report (not a candidate → 409), sets the parameter and runs `/opt/argus/bin/refresh.sh models` through SSM: **202 "installing"** | the same |
 
-Logs: `training/outputs/_logs/{pipeline,train}.log`. Every training run also writes `events.jsonl`, so the UI follows
-CLI runs live.
+While the host installs a new run (download, `bundle.json` check, service restart) it has no live scorer for a few
+minutes, and the stream decides by the fail-open rule. If the API refuses the run after the restart, `ops.py serve`
+resets the parameter to `none`.
 
-### AWS: `deploy/ops.py` (also `.\argus.ps1 aws <command>`)
+**Step 4: use it.** Console → Live stream → *Start traffic*. `ops.py status` prints the CloudWatch dashboard link.
+
+**Step 5: destroy everything.**
+
+```bash
+python deploy/ops.py down --all            # deletes a running training VM, empties the locked audit bucket,
+                                           # terraform destroy, then the bootstrap stack; prints what is left (nothing)
+```
+
+**Bring a model back after a destroy, without retraining:** `ops.py up`, then
+`bash deploy/hyperstack/bundle.sh handover <run>` (or `python deploy/hyperstack/hs.py handover <run>`): the laptop
+copy goes through the same registrar.
+
+**Scheduled retraining** (`TF_VAR_retrain_enabled=true`, then `python deploy/ops.py secrets`): EventBridge starts the
+retrain Lambda monthly (`argus_<yyyymm>`) and quarterly (`argus_<yyyymm>_q`). It creates the VM with a cloud-init
+script that trains and uploads; the reaper (every 30 min) deletes the VM once `bundle.json` landed, once the VM
+reported a failure (`handover/<run>/FAILED`: exit code + the last 100 log lines, e-mailed with the alert), or after
+`training_max_hours` (30). These VMs accept no SSH: the `FAILED` file and the e-mail show why a run failed. One training VM at a time. By hand: `python deploy/ops.py retrain start --profile prod`.
+
+## 6. Script reference
+
+**Laptop → Hyperstack: `deploy/hyperstack/`** (stdlib Python + ssh; Windows, Linux, macOS)
 
 | Command | Does |
 |---|---|
-| `check` | read-only: tools, AWS identity, Fraud Model API health + token, allow-list, isolation |
-| `up` | `check` → `bootstrap` → `deploy` |
-| `bootstrap` | state bucket, OIDC provider (if none), deploy role, `production` environment on main only, GitHub variables + secret |
-| `deploy [--tag T]` | image build + push, holdout to S3 (once), `terraform apply`, wait for the service |
-| `dataset [--dir D]` | re-copy the holdout and restart the service |
-| `status` | outputs, ECS service state, stream state |
-| `platform-env` | `ARGUS_STREAM_URL` + `ARGUS_STREAM_CONTROL_KEY` for the platform |
-| `down [--all] [-y]` | `terraform destroy` (+ bootstrap with `--all`), then `audit` |
-| `audit` | resources still tagged `Project=argus` |
+| `hs.py pipeline --profile prod\|smoke [--keep-vm] [--run-name R] [--replace]` | the whole run (create → push → setup → train → upload → download → delete); refuses a local run of the same name unless `--replace` |
+| `hs.py create --profile P` / `status` / `list [--images]` / `delete [-y]` | the VM (state in `training/outputs/_deploy/hyperstack_vm.json`) |
+| `hs.py push` / `setup --profile P` / `check [--full]` | code + training settings to the VM / `setup_vm.sh` / `check.sh` on it |
+| `hs.py train --profile P [--wait] [--no-upload] [--run-name R]` / `logs` | start training in tmux / follow it |
+| `hs.py upload R` / `download R [--replace]` / `handover R` / `ssh` | VM → S3 hand-over / VM → laptop (checked, never mixed with a local run) / laptop → S3 hand-over / a shell |
+| `pipeline.sh`, `vm.sh <cmd>`, `bundle.sh download\|upload\|handover R` | the same, as bash wrappers (`PROFILE`, `KEEP_VM`, `RUN_NAME`, `REPLACE`) |
 
-### Terraform: `deploy/terraform/` (main stack) and `deploy/terraform/bootstrap/`
+**On the training VM:** `setup_vm.sh` (Docker + NVIDIA toolkit, `.env`, trainer image, data + model prefetch),
+`train.sh` (tmux `train`; `UPLOAD_ONLY=1 bash train.sh <run>` uploads an existing run), `upload.sh <run>`,
+`live_upload.sh <run> [--loop]` (the run's progress every minute -> `handover/<run>/live/`, which the AWS console
+shows live; started by `train.sh` when the hand-over is set), `report_failure.sh <run> <code>` (a failed run -> `handover/<run>/FAILED`; called by `train.sh` and the retrain
+Lambda's cloud-init), `handover_cli.sh` (the upload-only key's AWS CLI, shared), `check.sh [--full]`,
+`bundle.py <run dir> [--verify]`.
 
-| File | Resources |
+**Laptop / CI → AWS: `deploy/ops.py`**
+
+| Command | Does |
 |---|---|
-| `network.tf` | VPC, 2 public subnets, internet gateway, ALB (HTTP, optional HTTPS with `certificate_arn`), security groups |
-| `kinesis.tf` | `argus-<env>-transactions`, `argus-<env>-decisions` (KMS, 24 h) |
-| `storage.tf` | data bucket (holdout), audit bucket (versioned, Glacier after 90 days, kept `audit_retention_days`), Firehose decisions → audit |
-| `ecs.tf` | ECR, SSM secrets (scoring token, control key), IAM (least privilege), ECS cluster + Fargate service (circuit breaker) |
-| `monitoring.tf` | log groups, SNS alerts + actions, alarms, dashboard |
-| `variables.tf` / `outputs.tf` | every knob (defaults documented) / URLs and names `ops.py` prints |
+| `check` · `up` · `bootstrap` · `deploy [--tag T]` | preflight · everything · state bucket + CI role · images + code + data + apply |
+| `images [names]` · `code` · `dataset` | build + push stream/platform/frontend/mlflow · code tarball → S3 (the GPU host rebuilds) · holdout + serving data → S3 |
+| `secrets` · `handover-env [--write]` | `.env` → `<name>/training` · the hand-over lines |
+| `serve <run>` · `register <run>` · `retrain start\|status\|stop` | activate a run · re-run the registrar · Hyperstack training through the Lambda |
+| `user add <email> <groups…>` · `user list` | console logins |
+| `status` · `down [--all] [-y]` · `audit` | URLs, services, GPU host, active run, alarms · destroy · leftovers |
 
-## 6. Data, audit and monitoring
+**Linux Docker host (no AWS, a workstation running the compose stack):** `deploy/compose/serve.sh <run>|stop` (start
+the stack and serve a run / stop serving), `apply.sh <services>` (recreate services after a `.env` change),
+`check.sh [--full]` (health check: runs `deploy/check.py`). Windows: `argus.ps1 serve`, `apply`, `check`, `status`.
 
-| Where | What | Kept |
-|---|---|---|
-| Kinesis `argus-<env>-transactions` | CRD 10.2 requests with the producer's ground truth | 24 h |
-| Kinesis `argus-<env>-decisions` | every decision + its action, model version, decision source, API latency | 24 h |
-| S3 `argus-<env>-audit-<account>/decisions/year=/month=/day=/` | the decisions stream, gzip JSON lines (Firehose) | `audit_retention_days` (5 years, NFR-11) |
-| S3 `argus-<env>-data-<account>/holdout/` | the labelled holdout the producer replays | until `down` |
-| SQLite in the task | analytics for the Live stream page | rebuilt from the decisions stream after a restart |
-| SSM `/argus-<env>/*` | scoring token, control key (SecureString) | injected into the task, never in an image |
+**Terraform: `deploy/terraform/`** network · alb (ALB, certificate, Cognito) · ecs (ECR, SSM, IAM, ECS services) ·
+gpu (+ `templates/`) · rds · storage (S3, KMS, hand-over key) · secrets · kinesis (+ Firehose) · lambda (+ `lambda/`) ·
+monitoring · outputs. `bootstrap/`: state bucket + GitHub OIDC role.
 
-**Alarms** (to SNS `argus-<env>-alerts`; set `TF_VAR_alert_email` to receive them):
+**Terraform outputs used by tools:** `console_url`, `model_bucket`, `handover_key_id`, `handover_key_secret`
+(sensitive), `gpu_instance_id`, `active_run_parameter`, `code_parameter`, `retrain_function`, `registrar_function`,
+`cognito_user_pool_id`, `cognito_client_id`, `cognito_domain`, `training_secret_arn`, `cluster`, `services`.
+
+## 7. Monitoring and alarms
+
+Namespace `Argus/<environment>`. Every alarm e-mails `alert_email` (SNS `argus-<env>-alerts`).
 
 | Alarm | Fires when |
 |---|---|
-| `scoring-unreachable` | any transaction was decided by the fail-open rule (the API did not answer) |
-| `api-latency-p99` | the Fraud Model API p99, as the stream sees it, exceeds 250 ms (OBJ-10) |
-| `block-spike` | more than 60 BLOCKs in 5 minutes (attack wave, or a bad threshold change) |
-| `missed-fraud` | more than 5 labelled frauds approved in 15 minutes |
-| `kinesis-lag` | the scorer is more than 60 s behind |
-| `task-cpu` / `task-memory` / `unhealthy` | the Fargate task is saturated or fails its health check |
+| `api-latency-p99` | the Fraud Model API's p99 seen by the stream > `latency_p99_ms` (250) for 5 min (OBJ-10) |
+| `alb-5xx`, `alb-elb-5xx` | > 5 server errors in 5 min behind / from the load balancer (item 33) |
+| `scoring-unreachable` | any fail-open decision |
+| `scoring-auth` | the API rejected the stream's token |
+| `no-live-model` | the GPU host reports no loaded scorer for 15 min |
+| `drift` | `DriftPSIMax` (the largest PSI of any feature or the score) > 0.2 in the daily drift report (MLOPS-02). The report comes from `python -m argus_api.drift --publish`, run on the GPU host by `argus-drift.timer` at `drift_time` (00:30 UTC) |
+| `block-rate-anomaly` | the hourly BLOCK rate leaves the band CloudWatch learned from its history (MLOPS-04) |
+| `kinesis-lag` | the scorer is > 60 s behind |
+| `missed-fraud` | > 5 labelled frauds approved in 15 min |
+| `gpu-host-status` | EC2 status checks fail |
+| `unhealthy-*`, `cpu-*`, `memory-*` | an ECS service fails health checks / runs hot |
 
-## 7. Security
+**Weekly report (MLOPS-03):** Mondays 03:30 UTC, `s3://…-models/reports/weekly/<date>.md|.json` and by e-mail.
 
-- **Tokens.** The VM never runs with the demo tokens from git: `setup_vm.sh` generates `ARGUS_SCORING_TOKEN` /
-  `ARGUS_SCORING_ADMIN_TOKEN`, which the scoring service and the platform both read. On AWS the token lives in SSM.
-  Token checks are constant-time.
-- **Exposure.** On the VM only the token-protected Fraud Model API is public (`ARGUS_BIND=127.0.0.1` for the rest).
-  The AWS load balancer accepts only `allowed_cidrs`: by default the VM (whose platform proxies the stream) and the
-  IP of the machine that ran `ops.py`. The traffic controls also need the control key, which stays in the platform.
-- **No keys in GitHub.** CI assumes an IAM role through OIDC, trusted only for this repository's `production`
-  environment, which `bootstrap` restricts to the `main` branch (no other branch or pull request can assume it). The
-  role manages only `argus-*` IAM roles / policies, can attach no AWS-managed policy except the ECS task-execution
-  one, and can never change its own permissions.
-- **Before real data: TLS on both hops.** As built, the scoring token (Fargate → VM) and the control key (platform →
-  ALB) travel over plain HTTP. Close it with (1) `TF_VAR_certificate_arn=<ACM certificate>` for the ALB (HTTPS listener
-  + HTTP→HTTPS redirect are already in `network.tf`) and `ARGUS_STREAM_URL=https://...`; (2) a DNS name for the VM and a
-  TLS reverse proxy in front of :8080 (e.g. Caddy with Let's Encrypt), then `TF_VAR_scoring_host=<that name>` with an
-  `TF_VAR_scoring_scheme=https` (and `TF_VAR_scoring_port=443`) - or keep the VM inside a VPN / private link to the VPC.
-- **Production gap.** Plain HTTP between AWS and the VM is for this build only. Production (CRD NFR-07) is mTLS +
-  15-minute service JWTs inside VKPayments' VPC, with the Fraud Model API on EKS (README section 22), and S3 Object
-  Lock in compliance mode on the audit bucket.
+## 8. Rehearse the AWS stack locally (no account)
 
-## 8. Cost
+`python deploy/local/rehearse.py up|verify|down` (or `.\argus.ps1 aws-local up`, or the UI: Operations) applies the
+real Terraform to **Floci** (`floci/floci`, an open-source AWS emulator in Docker, the only one this project uses),
+with the local Fraud Model API instead of the GPU host (`gpu_host_enabled=false`). The repository's Terraform is not
+changed: a copy plus `deploy/local/floci_override.tf` (endpoints, local state) is applied inside a Docker volume. The
+same files then deploy to AWS unchanged (a test fails if an emulator setting ever reaches `deploy/terraform/`).
 
-| Item | Cost (approximate, if left running) |
+What it checks (PASS / FAIL each, exit 1 on any FAIL):
+
+- every resource of the stack is created, and a second `terraform plan` changes nothing (no perpetual diff);
+- Kinesis streams, Firehose to the audit bucket, the task definitions, secrets resolved as ECS injects them;
+- the stream task, started from its task definition: consumes Kinesis, reaches the Fraud Model API (serve a run
+  first: `.\argus.ps1 serve <run>`), replays the holdout from S3, publishes decisions, sends the BLOCK alert to SNS,
+  publishes its CloudWatch metrics, and its task role allows every call it makes;
+- the CloudWatch alarms and dashboard, the schedules, the S3 -> registrar trigger;
+- a Lambda really runs: the weekly report (CloudWatch -> S3 -> SNS);
+- **destroy**, as `ops.py down` does it: the Object Lock audit bucket is emptied with the GOVERNANCE bypass (one
+  decision is archived first; the lock must refuse a plain delete), then `terraform destroy`; the state must be empty
+  and no service (S3, Kinesis, Firehose, Lambda, SNS, SQS, secrets, ECS, ECR, RDS, alarms, dashboards, log groups,
+  schedules, SSM, IAM, load balancers, KMS aliases, VPCs) may list anything of the stack. `up --keep` skips it;
+  `destroy` runs it later.
+- **web console (on by default)**: Floci's console comes with the emulator (`FLOCI_UI_ENV` in `rehearse.py`: image
+  `floci/floci-ui:0.11.0` pinned, container `floci-aws-argus-aws-local-ui`, published on 127.0.0.1:4500 only, stopped
+  with the emulator). Open http://127.0.0.1:4566/_floci/ui; it starts on the first visit. `down` removes it; `clean`
+  removes its image. `up --no-ui` leaves it out. The Live stream's own Floci (`.\argus.ps1 stream`, compose service
+  `floci`) has one too: http://127.0.0.1:4567/_floci/ui, moving on to 127.0.0.1:4501; `stream stop` and `down`
+  remove it.
+
+Floci runs RDS, ECR, the Lambda functions and EC2 instances as real containers; `down` removes them with their
+volumes, the Docker networks Floci made for EC2, the emulator, the stream task and the state (it fails if anything is
+left). The "no perpetual diff" check ignores only two known Floci differences (`EMULATOR_QUIRKS` in
+`deploy/local/rehearse.py`): a security group reference returned as `<account>/sg-...`, and an anomaly-band alarm
+returned without its `ThresholdMetricId`. AWS returns both as Terraform wrote them. After destroy, Floci's RDS leaves a
+`/aws/rds/instance/<name>/error` log group that AWS does not create (the database exports no logs); the check names it
+and does not count it. Not shown on an emulator: IAM enforcement, real networking (load
+balancer, security groups), the Cognito sign-in page, Fargate capacity, the GPU host and account quotas (section 9).
+The ECS services stay at 0 tasks (their images are not pushed to the emulator).
+
+## 9. First real deployment: what only AWS and Hyperstack can confirm
+
+- [ ] Hyperstack: the flavour / image names in your region (`hs.py list --images`), VM creation, cloud-init on scheduled runs.
+- [ ] GPU host: the Deep Learning AMI boots with Docker + the NVIDIA runtime; the images build from the code tarball;
+      the vLLM FP8 scorer and AWQ explainer fit the L4 (24 GB) with the default memory shares (0.25 / 0.45).
+- [ ] Firehose writes into the Object-Lock audit bucket; `down` empties it with the governance bypass.
+- [ ] MLflow under `/mlflow` (`--static-prefix`): the UI and the REST API (registrar) both answer there.
+- [ ] ALB → Cognito sign-in with the self-signed certificate; the platform reads the groups.
+- [ ] The BLOCK-rate anomaly alarm on a metric-math expression (it needs about a day of traffic to learn).
+- [ ] The first real `ops.py down --all`: the audit bucket empties (GOVERNANCE only), `terraform destroy` completes,
+      `ops.py audit` lists nothing, the KMS key shows "pending deletion" (7 days, no cost) and no ARGUS VM is left.
+
+## 10. Troubleshooting
+
+| Symptom | Look at |
 |---|---|
-| Fargate 0.5 vCPU / 1 GB | ~$18 / month |
-| ALB | ~$18 / month |
-| Kinesis: 2 streams × 1 shard, 24 h | ~$25 / month |
-| Firehose + S3 audit | cents at demo volumes |
-| CloudWatch (logs, 8 alarms, dashboard) | a few $ / month |
-| GPU VM | billed by the hour by Hyperstack: hibernate it when idle |
-
-`ops.py down` and hibernating the VM stop everything.
-
-## 9. Troubleshooting
-
-| Symptom | Fix |
-|---|---|
-| `check`: Fraud Model API unreachable | `pipeline.sh` done? `serve.sh <run>` running? TCP 8080 open in the Hyperstack firewall? IP current (Step 7)? `curl http://<VM_IP>:8080/v1/health` |
-| `check`: the API rejects the token | `TF_VAR_scoring_token` must equal `ARGUS_SCORING_TOKEN` in the VM's `.env` (`remote.sh awsenv`) |
-| `check`: FAIL VPC quota | raise "VPCs per Region" in Service Quotas |
-| `check`: FAIL names already exist | a previous deployment lost its state: `ops.py audit`, remove the listed `argus-prod` items, or set `ENVIRONMENT=prod2` |
-| Live stream page: "stream service is not reachable" | `ARGUS_STREAM_URL` set for the platform and the platform restarted? The VM's IP in `allowed_cidrs` (re-run `ops.py deploy` after an IP change)? |
-| Every decision is `FAIL_OPEN` | the stream cannot reach the API: same fixes as the first row; the `scoring-unreachable` alarm says the same |
-| Every decision is `AUTH_ERROR` | the API rejects the stream's token: `TF_VAR_scoring_token` = the VM's `ARGUS_SCORING_TOKEN`, then `ops.py deploy` |
-| Synthetic transactions get HTTP 400 | the API runs a profile with the ±15 min window (`SCORING_CONFIG=configs/prod_a100.yaml`): `TF_VAR_transaction_time=now`, then `ops.py deploy` |
-| `setup_vm.sh`: containers cannot see the GPU | the image's driver is too old or the toolkit failed: pick a newer NVIDIA image and re-run |
-| `deploy.yml` deploy job skipped | `ops.py up` has not run yet (it sets `AWS_ROLE_ARN`) |
-| A run is `interrupted` after the VM was hibernated | `train.sh <profile> --stages <remaining>` with the same run name (`--set run_name=...`) |
+| Console 503 | `ops.py status` (ECS rollout); CloudWatch log groups `/ecs/argus-prod/*` |
+| No live model | `aws ssm start-session --target <gpu_instance_id>` → `journalctl -u argus-serving -u argus-models`; log group `/ec2/argus-prod/gpu-host` |
+| Run not registered | log group `/aws/lambda/argus-prod-registrar`; `ops.py register <run>` re-runs it (a retry skips files already copied) |
+| `serve refused` / console 409 | the run is not a candidate (test, rejected or unverified): the run page says why; train with `PROFILE=prod` |
+| Console activation says "installing" for long | `journalctl -u argus-models` on the GPU host (through SSM); the run must be under `s3://…-models/models/<run>/` (registered) |
+| Training VM still billing | `hs.py status` / `hs.py delete -y`; scheduled runs: `ops.py retrain status` / `retrain stop --vm-id ID` |
+| `down` leaves the audit bucket | a COMPLIANCE lock: it cannot be deleted before the retention ends (by design) |

@@ -97,29 +97,79 @@ def test_label_maturity_and_downsampling():
 
 
 # ------------------------------------------------------------------ profiles
-@pytest.mark.parametrize("profile", ["base", "smoke", "local_demo", "demo_hybrid", "demo_llm_scorer", "prod_a100"])
+@pytest.mark.parametrize("profile", ["base", "smoke", "prod_a100"])
 def test_every_profile_resolves_and_lists_known_stages(profile):
     from argus_ft.prefetch import profile_models
     from argus_ft.stages import LADDER
     cfg = load_config(CONFIGS / f"{profile}.yaml")
     assert set(cfg.stages) <= set(LADDER)
     assert "acceptance" in cfg.stages and cfg.stages.index("acceptance") < cfg.stages.index("registry")
+    order = cfg.stages.index
+    # features + redaction before anything trains; memorisation after the last model, before acceptance
+    assert order("data_checks") < order("features") < order("redact") < order("xgboost") < order("cpt")
+    assert order("quantize") < order("memorisation") < order("acceptance")
+    assert list(cfg.stages) == list(LADDER)  # every profile runs the whole ladder in ladder order
+    assert cfg.redact.dedup.threshold == 0.85 and cfg.memorisation.min_run == 8 and cfg.checkpoints.eval_steps > 0
     assert cfg.acceptance.targets.recall == 0.85 and cfg.label_maturity.eligible_only is False
     assert len(profile_models(cfg)) >= 3
 
 
-DEMO_PROFILES = {"demo_hybrid", "demo_llm_scorer", "smoke"}  # the ONLY profiles allowed to force the week-8 branch
+UNGATED_PILOT = ["Qwen/Qwen2.5-7B-Instruct", "mistralai/Mistral-7B-Instruct-v0.3", "Qwen/Qwen2.5-1.5B-Instruct"]
 
 
-def test_only_demo_profiles_force_the_gate_and_production_never_serves_them():
-    from argus_ft.stages.acceptance import forced_branch
-    for path in sorted(CONFIGS.glob("*.yaml")):
-        cfg = load_config(path)
-        assert forced_branch(cfg) == (path.stem in DEMO_PROFILES), \
-            f"{path.name}: gate.mode={cfg.gate.mode} - only {sorted(DEMO_PROFILES)} may force the branch"
-    for profile in ("base", "prod_a100"):
-        assert load_config(CONFIGS / f"{profile}.yaml").api.allow_forced_runs is False
-    assert load_config(CONFIGS / "local_demo.yaml").api.allow_forced_runs is True
+def test_production_pilots_three_ungated_apache_models():
+    """CRD base-model selection: >= 3 open-weight models, 1B-8B, commercial licence. All three are Apache-2.0 and ungated
+    on Hugging Face (Llama 3.2 / Gemma 2 need manual approval: README, deviations); Qwen2.5-3B is excluded (its licence
+    does not allow commercial use)."""
+    for name in ("base", "prod_a100"):
+        cfg = load_config(CONFIGS / f"{name}.yaml")
+        assert list(cfg.pilot.candidates) == UNGATED_PILOT, name
+        assert "Qwen/Qwen2.5-3B-Instruct" not in cfg.pilot.candidates
+
+
+@pytest.mark.parametrize("arch", ["Qwen2", "Mistral"])
+def test_lora_targets_exist_in_every_pilot_architecture_and_the_scorer_runs_with_eos_padding(arch):
+    """The LoRA target modules of the production profile name real layers of each pilot architecture (a wrong name
+    makes PEFT fail at load time on the GPU VM); Mistral has no pad token, so the scorer pads with EOS
+    (modeling.load_tokenizer) and must still score a right-padded batch."""
+    transformers = pytest.importorskip("transformers")
+    import torch
+    from argus_ft.modeling import add_lora
+    cfg = load_config(CONFIGS / "prod_a100.yaml")
+    eos = 2
+    conf = getattr(transformers, f"{arch}Config")(vocab_size=40, hidden_size=16, intermediate_size=32,
+                                                  num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=2,
+                                                  max_position_embeddings=64, pad_token_id=eos, eos_token_id=eos,
+                                                  num_labels=D.NUM_HEADS)
+    torch.manual_seed(0)
+    model = add_lora(getattr(transformers, f"{arch}ForSequenceClassification")(conf), "scorer", "lora", cfg.lora, False)
+    adapted = {name.rsplit(".", 2)[-2] for name, _ in model.named_modules() if name.endswith(".lora_A")}
+    assert set(cfg.lora.target_modules) <= adapted
+    batch = torch.tensor([[5, 6, 7, eos, eos], [5, 6, 7, 8, 9]])
+    out = model(input_ids=batch, attention_mask=(batch != eos).long()).logits
+    assert out.shape == (2, D.NUM_HEADS) and torch.isfinite(out).all()
+
+
+def test_only_the_smoke_profile_is_a_test_profile_and_production_uses_the_lld_values():
+    profiles = {path.stem: load_config(path) for path in sorted(CONFIGS.glob("*.yaml"))}
+    assert set(profiles) == {"base", "prod_a100", "smoke"}
+    assert {name for name, cfg in profiles.items() if cfg.get("test_run")} == {"smoke"}
+    for name in ("base", "prod_a100"):
+        cfg = profiles[name]
+        assert cfg.models.teacher == "Qwen/Qwen2.5-7B-Instruct" and cfg.models.student_scorer == "Qwen/Qwen2.5-0.5B"
+        assert cfg.max_length == 1024 and cfg.eval.max_rows is None and cfg.pilot.neg_per_pos == 20
+        assert (cfg.lora.r, cfg.lora.alpha) == (64, 128) and cfg.dpo.beta == 0.1
+        assert cfg.distill_scorer.temperature == 2.0 and cfg.quantize.calibration_samples == 512
+        assert (cfg.cpt.epochs, cfg.cpt.lr, cfg.cpt.block_size) == (2, 2.0e-5, 2048)
+        assert (cfg.api.deadline_ms, cfg.api.explain_cutoff_ms, cfg.api.time_window_minutes) == (250, 220, 15)
+        assert "max_steps" not in cfg.sft_scorer and "token" not in cfg.api  # tokens come from .env only
+    assert profiles["prod_a100"].run_name == "argus_prod_a100"
+
+
+@pytest.mark.parametrize("bad", ["gate.mode=llm", "reuse_from=x", "api.allow_forced_runs=true", "api.token=t"])
+def test_removed_settings_fail_loudly(bad):
+    with pytest.raises(ValueError, match="removed"):
+        load_config(CONFIGS / "smoke.yaml", [bad])
 
 
 def test_overrides_are_typed():
@@ -171,15 +221,16 @@ def test_comparison_shows_every_runs_holdout_verdict(tmp_path):
         "latency": {"scorer": "xgboost", "where": "x", "p50_ms": 1, "p99_ms": 2}}}}))
     text = comparison([run])
     assert "| Holdout acceptance |" in text and "| NO-GO (OBJ-03) |" in text and "`argus_x` - acceptance" in text
-    # measured vs taken, both shown; serving an LLM the gate never measured makes it a demo run
-    assert "| HYBRID | LLM (demo) | LLM (FP8 student) | LLM (AWQ student, vLLM) |" in text
+    # measured vs taken, both shown; serving an LLM the gate never measured makes the run unverified
+    assert "| unverified | HYBRID | LLM | LLM (FP8 student) | LLM (AWQ student, vLLM) |" in text
 
 
-# ------------------------------------------------------------------ measured vs forced runs (one rule everywhere)
-def _run(root, name, mode="auto", decision=None, llm=False):
+# ------------------------------------------------------------------ run status (one rule everywhere)
+def _run(root, name, decision=None, llm=False, test_run=False, acceptance=None):
     d = root / name
     d.mkdir()
-    (d / "report.json").write_text(json.dumps({"config": {"gate": {"mode": mode}}, "stages": {}}))
+    stages = {"acceptance": acceptance} if acceptance else {}
+    (d / "report.json").write_text(json.dumps({"config": {"test_run": test_run}, "stages": stages}))
     if decision:
         (d / "gate").mkdir()
         (d / "gate" / "decision.json").write_text(json.dumps(decision))
@@ -188,27 +239,46 @@ def _run(root, name, mode="auto", decision=None, llm=False):
     return d
 
 
-def test_only_a_run_whose_serving_matches_its_measured_auto_gate_is_measured(tmp_path):
-    from argus_ft.branch import check
-    auto = {"decision": "HYBRID", "mode": "auto"}
+GO = {"status": "ok", "verdict": "GO"}
+
+
+def test_only_a_measured_run_with_a_go_is_a_candidate(tmp_path):
+    from argus_ft.run_status import status
+    hybrid, llm = {"decision": "HYBRID"}, {"decision": "LLM"}
     cases = {
-        "measured_hybrid": (_run(tmp_path, "a", decision=auto), False),
-        "measured_llm": (_run(tmp_path, "b", decision={"decision": "LLM", "mode": "auto"}, llm=True), False),
-        "forced_profile": (_run(tmp_path, "c", mode="llm", decision=auto, llm=True), True),
-        "no_decision": (_run(tmp_path, "d"), True),
-        "reused_forced_decision": (_run(tmp_path, "e", decision={"decision": "HYBRID", "mode": "hybrid"}), True),
-        "stale_llm_on_hybrid": (_run(tmp_path, "f", decision=auto, llm=True), True),
-        "llm_measured_xgb_served": (_run(tmp_path, "g", decision={"decision": "LLM", "mode": "auto"}), True),
+        "measured_hybrid_go": (_run(tmp_path, "a", hybrid, acceptance=GO), "candidate"),
+        "measured_llm_go": (_run(tmp_path, "b", llm, llm=True, acceptance=GO), "candidate"),
+        "no_go": (_run(tmp_path, "c", hybrid, acceptance={**GO, "verdict": "NO-GO", "failing": ["OBJ-03"]}), "rejected"),
+        "no_acceptance": (_run(tmp_path, "d", hybrid), "unverified"),
+        "acceptance_failed": (_run(tmp_path, "e", hybrid, acceptance={"status": "failed", "error": "x"}), "unverified"),
+        "no_decision": (_run(tmp_path, "f", acceptance=GO), "unverified"),
+        "stale_llm_on_hybrid": (_run(tmp_path, "g", hybrid, llm=True, acceptance=GO), "unverified"),
+        "llm_measured_xgb_served": (_run(tmp_path, "h", llm, acceptance=GO), "unverified"),
+        "old_build_override": (_run(tmp_path, "i", {"decision": "HYBRID", "mode": "llm"}, acceptance=GO), "unverified"),
+        "test_profile": (_run(tmp_path, "j", {**hybrid, "test_run": True}, llm=True, test_run=True, acceptance=GO), "test"),
     }
     for name, (d, want) in cases.items():
-        got = check(d)
-        assert got["forced"] is want, name
-        assert (got["reason"] is None) is (not want), name
-    assert check(tmp_path / "missing")["forced"]
+        got, why = status(d)
+        assert got == want, name
+        assert (why is None) is (want == "candidate"), name
+    assert status(tmp_path / "missing")[0] == "unverified"
+
+
+def test_production_activates_candidates_only_and_a_test_setup_also_test_runs(tmp_path):
+    from argus_ft.run_status import activation_refusal, shadow_refusal
+    candidate = _run(tmp_path, "cand", {"decision": "HYBRID"}, acceptance=GO)
+    rejected = _run(tmp_path, "rej", {"decision": "HYBRID"}, acceptance={**GO, "verdict": "NO-GO"})
+    test = _run(tmp_path, "smoke", {"decision": "HYBRID", "test_run": True}, llm=True, test_run=True, acceptance=GO)
+    assert activation_refusal(candidate, test_setup=False) is None
+    assert "candidate" in activation_refusal(rejected, test_setup=False)
+    assert "test" in activation_refusal(test, test_setup=False)
+    assert activation_refusal(test, test_setup=True) is None and activation_refusal(candidate, test_setup=True) is None
+    assert shadow_refusal(rejected, test_setup=False) is None  # shadow never decides: any measured run
+    assert shadow_refusal(test, test_setup=False) and shadow_refusal(test, test_setup=True) is None
 
 
 def test_a_hybrid_gate_removes_every_stale_llm_scorer_artefact(tmp_path):
-    from argus_ft.branch import served_kind
+    from argus_ft.run_status import served_kind
     from argus_ft.runs import drop_llm_scorer
     d = tmp_path / "run"
     for rel in ("scorer_student/fp8/model.safetensors", "scorer_teacher/adapter/a.bin", "preds/teacher_val.npz",
@@ -224,15 +294,13 @@ def test_a_hybrid_gate_removes_every_stale_llm_scorer_artefact(tmp_path):
         assert (d / rel).exists()
 
 
-def test_registry_status_needs_a_measured_run_and_a_go(tmp_path):
+def test_registry_status_is_the_run_status(tmp_path):
     from argus_ft.stages.registry import registry_status
-    d = _run(tmp_path, "r", decision={"decision": "HYBRID", "mode": "auto"})
-    assert registry_status(d, "auto", {"status": "ok", "verdict": "GO"}) == ("candidate", None)
-    assert registry_status(d, "auto", {"status": "ok", "verdict": "NO-GO", "failing": ["OBJ-03"]})[0] == "rejected"
-    assert registry_status(d, "auto", None)[0] == "unverified"
-    assert registry_status(d, "auto", {"status": "failed", "error": "boom"})[0] == "unverified"  # no KeyError
-    assert registry_status(d, "auto", {"status": "ok", "verdict": "GO", "reused_from": "x"})[0] == "unverified"
-    assert registry_status(d, "llm", {"status": "ok", "verdict": "GO"})[0] == "demo"
+    d = _run(tmp_path, "r", {"decision": "HYBRID"}, acceptance=GO)
+    report = json.loads((d / "report.json").read_text())
+    assert registry_status(d, report) == ("candidate", None)
+    assert registry_status(d, {**report, "stages": {}})[0] == "unverified"
+    assert registry_status(d, {**report, "config": {"test_run": True}})[0] == "test"
 
 
 def test_threshold_for_precision_never_splits_a_tie():

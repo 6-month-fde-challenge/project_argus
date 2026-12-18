@@ -1,11 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { motion } from "motion/react";
-import { Eye, Rocket, Square, Terminal } from "lucide-react";
+import { Eye, Rocket, Save, Square, Terminal } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { toast } from "sonner";
-import { api, errorMessage } from "@/shared/api/client";
-import { keys, useJobs, useRuns, useServices } from "@/shared/api/queries";
+import { api, showError } from "@/shared/api/client";
+import { keys, useJobs, useMe, useRuns, useServices } from "@/shared/api/queries";
 import type { Job, ProfileDetail, ProfileSummary } from "@/shared/api/types";
 import { STAGES } from "@/shared/lib/stages";
 import { cn, fmt } from "@/shared/lib/utils";
@@ -14,6 +14,7 @@ import { CodeView, JsonView } from "@/shared/ui/content";
 import { Dialog, Tabs } from "@/shared/ui/overlays";
 import { diffOverrides, getPath, GROUPS } from "./params";
 import { useCancelJob } from "@/features/runs/api";
+import { TrainingVmPanel } from "./TrainingVm";
 
 interface Preview { run_name: string; command: string[]; config: Record<string, any> }
 
@@ -22,11 +23,11 @@ function ProfileCard({ p, active, onClick }: { p: ProfileSummary; active: boolea
     <motion.button whileHover={{ y: -2 }} onClick={onClick}
       className={cn("glass w-full rounded-2xl p-4 text-left transition", active ? "ring-2 ring-brand/60" : "hover:border-white/20")}>
       <div className="flex items-center justify-between"><span className="font-semibold">{p.name}</span>
-        {p.gate_mode && p.gate_mode !== "auto" && <Badge tone={p.gate_mode === "llm" ? "brand" : "violet"}>{p.gate_mode}</Badge>}</div>
+        {p.test_run && <Badge tone="warn">test profile</Badge>}</div>
       <p className="mt-1 line-clamp-2 text-xs text-muted">{p.description}</p>
       {p.error && <p className="mt-1 line-clamp-2 text-xs text-bad">{p.error}</p>}
       <div className="mt-2 flex flex-wrap gap-1 text-[10px] text-muted">
-        <span>{p.stages.length} stages</span>{p.extends && <span>· extends {p.extends}</span>}{p.reuse_from && <span>· reuses {p.reuse_from}</span>}
+        <span>{p.stages.length} stages</span>{p.extends && <span>· extends {p.extends}</span>}
       </div>
     </motion.button>
   );
@@ -56,7 +57,37 @@ function JobQueue() {
   );
 }
 
+/** These parameter changes as a reusable profile: extends the chosen one, lists only what differs (Profiles page). */
+function SaveAsProfile({ parent, overrides, onClose, onSaved }: { parent: string; overrides: string[]; onClose: () => void; onSaved: (name: string) => void }) {
+  const [name, setName] = useState(`${parent}_custom`);
+  const [description, setDescription] = useState("");
+  const save = useMutation({
+    mutationFn: () => api.post<{ name: string }>("/profiles", { name, extends: parent, overrides, description }),
+    onSuccess: (p) => { toast.success(`Profile ${p.name} saved (training/configs/${p.name}.yaml)`); onSaved(p.name); onClose(); },
+    onError: (e) => showError(e),
+  });
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()} title="Save as profile" description={`A new training/configs/<name>.yaml that extends ${parent} with these ${overrides.length} change(s). Editable later on the Profiles page.`}>
+      <div className="space-y-3">
+        <div><Label>name</Label><Input value={name} onChange={(e) => setName(e.target.value.toLowerCase())} /></div>
+        <div><Label>description</Label><Input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="what it is for" /></div>
+        <CodeView value={overrides.join("\n")} language="text" maxHeight="200px" />
+        <div className="flex justify-end gap-2"><Button variant="ghost" onClick={onClose}>Cancel</Button>
+          <Button variant="primary" onClick={() => save.mutate()} loading={save.isPending} disabled={!/^[a-z0-9][a-z0-9_]{1,40}$/.test(name)}><Save className="h-4 w-4" /> Save</Button></div>
+      </div>
+    </Dialog>
+  );
+}
+
 export default function LaunchPage() {
+  const { data: me } = useMe();
+  if (me?.deployment === "aws")
+    return (<><PageHeader eyebrow="Operate" title="Launch a training run"
+      subtitle="Training runs on Hyperstack (one A100 VM per run); everything that serves payments stays on AWS." /><TrainingVmPanel /></>);
+  return <LocalLaunch />;
+}
+
+function LocalLaunch() {
   const [params] = useSearchParams();
   const rerun = params.get("rerun");
   const nav = useNavigate();
@@ -69,10 +100,10 @@ export default function LaunchPage() {
   const [profile, setProfile] = useState<string>("smoke");
   const [runName, setRunName] = useState("");
   const [stages, setStages] = useState<string[] | null>(null);
-  const [reuseFrom, setReuseFrom] = useState("");
   const [edits, setEdits] = useState<Record<string, string>>({});
   const [extra, setExtra] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
+  const [saveAs, setSaveAs] = useState(false);
 
   useEffect(() => {
     if (rerunRun) {
@@ -83,15 +114,15 @@ export default function LaunchPage() {
 
   const detail = useQuery({ queryKey: keys.profile(profile), queryFn: () => api.get<ProfileDetail>(`/profiles/${profile}`), enabled: !!profile });
   const resolved = detail.data?.resolved;
-  useEffect(() => { setEdits({}); setStages(null); setReuseFrom(""); }, [profile]);
+  useEffect(() => { setEdits({}); setStages(null); }, [profile]);
 
   const overrides = useMemo(() => [...diffOverrides(resolved, edits), ...extra.split("\n").map((s) => s.trim()).filter(Boolean)], [resolved, edits, extra]);
   const body = {
-    profile, run_name: runName || undefined, overrides, stages: stages ?? undefined, reuse_from: reuseFrom || undefined,
+    profile, run_name: runName || undefined, overrides, stages: stages ?? undefined,
     allow_existing: !!rerun,
   };
 
-  const previewM = useMutation({ mutationFn: () => api.post<Preview>("/jobs/preview", body), onSuccess: setPreview, onError: (e) => toast.error(errorMessage(e)) });
+  const previewM = useMutation({ mutationFn: () => api.post<Preview>("/jobs/preview", body), onSuccess: setPreview, onError: (e) => showError(e) });
   const launchM = useMutation({
     mutationFn: () => api.post<Job>("/jobs", body),
     onSuccess: (j) => {
@@ -99,7 +130,7 @@ export default function LaunchPage() {
       qc.invalidateQueries({ queryKey: keys.jobs }); qc.invalidateQueries({ queryKey: keys.runs });
       nav(`/runs/${j.run_name}`);
     },
-    onError: (e) => toast.error(errorMessage(e)),
+    onError: (e) => showError(e),
   });
 
   const planned: string[] = stages ?? resolved?.stages ?? [];
@@ -121,15 +152,11 @@ export default function LaunchPage() {
               : profiles.data?.map((p) => <ProfileCard key={p.name} p={p} active={p.name === profile} onClick={() => setProfile(p.name)} />)}
           </div>
           <Card>
-            <CardHeader title="Run" subtitle="Name, reuse and stages" />
+            <CardHeader title="Run" subtitle="Name and stages" />
             <CardBody className="space-y-4">
               <div className="grid gap-4 md:grid-cols-2">
                 <div><Label>run name</Label><Input value={runName} onChange={(e) => setRunName(e.target.value.toLowerCase())} placeholder={resolved?.run_name ?? "run name"} /></div>
-                <div><Label>reuse artefacts from (optional)</Label>
-                  <NativeSelect value={reuseFrom} onChange={(e) => setReuseFrom(e.target.value)}>
-                    <option value="">{resolved?.reuse_from ? `profile default: ${resolved.reuse_from}` : "— none —"}</option>
-                    {runs.data?.map((r) => <option key={r.name} value={r.name}>{r.name}</option>)}
-                  </NativeSelect></div>
+                {resolved?.test_run && <div className="self-end rounded-lg border border-warn/30 bg-warn/10 px-3 py-2 text-[11px] text-warn">Test profile: every stage runs on tiny models; the run is tagged <b>test</b> and never served in production.</div>}
               </div>
               <div><Label>stages ({planned.length})</Label>
                 <div className="flex flex-wrap gap-1.5">{STAGES.map((s) => {
@@ -169,11 +196,14 @@ export default function LaunchPage() {
           <div className="flex flex-wrap items-center gap-3">
             <Button size="lg" onClick={() => previewM.mutate()} loading={previewM.isPending}><Eye className="h-4 w-4" /> Preview</Button>
             <Button size="lg" variant="primary" onClick={() => launchM.mutate()} loading={launchM.isPending}><Rocket className="h-4 w-4" /> Launch</Button>
+            {overrides.length > 0 && <Button size="lg" variant="ghost" onClick={() => setSaveAs(true)}><Save className="h-4 w-4" /> Save as profile</Button>}
             {overrides.length > 0 && <span className="text-xs text-muted">{overrides.length} override{overrides.length > 1 && "s"}: <code className="text-brand">{overrides.join("  ")}</code></span>}
           </div>
         </div>
         <div className="space-y-5"><JobQueue /></div>
       </div>
+      {saveAs && <SaveAsProfile parent={profile} overrides={overrides} onClose={() => setSaveAs(false)}
+        onSaved={(name) => { qc.invalidateQueries({ queryKey: keys.profiles }); setProfile(name); }} />}
       <Dialog open={!!preview} onOpenChange={(o) => !o && setPreview(null)} title={`Preview · ${preview?.run_name}`} description="Exactly what the job container will run" wide>
         {preview && <div className="space-y-4">
           <CodeView value={preview.command.join(" \\\n    ")} language="text" />

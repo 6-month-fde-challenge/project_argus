@@ -1,14 +1,48 @@
-# Smoke profile: every stage with tiny sizes, to catch crashes / OOM / shape bugs in a few minutes.
+# Test profile: every stage with tiny models and sizes, to catch crashes / OOM / shape bugs in minutes, on a
+# 4 GB laptop GPU or on the training VM before a production run.
+# `test_run: true` tags every run of this profile `test` (argus_ft/run_status.py):
+#   - the week-8 gate still measures, but the LLM-scorer branch always runs, so every stage is exercised;
+#   - a test run is never a production candidate and is served only by a scoring API running this profile.
 extends: base.yaml
 run_name: smoke
+test_run: true
+max_length: 384
 
-eval: {max_rows: 3000}                     # random 3,000 rows (~18 fraud): each calibration half keeps fraud
-pilot: {max_steps: 3, val_rows: 500}
-gate: {mode: llm}                          # exercise every stage whatever the gate measures
-cpt: {max_docs: 30, max_steps: 5}
-sft_scorer: {neg_per_pos: 1, max_steps: 5}
+efficiency: {dataloader_workers: 2}
+
+models:                                    # small, ungated (Apache-2.0): no Hugging Face token needed
+  teacher: Qwen/Qwen2.5-0.5B-Instruct
+  student_scorer: HuggingFaceTB/SmolLM2-135M
+  student_explainer: HuggingFaceTB/SmolLM2-135M-Instruct
+
+lora: {r: 16, alpha: 32}
+eval: {batch_size: 32, max_rows: 3000}     # random 3,000 rows (~18 fraud): each calibration half keeps fraud
+checkpoints: {eval_steps: 2, patience: 2}
+
+pilot:
+  candidates:
+    - Qwen/Qwen2.5-0.5B-Instruct
+    - HuggingFaceTB/SmolLM2-360M-Instruct
+    - h2oai/h2o-danube3-500m-chat
+  neg_per_pos: 4
+  max_steps: 3
+  val_rows: 500
+
+cpt: {max_docs: 30, block_size: 384, epochs: 1, batch_size: 4, grad_accum: 2, lr: 2.0e-4, max_steps: 5}
+sft_scorer: {method: qlora, neg_per_pos: 1, epochs: 1, max_steps: 5}
 sft_explainer: {max_rows: 40, eval_rows: 8, max_steps: 5}
-dpo: {max_pairs: 16, eval_pairs: 8}
-distill_scorer: {neg_per_pos: 1, max_steps: 5}
-distill_explainer: {max_rows: 16, max_steps: 5}
-quantize: {calibration_samples: 8}
+dpo: {max_pairs: 16, eval_pairs: 8, grad_accum: 4}
+distill_scorer: {neg_per_pos: 1, epochs: 1, max_steps: 5, lora: {r: 32, alpha: 64}}
+distill_explainer: {max_rows: 16, grad_accum: 2, max_steps: 5, lora: {r: 32, alpha: 64}}
+quantize: {calibration_samples: 8, awq_group_size: 64}   # SmolLM2-135M hidden 576 = 9 x 64
+memorisation: {samples: 8, prefix_tokens: 16, continuation_tokens: 16, batch_size: 8}
+acceptance: {latency_samples: 10}
+redact: {spacy_model: en_core_web_sm}       # the small NER model (also in the image): quick on a laptop
+
+api:                                       # a laptop GPU cannot answer in production's 250 ms / 220 ms
+  deadline_ms: 5000
+  max_deadline_ms: 6000
+  explain_cutoff_ms: 3000
+  max_concurrent_scoring: 2                # one small GPU: more parallel forward passes only queue on the card
+  feature_timeout_ms: 100                  # Redis next to a busy laptop GPU
+  scorer_timeout_ms: 4000

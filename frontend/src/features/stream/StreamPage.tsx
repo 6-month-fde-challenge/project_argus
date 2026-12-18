@@ -2,8 +2,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, Pause, Play, Radio, Skull } from "lucide-react";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
-import { api, errorMessage } from "@/shared/api/client";
+import { api, errorMessage, showError } from "@/shared/api/client";
 import { keys } from "@/shared/api/queries";
+import { DriftPanel } from "./DriftPanel";
 import { axisStyle, baseOption, EChart, PALETTE } from "@/shared/charts/EChart";
 import { REASONS } from "@/shared/lib/reasons";
 import { cn, fmt } from "@/shared/lib/utils";
@@ -16,6 +17,7 @@ interface StreamState {
   scoring: {
     url: string; status: string; model_version: string | null; active_run: string | null; scored: number; errors: number;
     breaker_open: boolean; shadow_run: string | null; shadow_status: string;
+    setup?: string | null; active_run_status?: string | null;   // what the API serves (production | test)
   } | null;
   producer: Producer;
 }
@@ -51,7 +53,7 @@ function ShadowCard({ state, rows }: { state: StreamState | undefined; rows: Sha
   const set = useMutation({
     mutationFn: (run: string | null) => api.post("/stream/shadow", { run }),
     onSuccess: (_, run) => { toast.success(run ? `Shadow: ${run}` : "Shadow off"); qc.invalidateQueries({ queryKey: ["stream"] }); },
-    onError: (e) => toast.error(errorMessage(e)),
+    onError: (e) => showError(e),
   });
   const candidates = (models.data?.models ?? []).filter((m) => m.run !== models.data?.active);
   const row = rows.find((r) => r.shadow_run === current) ?? rows[0];
@@ -129,12 +131,12 @@ export default function StreamPage() {
   const traffic = useMutation({
     mutationFn: (action: "start" | "stop") => api.post("/stream/producer", { action, rate: Number(rate) || undefined }),
     onSuccess: (_, a) => { toast.success(a === "start" ? `Traffic on: ${rate} tx/s` : "Traffic off"); refresh(); },
-    onError: (e) => toast.error(errorMessage(e)),
+    onError: (e) => showError(e),
   });
   const inject = useMutation({
     mutationFn: () => api.post<{ sent: number; fraud_type: string }>("/stream/inject", { n: 20, fraud_type: attack || undefined }),
     onSuccess: (r) => { toast.success(`Attack wave: ${r.sent} × ${r.fraud_type.replaceAll("_", " ")}`); refresh(); },
-    onError: (e) => toast.error(errorMessage(e)),
+    onError: (e) => showError(e),
   });
 
   const s = summary.data;
@@ -164,9 +166,9 @@ export default function StreamPage() {
       <>
         <PageHeader eyebrow="Serve" title="Live stream" />
         <EmptyState icon={<Radio className="h-6 w-6" />} title="The stream service is not reachable" hint={<>
-          Locally: <code>.\argus.ps1 stream</code> (Kinesis emulator + stream scorer; needs the serving stack). On AWS: set
-          <code> ARGUS_STREAM_URL</code> and <code>ARGUS_STREAM_CONTROL_KEY</code> for the platform (printed by <code>python deploy/ops.py platform-env</code>),
-          then restart the platform. A 401 means the platform's <code>ARGUS_STREAM_CONTROL_KEY</code> differs from the stream's key.
+          Locally: <code>.\argus.ps1 stream</code> (Kinesis on the Floci AWS emulator + stream scorer; needs the serving stack). On AWS the console's platform
+          reaches the stream service inside the VPC (Terraform sets <code>ARGUS_STREAM_URL</code> / <code>ARGUS_STREAM_CONTROL_KEY</code>):
+          check <code>python deploy/ops.py status</code>. A 401 means the platform's <code>ARGUS_STREAM_CONTROL_KEY</code> differs from the stream's key.
           <div className="mt-2 text-bad/80">{errorMessage(state.error)}</div></>} />
       </>
     );
@@ -189,6 +191,12 @@ export default function StreamPage() {
         actions={<NativeSelect value={minutes} onChange={(e) => setMinutes(Number(e.target.value))} className="h-9 w-36 text-xs">
           {[15, 60, 360, 1440].map((m) => <option key={m} value={m}>last {m >= 60 ? `${m / 60} h` : `${m} min`}</option>)}</NativeSelect>} />
 
+      {sc?.setup === "test" && (
+        <div className="mb-5 flex items-start gap-3 rounded-xl border border-warn/40 bg-warn/10 p-4 text-sm text-warn">
+          <Skull className="mt-0.5 h-5 w-5 shrink-0" />
+          <div><b>Test setup.</b> The Fraud Model API runs the smoke test profile: fine for checking the flow on this machine, never behind real payments.</div>
+        </div>)}
+      <DriftPanel />
       <Card className="mb-5 p-4">
         <div className="flex flex-wrap items-center gap-2">
           <Stage label="Producer" detail={p ? `${p.running ? `${p.rate} tx/s` : "off"} · ${fmt.int(p.sent)} sent · ${p.source}` : null} ok={p ? p.running && !p.error : null} />

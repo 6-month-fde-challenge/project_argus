@@ -10,3 +10,7 @@ nvidia-ml-py==13.615.71  # GPU telemetry (NVML, read-only)
 mammoth==1.13.0          # client .docx -> HTML
 pandas==3.1.1            # sample scoring requests from the dataset
 pyarrow==26.0.1
+pynacl==1.6.2           # GitHub Actions secrets are sealed-box encrypted (AWS page: sync settings to GitHub)
+pyjwt==2.10.1           # AWS console sign-in: the ALB's ES256 user token and Cognito's RS256 access token
+cryptography==44.0.0    # (PyJWT's ES256 / RS256 keys)
+boto3==1.36.0           # AWS console: invoke the retrain Lambda (training VM on Hyperstack)

@@ -65,7 +65,7 @@ def quantize_explainer(ctx) -> dict:
     tok = load_tokenizer(str(src))
 
     # calibration: full conversations (prompt + gold answer) from the training period
-    gold_train, _ = D.load_gold(ctx.cfg.data_dir, ctx.cfg.sft_explainer.val_rows)
+    gold_train, _ = ctx.gold()
     calib = ctx.fitted(random.Random(ctx.cfg.seed + 3).sample(gold_train, c.calibration_samples), tok)
     texts = [D.chat_prefix(tok, r["prompt"]) + D.answer_suffix(tok, r["prompt"], D.target_to_json(r["target"])) for r in calib]
     max_len = explainer_max_length(ctx.cfg)

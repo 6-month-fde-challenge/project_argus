@@ -2,15 +2,15 @@
 #
 #   docker compose build trainer && docker compose build        # images (training first: scoring builds on it)
 #   docker compose up -d                                         # UI :3000, platform API :8090, MLflow :5000
-#   docker compose --profile serve up -d                         # + Fraud Model API :8080 and vLLM explainer :8000
+#   docker compose --profile serve up -d                         # + Fraud Model API :8080, vLLM scorer, Redis, vLLM explainer :8000
 #   docker compose --profile stream up -d                        # + Kinesis emulator and the stream scorer :8003
 #   docker compose run --rm trainer python -m argus_ft.pipeline --config configs/smoke.yaml   # a run from the CLI
 #
-# Secrets (SUPABASE_URL / SUPABASE_KEY, optional HF_TOKEN) come from .env in this folder (copy .env.example to .env).
+# Secrets (SUPABASE_URL / SUPABASE_KEY, optional HF_TOKEN, and the required ARGUS_SCORING_TOKEN /
+# ARGUS_SCORING_ADMIN_TOKEN: argus.ps1 and setup_vm.sh generate them when missing) come from .env in this folder (copy .env.example to .env).
 # Host ports: ARGUS_UI_PORT 3000, ARGUS_API_PORT 8090, ARGUS_MLFLOW_PORT 5000, ARGUS_SCORING_PORT 8080,
 # ARGUS_EXPLAINER_PORT 8000, ARGUS_STREAM_PORT 8003 (set any of them in .env when a port is taken). Containers always
 # talk to each other on the fixed internal ports by service name (platform:8090, scoring:8080, ...).
-# No NVIDIA GPU on this machine: argus.ps1 adds docker-compose.nogpu.yml so the UI, platform and MLflow still start.
 # The GPU is shared on a 4 GB card: the platform queues training while scoring / explainer hold it.
 # Every port binds to 127.0.0.1 unless .env says otherwise: ARGUS_BIND=0.0.0.0 opens the UI, platform, MLflow, vLLM and
 # stream to the network (they have no login), ARGUS_SCORING_BIND=0.0.0.0 opens the token-protected Fraud Model API
@@ -31,6 +31,7 @@ x-training-volumes: &training-volumes
   - ./training/.hf_cache:/workspace/.hf_cache
   - ./training/configs:/workspace/configs
   - ./training/argus_ft:/workspace/argus_ft
+  - ./training/argus_features:/workspace/argus_features   # the feature library (training + live scoring)
 
 services:
   # ------------------------------------------------------------------ UI (React SPA + nginx, /api -> platform)
@@ -63,17 +64,23 @@ services:
       - ./training/.hf_cache:/workspace/.hf_cache
       - ./training/configs:/workspace/configs
       - ./training/argus_ft:/workspace/argus_ft      # host path handed to launched job containers
+      - ./training/argus_features:/workspace/argus_features
       - ../client_docs:/workspace/client_docs:ro
       - ../day_wise/part_03/diagrams:/workspace/diagrams:ro
       - /var/run/docker.sock:/var/run/docker.sock    # launches / stops training jobs and serving containers
+      # the repository itself: Settings page (.env), profile editor (training/configs), Operations page (the action
+      # catalogue deploy/ops_actions.json; the operations agent on the host runs the actions)
+      - .:/workspace/repo
     restart: unless-stopped
 
   # ------------------------------------------------------------------ MLflow tracking + model registry
   mlflow:
     image: argus-training:latest
     pull_policy: never            # built locally (docker compose build trainer)
+    environment:
+      MLFLOW_SERVER_ENABLE_JOB_EXECUTION: "false"   # MLflow 3's background job runner (unused): off, as on AWS
     command: >
-      mlflow server --host 0.0.0.0 --port 5000
+      mlflow server --host 0.0.0.0 --port 5000 --workers 2
       --backend-store-uri sqlite:////workspace/outputs/mlruns/mlflow.db
       --default-artifact-root file:///workspace/outputs/mlruns/artifacts
       --allowed-hosts localhost,localhost:*,127.0.0.1,127.0.0.1:*,mlflow,mlflow:*
@@ -94,11 +101,50 @@ services:
     profiles: ["serve"]
     env_file: .env
     environment:
-      ARGUS_CONFIG: ${SCORING_CONFIG:-configs/local_demo.yaml}   # api: deadlines + time window (prod_a100: 250 ms)
-      ARGUS_RUN: ${RUN_NAME:-argus_demo_llm_scorer}   # deployed at start-up; switch at runtime from the UI
+      PYTHONDONTWRITEBYTECODE: "1"   # the code is mounted from the checkout: no __pycache__ left in it
+      ARGUS_CONFIG: ${SCORING_CONFIG:-configs/prod_a100.yaml}   # api: deadlines + time window (smoke.yaml: the test setup)
+      ARGUS_RUN: ${RUN_NAME:-argus_prod_a100}   # activated at start-up when servable; switch at runtime from the UI
       VLLM_URL: http://explainer:8000
+      # item 56 / LLD 6.3: the active run's FP8 scorer on vLLM, micro-batched (10 ms window, up to 64)
+      VLLM_SCORER_URL: http://vllm-scorer:8000
+      VLLM_SCORER_RUN: ${RUN_NAME:-argus_prod_a100}
+      # LLD 3.1: live features (customer history, devices, cities, velocity, lists); 15 ms read timeout
+      REDIS_URL: redis://redis:6379/0   # + REDIS_PASSWORD from .env (required; argus.ps1 / the VM setup generate it)
     ports: ["${ARGUS_SCORING_BIND:-127.0.0.1}:${ARGUS_SCORING_PORT:-8080}:8080"]
     volumes: *training-volumes
+    restart: unless-stopped
+
+  vllm-scorer:                    # the FP8 scorer student as a classifier: raw logits (fraud + 8 reason codes)
+    <<: *gpu
+    image: vllm/vllm-openai:v0.33.0
+    profiles: ["serve"]
+    volumes:
+      - ./training/outputs/${RUN_NAME:-argus_prod_a100}/scorer_student/fp8:/models/scorer:ro
+    ipc: host
+    command: >
+      --model /models/scorer
+      --served-model-name argus-scorer-${RUN_NAME:-argus_prod_a100}
+      --convert classify
+      --pooler-config '{"use_activation": false}'
+      --max-model-len 1024
+      --max-num-seqs 64
+      --gpu-memory-utilization ${VLLM_SCORER_GPU_UTIL:-0.25}
+    restart: unless-stopped
+
+  redis:                          # live feature store (LLD 3.1): AOF on disk, password from .env, no host port
+    image: redis:7.4.2-alpine
+    profiles: ["serve"]
+    # refuses to start without a password (an open feature store would leak customer history)
+    command: ["sh", "-c", "test -n \"$$REDIS_PASSWORD\" || { echo 'REDIS_PASSWORD is required' >&2; exit 1; };
+              exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\" --maxmemory-policy noeviction"]
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
     restart: unless-stopped
 
   explainer:
@@ -106,36 +152,47 @@ services:
     image: vllm/vllm-openai:v0.33.0
     profiles: ["serve"]
     volumes:
-      - ./training/outputs/${EXPLAINER_RUN:-argus_demo_llm_scorer}/explainer_student/awq:/models/explainer:ro
+      - ./training/outputs/${EXPLAINER_RUN:-argus_prod_a100}/explainer_student/awq:/models/explainer:ro
     ports: ["${ARGUS_BIND:-127.0.0.1}:${ARGUS_EXPLAINER_PORT:-8000}:8000"]
     ipc: host
     command: >
       --model /models/explainer
       --served-model-name argus-explainer
       --max-model-len 2048
-      --gpu-memory-utilization ${VLLM_GPU_UTIL:-0.5}
+      --gpu-memory-utilization ${VLLM_GPU_UTIL:-0.45}
     restart: unless-stopped
 
   # ------------------------------------------------------------------ real-time stream (Kinesis -> Fraud Model API -> action)
-  kinesis:                        # local Amazon Kinesis emulator, in memory (AWS uses real Kinesis: deploy/terraform)
-    image: motoserver/moto:5.2.4
+  floci:                          # local AWS emulator (Floci, MIT): the stream's Kinesis, SNS, CloudWatch
+    image: floci/floci:2.7.0      # its own healthcheck (/usr/local/bin/healthcheck.sh) gates the stream service
     profiles: ["stream"]
-    healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:5000/moto-api/')\""]
-      interval: 5s
-      timeout: 5s
-      retries: 12
+    environment:
+      FLOCI_DEFAULT_REGION: ap-south-1
+      # its web console: open http://127.0.0.1:4567/_floci/ui, it starts on the first visit and moves on to
+      # http://127.0.0.1:4501. Floci runs it as one more container (through the Docker socket), on this machine only,
+      # and removes it when it stops; `.\argus.ps1 stream stop` / `down` remove it too.
+      FLOCI_SERVICES_UI_ENABLED: "true"
+      FLOCI_SERVICES_UI_IMAGE: floci/floci-ui:0.11.0
+      FLOCI_SERVICES_UI_CONTAINER_NAME: argus-stream-floci-ui   # Floci puts floci-aws- in front
+      FLOCI_SERVICES_UI_BIND_ADDRESS: 127.0.0.1
+      FLOCI_SERVICES_UI_PORT: "${ARGUS_FLOCI_UI_PORT:-4501}"
+      FLOCI_SERVICES_UI_KEEP_RUNNING_ON_SHUTDOWN: "false"
+    ports: ["127.0.0.1:${ARGUS_FLOCI_PORT:-4567}:4566"]   # 4566 is the AWS rehearsal's (deploy/local/rehearse.py)
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock"]
     restart: unless-stopped
 
   stream:                         # producer + scorer + analytics API; the UI's Live stream page (via the platform)
     build: ./stream
     image: argus-stream:latest
     profiles: ["stream"]
-    env_file: .env                # ARGUS_SCORING_TOKEN, if set, so it matches the scoring service
+    env_file: .env                # ARGUS_SCORING_TOKEN (required): the same one the scoring service checks
     environment:
       KINESIS_ENABLED: "1"
-      KINESIS_ENDPOINT: http://kinesis:5000
-      KINESIS_CREATE: "1"         # creates argus-transactions / argus-decisions in the emulator
+      AWS_ENDPOINT_URL: http://floci:4566   # every AWS client (Kinesis, SNS, CloudWatch, S3) -> Floci, never real AWS
+      KINESIS_ENDPOINT: http://floci:4566
+      KINESIS_CREATE: "1"         # creates argus-transactions / argus-decisions (and the SNS topic) in the emulator
+      CW_NAMESPACE: Argus/local   # the stream's CloudWatch metrics, in Floci (its web console: CloudWatch)
+      SNS_ACTIONS_TOPIC_ARN: arn:aws:sns:ap-south-1:000000000000:argus-actions   # BLOCK alerts (CRD 10.4), in Floci
       AWS_REGION: ap-south-1
       AWS_ACCESS_KEY_ID: local
       AWS_SECRET_ACCESS_KEY: local
@@ -150,7 +207,7 @@ services:
       - ./training/data:/workspace/data:ro
       - stream-data:/data
     depends_on:
-      kinesis:
+      floci:
         condition: service_healthy
     restart: unless-stopped
 
@@ -162,8 +219,11 @@ services:
     pull_policy: never
     profiles: ["job"]
     env_file: .env
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"   # the code is mounted from the checkout: no __pycache__ left in it
     volumes: *training-volumes
     shm_size: "8gb"
 
 volumes:
   stream-data:                    # the stream's analytics store (rebuilt from the decisions stream if lost)
+  redis-data:                     # the live feature store (AOF); re-seeded from the event replay if lost

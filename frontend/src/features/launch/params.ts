@@ -22,7 +22,6 @@ export const GROUPS: { id: string; label: string; params: Param[] }[] = [
   { id: "general", label: "General", params: [
     { key: "max_length", label: "prompt token cap", kind: "number" },
     { key: "eval.max_rows", label: "validation rows (null = all)", kind: "number" },
-    { key: "gate.mode", label: "week-8 gate mode", kind: "select", options: ["auto", "hybrid", "llm"] },
     { key: "gate.min_uplift", label: "required PR-AUC uplift", kind: "number", step: 0.01 },
   ] },
   { id: "models", label: "Models", params: [

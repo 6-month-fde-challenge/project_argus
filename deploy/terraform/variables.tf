@@ -1,5 +1,6 @@
+# ---------------------------------------------------------------- the stack
 variable "region" {
-  description = "CRD: no data, prompts or weights leave VKPayments' AWS account in ap-south-1 (Mumbai)"
+  description = "CRD: no payment data, prompts or weights leave VKPayments' AWS account in ap-south-1 (Mumbai)"
   type        = string
   default     = "ap-south-1"
 }
@@ -22,44 +23,112 @@ variable "vpc_cidr" {
 }
 
 variable "image_tag" {
-  description = "Tag of the stream image in ECR (CI passes the git SHA)"
+  description = "Tag of the stream / platform / frontend / mlflow images in ECR (ops.py and CI pass the git SHA)"
   type        = string
   default     = "latest"
 }
 
-# ---------------------------------------------------------------- the Fraud Model API (GPU VM, deploy/hyperstack)
-variable "scoring_host" {
-  description = "Public IP / DNS of the GPU VM serving the Fraud Model API (deploy/hyperstack/serve.sh)"
+variable "nat_mode" {
+  description = <<-EOT
+    none (default, cheapest): Fargate tasks and the GPU host sit in public subnets with a public IP for their outbound
+    calls, and security groups that accept nothing from the internet (only the load balancer and each other).
+    instance: one t4g.nano NAT instance (~USD 3/month); gateway: a managed NAT gateway (~USD 40/month + per GB).
+    With a NAT the tasks and the GPU host move to private subnets.
+  EOT
   type        = string
-  default     = ""
-}
-
-variable "scoring_port" {
-  type    = number
-  default = 8080
-}
-
-variable "scoring_scheme" {
-  description = "http, or https once a TLS proxy with a certificate fronts the Fraud Model API (deploy/README.md section 7)"
-  type        = string
-  default     = "http"
+  default     = "none"
   validation {
-    condition     = contains(["http", "https"], var.scoring_scheme)
-    error_message = "scoring_scheme must be http or https."
+    condition     = contains(["none", "instance", "gateway"], var.nat_mode)
+    error_message = "nat_mode must be none, instance or gateway."
   }
 }
 
-variable "scoring_token" {
-  description = "ARGUS_SCORING_TOKEN from the VM's .env (stored in SSM, never in the image or in git)"
+# ---------------------------------------------------------------- access: load balancer, login
+variable "allowed_cidrs" {
+  description = "Who may reach the admin console's load balancer (ops.py sets: this machine's public IP). The Cognito login protects it on top."
+  type        = list(string)
+  # no default: an open load balancer must be a deliberate choice (["0.0.0.0/0"]), never what an unset variable falls back to
+  validation {
+    condition     = length(var.allowed_cidrs) > 0 && alltrue([for c in var.allowed_cidrs : can(cidrhost(c, 0))])
+    error_message = "allowed_cidrs needs at least one valid CIDR, e.g. [\"203.0.113.7/32\"] (ops.py fills it in)."
+  }
+}
+
+variable "domain_name" {
+  description = "Optional: the console's DNS name (e.g. argus.example.com) with certificate_arn. '' = the load balancer's own name with a self-signed certificate (the browser warns once)."
   type        = string
   default     = ""
-  sensitive   = true
+}
+
+variable "certificate_arn" {
+  description = "Optional ACM certificate for domain_name. '' = a self-signed certificate is generated for the load balancer's name"
+  type        = string
+  default     = ""
+}
+
+variable "enable_login" {
+  description = "Cognito login (password + MFA) in front of every page of the console, MLflow and the stream API (F7)"
+  type        = bool
+  default     = true
+}
+
+# ---------------------------------------------------------------- the GPU serving host (Fraud Model API, vLLM, Redis)
+variable "gpu_host_enabled" {
+  description = "The g6.xlarge serving host. false = no GPU cost (the stream then decides by the fail-open rule)"
+  type        = bool
+  default     = true
+}
+
+variable "gpu_instance_type" {
+  description = "1x NVIDIA L4 24 GB (native FP8), 4 vCPU, 16 GB: the Capacity Plan's serving GPU"
+  type        = string
+  default     = "g6.xlarge"
+}
+
+variable "gpu_spot" {
+  description = "Run the GPU host on Spot (often 60-70% cheaper, but AWS may reclaim it: payments then fall back to fail-open)"
+  type        = bool
+  default     = false
+}
+
+variable "gpu_ami_id" {
+  description = "'' = the latest AWS Deep Learning Base OSS Nvidia Driver GPU AMI (Amazon Linux 2023): driver, Docker, NVIDIA container toolkit"
+  type        = string
+  default     = ""
+}
+
+variable "gpu_root_gb" {
+  description = "Root disk: the training + scoring images (~15 GB), vLLM (~10 GB), the models of every registered run"
+  type        = number
+  default     = 150
+}
+
+variable "vllm_image" {
+  description = "vLLM OpenAI-compatible server image (scorer FP8 and explainer AWQ)"
+  type        = string
+  default     = "vllm/vllm-openai:v0.33.0"
+}
+
+variable "serving_config" {
+  description = "The scoring API's profile on AWS: production only (configs/prod_a100.yaml: 250 ms, candidates only)"
+  type        = string
+  default     = "configs/prod_a100.yaml"
+  validation {
+    condition     = var.serving_config == "configs/prod_a100.yaml"
+    error_message = "AWS serves live traffic: the scoring API runs the production setup (configs/prod_a100.yaml) only."
+  }
+}
+
+variable "scoring_url_override" {
+  description = "Rehearsal / testing only: another Fraud Model API URL for the stream and the console ('' = the GPU host)"
+  type        = string
+  default     = ""
 }
 
 variable "scoring_timeout_s" {
-  description = "Client timeout per scoring call; past it the fail-open rule decides (FR-API-01)"
+  description = "Stream client timeout per scoring call (CRD: the caller gives up at 300 ms); past it the fail-open rule decides"
   type        = number
-  default     = 5
+  default     = 0.3
 }
 
 variable "scoring_deadline_ms" {
@@ -68,7 +137,7 @@ variable "scoring_deadline_ms" {
   default     = 0
 }
 
-# ---------------------------------------------------------------- traffic
+# ---------------------------------------------------------------- traffic (the stream simulates VKPayments' Payment API)
 variable "events_per_sec" {
   description = "Default traffic rate (changeable live on the UI's Live stream page)"
   type        = number
@@ -90,46 +159,102 @@ variable "producer_source" {
   }
 }
 
-variable "transaction_time" {
-  description = "pattern: synthetic fraud at its typical hour (API on local_demo) | now: always now (API on prod_a100, +-15 min window)"
-  type        = string
-  default     = "pattern"
-  validation {
-    condition     = contains(["pattern", "now"], var.transaction_time)
-    error_message = "transaction_time must be pattern or now."
-  }
-}
-
-# ---------------------------------------------------------------- Fargate task
-variable "task_cpu" {
+# ---------------------------------------------------------------- Fargate sizes (vCPU units / MiB)
+variable "stream_cpu" {
   type    = number
   default = 512
 }
-
-variable "task_memory" {
+variable "stream_memory" {
   type    = number
   default = 1024
 }
-
-# ---------------------------------------------------------------- access, audit, ops
-variable "allowed_cidrs" {
-  description = "Who may reach the stream API (ops.py sets: the GPU VM, where the platform runs, + your current IP)"
-  type        = list(string)
-  # no default: an open ALB must be a deliberate choice (["0.0.0.0/0"]), never what an unset variable falls back to
-  validation {
-    condition     = length(var.allowed_cidrs) > 0 && alltrue([for c in var.allowed_cidrs : can(cidrhost(c, 0))])
-    error_message = "allowed_cidrs needs at least one valid CIDR, e.g. [\"203.0.113.7/32\"] (ops.py fills it in)."
-  }
+variable "console_cpu" {
+  type    = number
+  default = 512
+}
+variable "console_memory" {
+  type    = number
+  default = 1024
+}
+variable "mlflow_cpu" {
+  type    = number
+  default = 512
+}
+variable "mlflow_memory" {
+  type    = number
+  default = 1024
+}
+variable "mlflow_workers" {
+  description = "MLflow web workers (about 200 MB each; MLflow's default of 4 does not fit mlflow_memory = 1024)"
+  type        = number
+  default     = 2
 }
 
-variable "certificate_arn" {
-  description = "Optional ACM certificate for HTTPS on the load balancer ('' = HTTP only)"
+variable "fargate_spot" {
+  description = "Console and MLflow on Fargate Spot (~70% cheaper; a reclaimed task restarts). The stream stays on-demand."
+  type        = bool
+  default     = true
+}
+
+# ---------------------------------------------------------------- MLflow database
+variable "db_instance_class" {
+  description = "RDS PostgreSQL for MLflow's registry: the smallest class is plenty (a few hundred runs)"
   type        = string
-  default     = ""
+  default     = "db.t4g.micro"
+}
+
+# ---------------------------------------------------------------- retraining on Hyperstack (F4)
+variable "retrain_enabled" {
+  description = "Monthly refresh + quarterly full retrain on Hyperstack (EventBridge Scheduler -> Lambda -> Hyperstack API). Off: start runs by hand"
+  type        = bool
+  default     = false
+}
+
+variable "retrain_monthly_cron" {
+  description = "Monthly refresh, UTC (default: 1st of the month 20:30 UTC = 02:00 IST)"
+  type        = string
+  default     = "cron(30 20 1 * ? *)"
+}
+
+variable "retrain_quarterly_cron" {
+  description = "Quarterly full retrain, UTC (Jan / Apr / Jul / Oct, 2nd of the month 20:30 UTC)"
+  type        = string
+  default     = "cron(30 20 2 1,4,7,10 ? *)"
+}
+
+variable "retrain_profile" {
+  description = "Training profile of scheduled runs (prod = configs/prod_a100.yaml)"
+  type        = string
+  default     = "prod"
+}
+
+variable "training_max_hours" {
+  description = "Overrun guard: a training VM older than this is deleted and an alarm e-mail is sent"
+  type        = number
+  default     = 30
+}
+
+variable "hyperstack" {
+  description = "Hyperstack settings for scheduled runs (the API key itself goes to Secrets Manager via `ops.py secrets`, never here)"
+  type = object({
+    region      = optional(string, "CANADA-1")
+    flavor      = optional(string, "n3-A100x1")
+    image       = optional(string, "Ubuntu Server 22.04 LTS R550 CUDA 12.4 with Docker")
+    environment = optional(string, "argus")
+    keypair     = optional(string, "argus-operator")
+  })
+  default = {}
+}
+
+# ---------------------------------------------------------------- monitoring, audit
+variable "latency_p99_ms" {
+  description = "OBJ-10: alarm when the Fraud Model API p99 latency seen by the stream stays above this for 5 minutes"
+  type        = number
+  default     = 250
 }
 
 variable "alert_email" {
-  description = "Optional e-mail for CloudWatch alarms (confirm the SNS subscription mail)"
+  description = "Optional e-mail for alarms and the weekly report (confirm the SNS subscription mail)"
   type        = string
   default     = ""
 }
@@ -140,7 +265,45 @@ variable "log_retention_days" {
 }
 
 variable "audit_retention_days" {
-  description = "Decisions archived in S3 (NFR-11: 5 years). Glacier after 90 days."
+  description = "Decisions kept in S3 (NFR-11: 5 years = 1827). Glacier Instant Retrieval after 90 days."
   type        = number
   default     = 1827
+}
+
+variable "audit_lock_mode" {
+  description = "S3 Object Lock on the audit archive. GOVERNANCE (default): `ops.py down` can still delete it. COMPLIANCE: nobody can, not even root, until the retention ends - production only"
+  type        = string
+  default     = "GOVERNANCE"
+  validation {
+    condition     = contains(["GOVERNANCE", "COMPLIANCE"], var.audit_lock_mode)
+    error_message = "audit_lock_mode must be GOVERNANCE or COMPLIANCE."
+  }
+}
+
+variable "audit_lock_days" {
+  description = "Object Lock retention per decision file. 1 for test deployments; 1827 (5 years, NFR-11) with COMPLIANCE in production"
+  type        = number
+  default     = 1
+}
+
+variable "weekly_report_enabled" {
+  description = "MLOPS-03: a weekly performance report (S3 + e-mail), Mondays 03:30 UTC"
+  type        = bool
+  default     = true
+}
+
+variable "aws_cli_image" {
+  description = "The AWS CLI image of the console's outputs-sync sidecar (pinned)"
+  type        = string
+  default     = "public.ecr.aws/aws-cli/aws-cli:2.27.50"
+}
+
+variable "drift_time" {
+  description = "MLOPS-02: when the GPU host runs the daily drift (PSI) job, UTC HH:MM (default 00:30 UTC = 06:00 IST)"
+  type        = string
+  default     = "00:30"
+  validation {
+    condition     = can(regex("^([01][0-9]|2[0-3]):[0-5][0-9]$", var.drift_time))
+    error_message = "drift_time is HH:MM (UTC)."
+  }
 }

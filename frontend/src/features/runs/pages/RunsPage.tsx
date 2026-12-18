@@ -7,6 +7,7 @@ import type { RunSummary } from "@/shared/api/types";
 import { stageLabel } from "@/shared/lib/stages";
 import { fmt } from "@/shared/lib/utils";
 import { Badge, Button, Card, EmptyState, ErrorState, Input, PageHeader, Progress, Skeleton, StatusBadge } from "@/shared/ui/core";
+import { RunStatusBadge } from "@/shared/ui/governance";
 
 const FILTERS = ["all", "running", "succeeded", "failed", "incomplete"] as const;
 
@@ -18,9 +19,9 @@ export function RunRow({ r, i }: { r: RunSummary; i: number }) {
       onClick={() => nav(`/runs/${r.name}`)} className="cursor-pointer border-b border-line/60 transition hover:bg-white/[0.03]">
       <td className="px-4 py-3">
         <div className="font-medium">{r.name}</div>
-        <div className="text-[11px] text-muted">{r.profile?.replace("configs/", "")}{r.reused_from && ` · reuses ${r.reused_from}`}</div>
+        <div className="text-[11px] text-muted">{r.profile?.replace("configs/", "")}</div>
       </td>
-      <td className="px-4 py-3"><StatusBadge status={r.status} /></td>
+      <td className="px-4 py-3"><div className="flex flex-col items-start gap-1"><StatusBadge status={r.status} /><RunStatusBadge status={r.run_status} reason={r.run_status_reason} /></div></td>
       <td className="w-64 px-4 py-3">
         <div className="flex items-center gap-2">
           <Progress value={pct} tone={r.status === "failed" ? "bad" : r.status === "running" ? "warn" : "ok"} />
@@ -31,8 +32,8 @@ export function RunRow({ r, i }: { r: RunSummary; i: number }) {
       <td className="px-4 py-3">{r.gate ? (
         <div className="flex flex-col items-start gap-1">
           <Badge tone={r.gate.decision === "LLM" ? "brand" : "violet"}>measured {r.gate.decision} {r.gate.uplift >= 0 ? "+" : ""}{fmt.num(r.gate.uplift)}</Badge>
-          {r.gate.forced
-            ? <Badge tone="warn">ran {r.gate.branch ?? r.gate.decision} · demo (forced)</Badge>
+          {r.gate.test_run && r.gate.branch !== r.gate.decision
+            ? <Badge tone="warn">ran {r.gate.branch} · test run</Badge>
             : <Badge tone="ok">ran {r.gate.branch ?? r.gate.decision} · as measured</Badge>}
         </div>) : "–"}</td>
       <td className="px-4 py-3">{r.scorer ? <StatusBadge status={r.scorer} /> : "–"}</td>

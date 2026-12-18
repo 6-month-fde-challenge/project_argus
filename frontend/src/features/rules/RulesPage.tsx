@@ -3,7 +3,7 @@ import { motion } from "motion/react";
 import { History, ListX, Plus, Scale, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
-import { api, errorMessage } from "@/shared/api/client";
+import { api, showError } from "@/shared/api/client";
 import { keys } from "@/shared/api/queries";
 import { fmt } from "@/shared/lib/utils";
 import { Badge, Button, Card, CardBody, CardHeader, EmptyState, ErrorState, Input, Label, NativeSelect, PageHeader } from "@/shared/ui/core";
@@ -38,7 +38,7 @@ function ThresholdEditor({ state }: { state: ThresholdState }) {
       return r.body;
     },
     onSuccess: () => { toast.success(`Thresholds ${mcc ? `for ${mcc} ` : ""}approved`); qc.invalidateQueries({ queryKey: keys.thresholds }); qc.invalidateQueries({ queryKey: keys.changelog }); },
-    onError: (e) => toast.error(errorMessage(e)),
+    onError: (e) => showError(e),
   });
   return (
     <Card><CardHeader title="Decision thresholds" subtitle="Configurable without deployment (FR-RE-01), per merchant category (FR-RE-04), two-person approval (LLD 4.4)" icon={<Scale className="h-4 w-4" />}
@@ -70,7 +70,7 @@ function ListCard({ name, title, hint }: { name: string; title: string; hint: st
     mutationFn: ({ value, add }: { value: string; add: boolean }) =>
       (add ? api.post : api.del)(`/scoring/admin/lists/${name}`, { item: value, by: "karthik", reason: add ? "added from the ARGUS console" : "removed from the ARGUS console" }),
     onSuccess: () => { qc.invalidateQueries({ queryKey: keys.list(name) }); qc.invalidateQueries({ queryKey: keys.changelog }); setItem(""); },
-    onError: (e) => toast.error(errorMessage(e)),
+    onError: (e) => showError(e),
   });
   const items = data?.[name] ?? [];
   return (

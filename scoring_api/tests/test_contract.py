@@ -11,6 +11,8 @@ import pytest
 from pydantic import ValidationError
 
 from argus_api import deployments as dep
+from argus_features import FEATURE_VERSION
+from argus_ft.bundle import write_bundle
 from argus_api.features import reason_flags
 from argus_api.rules import RulesEngine
 from argus_api.schemas import TransactionIn, sanitise
@@ -100,19 +102,20 @@ def test_hard_rule_and_allowlist_cap(rules):
 
 
 def test_mcc_override_applies_only_to_that_mcc(rules):
-    rules.set_thresholds({"medium": 0.1, "review": 0.2, "block": 0.4}, "gaming", "alice", "bob", "stricter gaming")
+    rules.set_thresholds({"medium": 0.1, "review": 0.2, "block": 0.4}, "gaming", "test-requester", "test-approver",
+                         "stricter gaming")
     assert rules.decide(0.5, "gaming", "c").decision == "BLOCK"
     assert rules.decide(0.5, "food", "c").decision == "ALLOW"
     assert rules.versions["threshold_version"] == 2
 
 
 @pytest.mark.parametrize("t,req,appr", [
-    ({"medium": 0.3, "review": 0.6, "block": 0.85}, "alice", "alice"),     # same person
-    ({"medium": 0.6, "review": 0.3, "block": 0.85}, "alice", "bob"),       # not increasing
-    ({"medium": 0.0, "review": 0.3, "block": 0.85}, "alice", "bob"),       # lower bound
-    ({"medium": 0.3, "review": 0.6, "block": 1.0}, "alice", "bob"),        # upper bound
-    ({"medium": 0.3, "review": 0.6, "block": 0.85}, "Alice ", " alice"),   # same person, other spelling
-    ({"medium": 0.3, "review": 0.6, "block": 0.85}, "alice", "  "),        # nobody approved
+    ({"medium": 0.3, "review": 0.6, "block": 0.85}, "test-requester", "test-requester"),     # same person
+    ({"medium": 0.6, "review": 0.3, "block": 0.85}, "test-requester", "test-approver"),       # not increasing
+    ({"medium": 0.0, "review": 0.3, "block": 0.85}, "test-requester", "test-approver"),       # lower bound
+    ({"medium": 0.3, "review": 0.6, "block": 1.0}, "test-requester", "test-approver"),        # upper bound
+    ({"medium": 0.3, "review": 0.6, "block": 0.85}, "Test-Requester ", " test-requester"),   # same person, other spelling
+    ({"medium": 0.3, "review": 0.6, "block": 0.85}, "test-requester", "  "),        # nobody approved
 ])
 def test_invalid_threshold_changes_are_refused(rules, t, req, appr):
     with pytest.raises(ValueError):
@@ -123,9 +126,9 @@ def test_invalid_threshold_changes_are_refused(rules, t, req, appr):
 def test_unknown_mcc_and_missing_reason_are_refused(rules):
     ok = {"medium": 0.3, "review": 0.6, "block": 0.85}
     with pytest.raises(ValueError):
-        rules.set_thresholds(ok, "gamng", "alice", "bob", "typo in the category")
+        rules.set_thresholds(ok, "gamng", "test-requester", "test-approver", "typo in the category")
     with pytest.raises(ValueError):
-        rules.set_thresholds(ok, None, "alice", "bob", "   ")
+        rules.set_thresholds(ok, None, "test-requester", "test-approver", "   ")
     assert rules.versions["threshold_version"] == 1
 
 
@@ -137,7 +140,7 @@ def test_a_failed_save_changes_nothing(rules, monkeypatch):
 
     monkeypatch.setattr("argus_api.rules.shutil.move", disk_full)
     with pytest.raises(OSError):
-        rules.set_thresholds({"medium": 0.1, "review": 0.2, "block": 0.4}, None, "alice", "bob", "x")
+        rules.set_thresholds({"medium": 0.1, "review": 0.2, "block": 0.4}, None, "test-requester", "test-approver", "x")
     with pytest.raises(OSError):
         rules.update_list("blocked_devices", "DEV_X", True, "ops", "x")
     assert rules.cfg == before and rules.hard_match("DEV_X") is None  # served config == the config on disk
@@ -188,12 +191,14 @@ def test_reason_flags_boundaries_and_unknowns():
 class FakeScorer:
     loads = 0
 
-    def __init__(self, run_dir, max_length):
+    def __init__(self, run_dir, max_length, remote=None):
         FakeScorer.loads += 1
         self.run = run_dir.name
 
 
-def make_run(root, name, kind):
+def make_run(root, name, kind, status="candidate"):
+    """A servable run folder. status: candidate (measured, GO) | rejected (NO-GO) | unverified (no acceptance) |
+    test (smoke profile) | mismatch (serves another scorer than the gate measured)."""
     d = root / name
     (d / "pilot").mkdir(parents=True)
     (d / "pilot" / "selected.json").write_text("{}")
@@ -205,6 +210,18 @@ def make_run(root, name, kind):
         (d / "xgboost").mkdir()
         (d / "xgboost" / "model.json").write_text("{}")
         (d / "calibration" / "xgboost.json").write_text("{}")
+    measured = "LLM" if kind == "llm" else "HYBRID"
+    if status == "mismatch":
+        measured = "HYBRID" if kind == "llm" else "LLM"
+    (d / "gate").mkdir()
+    (d / "gate" / "decision.json").write_text(json.dumps({"decision": measured, "test_run": status == "test"}))
+    acceptance = {"rejected": {"status": "ok", "verdict": "NO-GO", "failing": ["OBJ-03"]},
+                  "unverified": None}.get(status, {"status": "ok", "verdict": "GO"})
+    (d / "report.json").write_text(json.dumps({"config": {"test_run": status == "test"},
+                                               "stages": {"acceptance": acceptance} if acceptance else {}}))
+    (d / "features").mkdir()
+    (d / "features" / "feature_refs.json").write_text(json.dumps({"feature_version": FEATURE_VERSION}))
+    write_bundle(d)
 
 
 @pytest.fixture
@@ -234,9 +251,7 @@ def test_activate_warms_once_and_switches_instantly(deployments):
 def test_a_switch_never_leaves_the_service_without_a_model(tmp_path, monkeypatch):
     monkeypatch.setattr(dep, "Scorer", FakeScorer)
     for name in ("a", "b", "c"):
-        for f in ("pilot/selected.json", "xgboost/model.json", "calibration/xgboost.json"):
-            (tmp_path / name / f).parent.mkdir(parents=True, exist_ok=True)
-            (tmp_path / name / f).write_text("{}")
+        make_run(tmp_path, name, "xgboost")
     seen = []  # what a request would see while the next model is loading
     d = dep.Deployments(tmp_path, 384, lambda s: seen.append((d.active, len(d._loaded))), capacity=2)
     for run in ("a", "b", "c"):
@@ -290,34 +305,50 @@ def test_shadow_never_evicts_or_replaces_the_active_scorer(deployments):
         d.set_shadow("hybrid")                         # the active run cannot shadow itself
 
 
-def test_a_production_profile_never_activates_a_forced_demo_run(tmp_path, monkeypatch):
-    from argus_api.runs import ForcedRunRefused, forced
+def test_production_activates_only_candidates_and_never_loads_test_runs(tmp_path, monkeypatch):
+    from argus_api.runs import ActivationRefused
     monkeypatch.setattr(dep, "Scorer", FakeScorer)
-    # (gate.mode in the run's config, gate/decision.json or None, serves the LLM scorer)
-    runs = {"measured": ("auto", {"decision": "HYBRID", "mode": "auto"}, False),
-            "measured_llm": ("auto", {"decision": "LLM", "mode": "auto"}, True),
-            "demo": ("llm", {"decision": "HYBRID", "mode": "llm"}, True),
-            "legacy": (None, None, False),                                       # no decision file: cannot prove it
-            "reused_forced": ("auto", {"decision": "HYBRID", "mode": "hybrid"}, False),
-            "stale_llm": ("auto", {"decision": "HYBRID", "mode": "auto"}, True)}  # serves LLM, gate measured HYBRID
-    for name, (mode, decision, llm) in runs.items():
-        make_run(tmp_path, name, "llm" if llm else "xgboost")
-        d = tmp_path / name
-        (d / "report.json").write_text(json.dumps({"config": {"gate": {"mode": mode}} if mode else {}}))
-        if decision:
-            (d / "gate").mkdir()
-            (d / "gate" / "decision.json").write_text(json.dumps(decision))
-    assert {name: forced(tmp_path / name) for name in runs} == {
-        "measured": False, "measured_llm": False, "demo": True, "legacy": True, "reused_forced": True, "stale_llm": True}
-    assert forced(tmp_path / "no_such_run")  # cannot prove it is a measured run: treated as forced
-    prod = dep.Deployments(tmp_path, 384, lambda s: None, allow_forced=False)
-    prod.activate("measured")
-    with pytest.raises(ForcedRunRefused):
-        prod.activate("demo")
-    assert prod.active == "measured"                       # the live run is untouched
-    assert prod.set_shadow("demo") is not None              # a demo run may still be compared in shadow
-    assert {m["run"]: m["forced"] for m in prod.available()} == {name: forced(tmp_path / name) for name in runs}
-    assert dep.Deployments(tmp_path, 384, lambda s: None, allow_forced=True).activate("demo")  # the local demo may
+    statuses = {"cand": "candidate", "rej": "rejected", "unv": "unverified", "smoke": "test", "mis": "mismatch"}
+    for name, status in statuses.items():
+        make_run(tmp_path, name, "llm", status)
+    prod = dep.Deployments(tmp_path, 384, lambda s: None)
+    assert {m["run"]: m["status"] for m in prod.available()} == {
+        "cand": "candidate", "rej": "rejected", "unv": "unverified", "smoke": "test", "mis": "unverified"}
+    prod.activate("cand")
+    for name in ("rej", "unv", "smoke", "mis"):
+        with pytest.raises(ActivationRefused):
+            prod.activate(name)
+    assert prod.active == "cand"                            # the live run is untouched
+    assert prod.set_shadow("rej") is not None               # shadow never decides: a rejected run may be compared
+    with pytest.raises(ActivationRefused):
+        prod.set_shadow("smoke")                            # production never loads a test run
+    with pytest.raises(KeyError):
+        prod.activate("../cand")                            # never outside the outputs folder
+    test_setup = dep.Deployments(tmp_path, 384, lambda s: None, test_setup=True)
+    assert test_setup.activate("smoke") and test_setup.activate("cand")   # a smoke setup serves test runs too
+    with pytest.raises(ActivationRefused):
+        test_setup.activate("rej")
+
+
+def test_a_run_whose_bundle_changed_or_whose_features_differ_never_loads(tmp_path, monkeypatch):
+    """TR-DEP-03: a run is loaded only with the exact files acceptance judged and the live feature version."""
+    from argus_api.runs import ActivationRefused
+    monkeypatch.setattr(dep, "Scorer", FakeScorer)
+    FakeScorer.loads = 0
+    for name in ("ok", "tampered", "old_features", "no_bundle"):
+        make_run(tmp_path, name, "xgboost")
+    (tmp_path / "tampered" / "xgboost" / "model.json").write_text('{"swapped": true}')
+    refs = tmp_path / "old_features" / "features" / "feature_refs.json"
+    refs.write_text(json.dumps({"feature_version": "argus-features-0.9.0"}))
+    write_bundle(tmp_path / "old_features")
+    (tmp_path / "no_bundle" / "bundle.json").unlink()
+    d = dep.Deployments(tmp_path, 384, lambda s: None)
+    d.activate("ok")
+    for name, words in [("tampered", "changed: xgboost/model.json"), ("old_features", "argus-features-0.9.0"),
+                        ("no_bundle", "bundle.json is missing")]:
+        with pytest.raises(ActivationRefused, match=words):
+            d.activate(name)
+    assert d.active == "ok" and FakeScorer.loads == 1
 
 
 def test_shadow_scoring_only_uses_the_designated_run_and_never_loads(deployments):
@@ -337,13 +368,23 @@ def test_shadow_scoring_only_uses_the_designated_run_and_never_loads(deployments
 
 
 # ------------------------------------------------------------------ auth
-def test_tokens_from_the_environment_override_the_profile(monkeypatch):
-    from argus_api.auth import apply_token_env
-    api = {"token": "demo-service-token", "admin_token": "demo-admin-token"}
-    monkeypatch.setenv("ARGUS_SCORING_TOKEN", "s3cret-service")
-    monkeypatch.delenv("ARGUS_SCORING_ADMIN_TOKEN", raising=False)
+def test_both_tokens_are_required_from_the_environment(monkeypatch):
+    from argus_api.auth import MissingToken, apply_token_env
+    monkeypatch.setenv("ARGUS_SCORING_TOKEN", "s" * 20)
+    monkeypatch.setenv("ARGUS_SCORING_ADMIN_TOKEN", "a" * 20)
+    api = {}
     apply_token_env(api)
-    assert api == {"token": "s3cret-service", "admin_token": "demo-admin-token"}
+    assert api == {"token": "s" * 20, "admin_token": "a" * 20}
+    for bad in ("", "short"):
+        monkeypatch.setenv("ARGUS_SCORING_ADMIN_TOKEN", bad)
+        with pytest.raises(MissingToken):
+            apply_token_env({})
+    monkeypatch.setenv("ARGUS_SCORING_ADMIN_TOKEN", "s" * 20)
+    with pytest.raises(MissingToken, match="differ"):
+        apply_token_env({})
+    monkeypatch.delenv("ARGUS_SCORING_TOKEN")
+    with pytest.raises(MissingToken):
+        apply_token_env({})
 
 
 def test_admission_sheds_what_cannot_start_before_its_deadline():
@@ -421,3 +462,44 @@ def test_a_run_is_served_with_the_prompt_cap_it_was_trained_with(tmp_path):
     (tmp_path / "b" / "report.json").write_text("not json")
     assert run_max_length(tmp_path / "a", 384) == 1024
     assert run_max_length(tmp_path / "b", 384) == 384 and run_max_length(tmp_path / "missing", 384) == 384
+
+
+def test_health_reports_the_setup_and_the_live_runs_status(tmp_path, monkeypatch):
+    """ops.py refuses to connect AWS to a test setup, and the platform badges, from exactly these fields."""
+    import asyncio
+    from types import SimpleNamespace
+    from argus_api import app as app_mod
+
+    make_run(tmp_path, "cand", "xgboost")
+    make_run(tmp_path, "smoke", "llm", "test")
+
+    class Explainer:
+        async def healthy(self):
+            return True
+
+    models = SimpleNamespace(scorer=SimpleNamespace(version="v1", kind="xgboost", backend="inprocess"), active="cand",
+                             test_setup=False, outputs_dir=tmp_path, shadow_run=None, remote=None)
+    store = SimpleNamespace(health=lambda: {"status": "ok", "backend": "redis", "reads": 0, "degraded_reads": 0,
+                                            "write_errors": 0})
+    for key, value in {"models": models, "explainer": Explainer(), "store": store,
+                       "rules": SimpleNamespace(versions={"rules_version": 1, "threshold_version": 1}),
+                       "admission": SimpleNamespace(stats=lambda: {})}.items():
+        monkeypatch.setitem(app_mod.state, key, value)
+    h = asyncio.run(app_mod.health())
+    assert (h["setup"], h["active_run_status"], h["active_run_status_reason"]) == ("production", "candidate", None)
+    models.active, models.test_setup = "smoke", True
+    h = asyncio.run(app_mod.health())
+    assert (h["setup"], h["active_run_status"]) == ("test", "test")
+    models.active, models.scorer = None, None
+    h = asyncio.run(app_mod.health())
+    assert h["status"] == "down" and h["active_run_status"] is None
+
+
+@pytest.mark.parametrize("first, again", [(0.0129, 0.0017), (0.0037, 0.0037), (0.6, 0.01), (1e-9, 1e-9)])
+def test_the_gaming_scenario_blocks_the_same_transaction_even_when_it_rescores_lower(rules, first, again):
+    """FR-RE-04 scenario: the stricter gaming thresholds are set from one score of a transaction and checked on a
+    second score of it, which sees one more payment in the customer's velocity features. 0.0129 then 0.0017 was seen
+    with the smoke model; a block threshold just under the first score made the scenario fail at random."""
+    from argus_api.scenarios import strict_thresholds
+    rules.set_thresholds(strict_thresholds(first), "gaming", "test-requester", "test-approver", "scenario check")
+    assert rules.decide(again, "gaming", "c").decision == "BLOCK"

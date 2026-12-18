@@ -2,17 +2,16 @@
 measure live recall / precision.
 
     SyntheticSource  customers, merchants and devices across Indian cities, with fraud rings that run account takeover,
-                     card testing, mule accounts and impossible travel. New transaction ids, so the Fraud Model API
-                     scores them from request fields only (FEATURES_DEGRADED, LLD 6.1).
-    HoldoutSource    replays the labelled holdout split (parquet/transactions/holdout, from a folder or s3://...).
-                     Known transaction ids, so the API serves them from its feature snapshot (a feature-store hit).
+                     card testing, mule accounts and impossible travel. Customers and devices recur, so the Fraud
+                     Model API builds their history in its live feature store (Redis, LLD 3.1) from this traffic and
+                     the payment outcomes the processor sends back (FR-FE-03).
+    HoldoutSource    replays the labelled holdout split (parquet/transactions/holdout, from a folder or s3://...),
+                     re-stamped with the current time; the holdout customers' history builds up the same way.
     MixSource        both, interleaved.
 
 Event: {event_id, ts, source, fraud_label, fraud_type, ring_id, request: {CRD 10.2 fields}}.
-transaction_time (IST): TRANSACTION_TIME=pattern (default) keeps today's date but moves synthetic events to their
-pattern's hour (night-time takeovers, daytime shopping), which the local_demo profile accepts. Set
-TRANSACTION_TIME=now when the API enforces the +-15 min window (LLD 4.1; prod_a100): every event is stamped now.
-Holdout replays are always stamped now.
+transaction_time: every event is stamped with the current time in IST, because the API accepts only transactions
+within +-15 minutes of its clock (LLD 4.1). Time-of-day signals (R03 odd hours) therefore follow the real clock.
 """
 from __future__ import annotations
 
@@ -40,7 +39,6 @@ AMOUNTS = {"grocery": (150, 2500), "quick_commerce": (100, 1500), "food": (120, 
 GENUINE_MIX = {"grocery": 26, "quick_commerce": 16, "food": 18, "electronics": 5, "gaming": 4, "gift_cards": 2,
                "healthcare": 7, "travel": 5, "education": 4, "other": 13}
 FRAUD_TYPES = ("account_takeover", "card_testing", "mule_account", "impossible_travel")
-HOURS = [1, 1, 1, 1, 1, 2, 3, 5, 7, 8, 9, 9, 10, 9, 8, 8, 8, 9, 10, 10, 9, 7, 4, 2]  # genuine traffic by IST hour
 
 
 def _location(city: str, rnd: random.Random) -> dict:
@@ -48,12 +46,9 @@ def _location(city: str, rnd: random.Random) -> dict:
     return {"lat": round(lat + rnd.uniform(-0.05, 0.05), 4), "lon": round(lon + rnd.uniform(-0.05, 0.05), 4), "city": city}
 
 
-def _time_at_hour(hour: int | None) -> str:
-    """Now in IST; with `hour` (and TRANSACTION_TIME=pattern), the same minute moved to that hour today."""
-    now = datetime.now(IST)
-    if hour is not None and os.getenv("TRANSACTION_TIME", "pattern") == "pattern":
-        now = now.replace(hour=hour)
-    return now.isoformat(timespec="seconds")
+def _now() -> str:
+    """The current time in IST (LLD 4.1: the API rejects transaction_time outside +-15 min of its clock)."""
+    return datetime.now(IST).isoformat(timespec="seconds")
 
 
 class SyntheticSource:
@@ -75,13 +70,13 @@ class SyntheticSource:
 
     # -------------------------------------------------------------- events
     def _event(self, c: dict, mcc: str, merchant_city: str, amount: float, label: int, kind: str, *,
-               hour: int | None = None, device_id: str | None = None, city: str | None = None,
+               device_id: str | None = None, city: str | None = None,
                account_age: int | None = None, ring_id: str | None = None) -> dict:
         r = self.rnd
         request = {
             "transaction_id": f"TX_SYN_{uuid.uuid4().hex[:12].upper()}", "customer_id": c["customer_id"],
             "transaction_amount": round(min(max(amount, 1.0), 9_999_999.0), 2), "merchant_category": mcc,
-            "transaction_time": _time_at_hour(hour), "device_id": device_id or c["device_id"],
+            "transaction_time": _now(), "device_id": device_id or c["device_id"],
             "customer_age": c["age"], "customer_location": _location(city or c["city"], r),
             "merchant_location": _location(merchant_city, r),
             "account_age": c["account_age"] if account_age is None else account_age,
@@ -98,8 +93,7 @@ class SyntheticSource:
         lo, hi = AMOUNTS[mcc]
         amount = min(hi, max(lo, r.lognormvariate(math.log(max(lo, c["avg"])), 0.6)))
         travel = r.random() < 0.04  # benign anomalies keep the false-positive rate honest
-        return self._event(c, mcc, r.choice(list(CITIES)) if travel else m["city"], amount, 0, "genuine",
-                           hour=r.choices(range(24), HOURS)[0])
+        return self._event(c, mcc, r.choice(list(CITIES)) if travel else m["city"], amount, 0, "genuine")
 
     def fraud(self, kind: str | None = None, ring: dict | None = None) -> dict:
         r = self.rnd
@@ -108,12 +102,10 @@ class SyntheticSource:
         c = r.choice(self.customers)
         common = {"device_id": ring["device_id"], "ring_id": ring["ring_id"]}
         far = r.choice([x for x in CITIES if x != c["city"]])
-        if kind == "account_takeover":   # new device, far from home, at night, big electronics basket
-            return self._event(c, "electronics", far, c["avg"] * r.uniform(8, 45), 1, kind,
-                               hour=r.choice([0, 1, 2, 3, 4]), city=ring["city"], **common)
+        if kind == "account_takeover":   # new device, far from home, big electronics basket
+            return self._event(c, "electronics", far, c["avg"] * r.uniform(8, 45), 1, kind, city=ring["city"], **common)
         if kind == "card_testing":       # many small payments at a risky merchant
-            return self._event(c, ring["mcc"], ring["city"], r.uniform(1, 250), 1, kind,
-                               hour=r.choice([1, 2, 3, 23]), **common)
+            return self._event(c, ring["mcc"], ring["city"], r.uniform(1, 250), 1, kind, **common)
         if kind == "mule_account":       # brand-new account moving large sums
             return self._event(c, "gift_cards", far, r.uniform(20000, 95000), 1, kind, account_age=r.randint(0, 20),
                                **common)
@@ -148,9 +140,11 @@ def _request(row) -> dict:
     loc = lambda s: json.loads(s) if isinstance(s, str) else None  # noqa: E731
     return {"transaction_id": row["transaction_id"], "customer_id": row["customer_id"],
             "transaction_amount": round(float(row["transaction_amount"]), 2), "merchant_category": row["merchant_category"],
-            "transaction_time": _time_at_hour(None), "device_id": row["device_id"] if isinstance(row["device_id"], str) else None,
+            "transaction_time": _now(), "device_id": row["device_id"] if isinstance(row["device_id"], str) else None,
             "customer_age": int(row["customer_age"]), "customer_location": loc(row["customer_location"]),
-            "merchant_location": loc(row["merchant_location"]), "account_age": int(row["account_age"])}
+            "merchant_location": loc(row["merchant_location"]), "account_age": int(row["account_age"]),
+            **({"payment_channel": row["payment_channel"]} if isinstance(row.get("payment_channel"), str)
+               and row["payment_channel"] else {})}
 
 
 class HoldoutSource:

@@ -23,6 +23,7 @@ read from its start; a store without a recorded stream resumes by time instead.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -51,12 +52,19 @@ class ScoringClient:
                                  transport=transport)  # transport: tests inject a fake API
         self.open_until = 0.0
         self.status, self.model_version, self.active_run = "unknown", None, None
+        # what the API serves (shown on the Live stream page): setup "production" | "test" (smoke profile), and the
+        # status of its live run (candidate / ...; None while no model is live and fail-open decides)
+        self.setup: str | None = None
+        self.active_run_status: str | None = None
+        self.mode_checked = 0.0
         self.scored = self.errors = 0
         self.auth_failed = False  # the last answer was 401: while the breaker is open, keep holding (never fail open)
         # shadow (MLOPS-06): a second run scores the same transaction; it never decides, and its own back-off keeps
         # a broken shadow from slowing the live path
         self.shadow_run: str | None = None
         self.shadow_open_until, self.shadow_status = 0.0, "off"
+        self.outcomes_sent = self.outcomes_failed = 0
+        self.shadow_skipped = 0  # shadow requests shed by the API because live traffic needed every slot
 
     @property
     def enabled(self) -> bool:
@@ -66,12 +74,27 @@ class ScoringClient:
         try:
             body = self.http.get("/v1/health", timeout=3).json()
             self.status, self.model_version, self.active_run = body.get("status"), body.get("model_version"), body.get("active_run")
+            self._mode(body)
             ok = body.get("scorer") == "ok"
-        except (httpx.HTTPError, ValueError) as e:
+        except (httpx.HTTPError, ValueError, AttributeError) as e:
             self.status, ok = f"unreachable ({type(e).__name__})", False
         if not ok:
             self.open_until = time.monotonic() + BREAKER_OPEN_S
         return ok
+
+    def _mode(self, health: dict) -> None:
+        self.setup = health.get("setup")
+        self.active_run_status = health.get("active_run_status") if health.get("scorer") == "ok" else None
+        self.mode_checked = time.monotonic()
+
+    def refresh_mode(self, every_s: float = 60) -> None:
+        """Re-read what the API serves once a minute (never touches the breaker), for the Live stream page."""
+        if not self.enabled or time.monotonic() - self.mode_checked < every_s:
+            return
+        try:
+            self._mode(self.http.get("/v1/health", timeout=3).json())
+        except (httpx.HTTPError, ValueError, AttributeError):
+            self.mode_checked = time.monotonic()  # unreachable: the breaker and fail-open metrics already say so
 
     def ready(self) -> bool:
         return self.enabled and time.monotonic() >= self.open_until
@@ -118,6 +141,11 @@ class ScoringClient:
         except httpx.HTTPError as e:
             self.shadow_open_until, self.shadow_status = time.monotonic() + BREAKER_OPEN_S, f"error ({type(e).__name__})"
             return None
+        if resp.status_code == 503 and _retryable(resp):
+            # no free slot right now (the shadow never makes live traffic wait): skip this one, try the next at once.
+            # Backing off here would starve the comparison on a busy API although nothing is wrong.
+            self.shadow_status, self.shadow_skipped = "ok (skipping while live traffic needs the slots)", self.shadow_skipped + 1
+            return None
         body = valid_reply(resp) if resp.status_code == 200 else None
         if body is None:
             self.shadow_open_until = time.monotonic() + BREAKER_OPEN_S
@@ -125,6 +153,38 @@ class ScoringClient:
             return None
         self.shadow_status = "ok"
         return body
+
+
+    def outcomes(self, items: list[dict]) -> bool:
+        """F2 / FR-FE-03: payment outcomes back to the scoring API, which updates the live features (Redis) so the
+        customer's next payment sees them. Best effort: a lost outcome only delays a velocity feature, never a
+        decision; the breaker state of live scoring is not touched."""
+        if not items or not self.enabled:
+            return False
+        try:
+            resp = self.http.post("/v1/fraud/outcomes", json={"outcomes": items}, timeout=2.0)
+        except httpx.HTTPError:
+            self.outcomes_failed += len(items)
+            return False
+        ok = resp.status_code == 200
+        if ok:
+            self.outcomes_sent += len(items)
+        else:
+            self.outcomes_failed += len(items)
+        return ok
+
+
+def outcome_of(record: dict, event: dict) -> dict | None:
+    """What happened to the payment after the decision (the Payment API's outcome stream, simulated, D-04):
+    BLOCK -> never attempted; card testing mostly fails at the issuer; everything else completes. REVIEW is
+    treated as completed after review (the reviewer verdict is not simulated)."""
+    if record.get("decision") == "BLOCK":
+        return None
+    # deterministic per transaction (replays give the same outcome): about 7 in 10 card-testing attempts fail
+    digest = int(hashlib.sha256(record["transaction_id"].encode()).hexdigest()[:8], 16)
+    failed = event.get("fraud_type") == "card_testing" and digest % 10 < 7
+    return {"transaction_id": record["transaction_id"], "customer_id": record["customer_id"],
+            "status": "FAILED" if failed else "SUCCESS", "time": event["request"]["transaction_time"]}
 
 
 def _retryable(resp: httpx.Response) -> bool:
@@ -257,8 +317,10 @@ class Metrics:
 
 
 def client_from_env() -> ScoringClient:
-    client = ScoringClient(os.getenv("SCORING_URL", "http://scoring:8080"),
-                           os.getenv("ARGUS_SCORING_TOKEN", "demo-service-token"),
+    token = (os.getenv("ARGUS_SCORING_TOKEN") or "").strip()
+    if os.getenv("SCORING_URL", "http://scoring:8080") and len(token) < 16:
+        raise RuntimeError("ARGUS_SCORING_TOKEN is required (the Fraud Model API's service token, at least 16 characters)")
+    client = ScoringClient(os.getenv("SCORING_URL", "http://scoring:8080"), token,
                            float(os.getenv("SCORING_TIMEOUT_S", "10")),
                            int(os.getenv("SCORING_DEADLINE_MS", "0")) or None)
     return client  # the shadow run is set at runtime (UI -> platform -> POST /live/api/shadow), after the API loads it
@@ -289,6 +351,7 @@ class Processor(threading.Thread):
         # shadow scoring has its own small pool and runs after the decision is stored and published: a slow or
         # broken shadow can never delay a live decision (MLOPS-06)
         self.shadow_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="shadow")
+        self.outcome_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="outcomes")
         self.last_shadow_job = None
         self.metrics = Metrics(os.getenv("CW_NAMESPACE", ""))
         self.sns_topic, self.sns, self.last_sns = os.getenv("SNS_ACTIONS_TOPIC_ARN", ""), None, 0.0
@@ -322,6 +385,10 @@ class Processor(threading.Thread):
         self.store.save_checkpoints(positions(events))  # dead letters too: a malformed event is never retried
         self._notify(records)
         self.metrics.add(records)
+        outcomes = [o for e, r in zip(events, scored) if r is not None and r.get("decision_source") != "FAIL_OPEN"
+                    and (o := outcome_of(r, e)) is not None]
+        if outcomes:
+            self.outcome_pool.submit(self.client.outcomes, outcomes)  # off the decision path
         self.state["consumed"] += len(records)
         self.state["last_batch_ts"] = time.time()
         if self.client.shadow_run and records:
@@ -354,7 +421,10 @@ class Processor(threading.Thread):
         try:
             if self.sns is None:
                 from .bus import aws_client
-                self.sns = aws_client("sns")
+                sns = aws_client("sns")
+                if os.getenv("KINESIS_CREATE") == "1":  # local only, like the streams: on AWS Terraform owns the topic
+                    sns.create_topic(Name=self.sns_topic.rsplit(":", 1)[-1])
+                self.sns = sns                          # only once the topic exists: a failure is tried again
             message = {"action": "BLOCK_AND_ALERT", "count": len(blocks),
                        "transactions": [{k: r.get(k) for k in ("transaction_id", "customer_id", "amount", "probability",
                                                                "reason_codes", "model_version")} for r in blocks[:50]]}
@@ -416,6 +486,7 @@ class Processor(threading.Thread):
                         self.handle(events[i : i + self.batch], producer)
                     producer.poll()
                     self.state["lag_ms"] = reader.lag
+                    self.client.refresh_mode()
                     self.metrics.flush(reader.lag)
                     if not events:
                         self._notify([])  # BLOCK alerts still waiting for their SNS window

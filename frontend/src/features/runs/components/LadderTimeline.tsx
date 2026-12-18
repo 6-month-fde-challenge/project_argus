@@ -1,5 +1,5 @@
 import { motion } from "motion/react";
-import { CheckCircle2, CircleDashed, Copy, Loader2, MinusCircle, XCircle } from "lucide-react";
+import { CheckCircle2, CircleDashed, Loader2, MinusCircle, XCircle } from "lucide-react";
 import type { LadderRow, Progress } from "@/shared/api/types";
 import { STAGE_BY_ID } from "@/shared/lib/stages";
 import { cn, fmt } from "@/shared/lib/utils";
@@ -11,7 +11,6 @@ const ICON = {
   failed: <XCircle className="h-4 w-4 text-bad" />,
   running: <Loader2 className="h-4 w-4 animate-spin text-warn" />,
   skipped: <MinusCircle className="h-4 w-4 text-muted" />,
-  reused: <Copy className="h-4 w-4 text-brand-2" />,
   pending: <CircleDashed className="h-4 w-4 text-muted/60" />,
 };
 
@@ -39,7 +38,6 @@ export function LadderTimeline({ rows, liveProgress, selected, onSelect }: {
                     <span className={cn("truncate text-sm", r.status === "pending" || r.status === "skipped" ? "text-muted" : "text-ink")}>
                       {meta?.label ?? r.name}
                     </span>
-                    {r.status === "reused" && <Badge tone="violet">reused</Badge>}
                     {r.status === "skipped" && <Badge>skipped</Badge>}
                   </div>
                   {running && p && (

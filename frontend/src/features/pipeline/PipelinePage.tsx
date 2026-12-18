@@ -19,7 +19,7 @@ const GROUP_COLOR: Record<StageMeta["group"], string> = {
   ship: "from-emerald-500/20 to-emerald-500/5 border-emerald-400/40",
 };
 const STATUS_RING: Record<string, string> = {
-  ok: "ring-2 ring-ok/70", running: "ring-2 ring-warn animate-pulse-soft", failed: "ring-2 ring-bad/80", skipped: "opacity-40", reused: "ring-2 ring-brand-2/60",
+  ok: "ring-2 ring-ok/70", running: "ring-2 ring-warn animate-pulse-soft", failed: "ring-2 ring-bad/80", skipped: "opacity-40",
 };
 
 type StageData = { meta: StageMeta; row?: LadderRow; selected: boolean };
@@ -66,20 +66,21 @@ function HybridNode() {
 }
 
 const NODE_TYPES = { stage: StageNode, gate: GateNode, hybrid: HybridNode };
-const X = [0, 250, 500, 760, 960];
+const X = [0, 250, 500, 750, 1000, 1260, 1500];
 const POS: Record<string, [number, number]> = {
-  data_checks: [X[0], 0], xgboost: [X[1], 0], pilot: [X[2], 0], gate: [X[3], -25], hybrid: [1010, 20],
-  cpt: [X[3] - 30, 220], sft_scorer: [X[2], 170], sft_explainer: [X[2], 275], dpo: [X[1], 220],
-  distill_scorer: [X[0], 420], distill_explainer: [X[0], 525], quantize: [X[1], 470], calibrate: [X[2], 470], acceptance: [X[3] - 30, 470], registry: [X[4] + 30, 470],
+  data_checks: [X[0], 0], features: [X[1], 0], redact: [X[2], 0], xgboost: [X[3], 0], pilot: [X[4], 0], gate: [X[5], -25], hybrid: [X[6], 20],
+  cpt: [X[5] - 30, 220], sft_scorer: [X[4], 170], sft_explainer: [X[4], 275], dpo: [X[3], 220],
+  distill_scorer: [X[0], 420], distill_explainer: [X[0], 525], quantize: [X[1], 470], memorisation: [X[2], 470],
+  calibrate: [X[3], 470], acceptance: [X[4], 470], registry: [X[5], 470],
 };
 const EDGES: [string, string, string, string, string?][] = [
-  ["data_checks", "xgboost", "r", "l"], ["xgboost", "pilot", "r", "l"], ["pilot", "gate", "r", "l"],
+  ["data_checks", "features", "r", "l"], ["features", "redact", "r", "l"], ["redact", "xgboost", "r", "l"], ["xgboost", "pilot", "r", "l"], ["pilot", "gate", "r", "l"],
   ["gate", "hybrid", "r", "l", "no"], ["gate", "cpt", "b", "t", "yes"],
   ["cpt", "sft_scorer", "ls", "rt"], ["cpt", "sft_explainer", "ls", "rt"],
   ["sft_scorer", "dpo", "ls", "rt"], ["sft_explainer", "dpo", "ls", "rt"],
   ["dpo", "distill_scorer", "b", "t"], ["dpo", "distill_explainer", "b", "t"],
   ["distill_scorer", "quantize", "r", "l"], ["distill_explainer", "quantize", "r", "l"],
-  ["quantize", "calibrate", "r", "l"], ["calibrate", "acceptance", "r", "l"], ["acceptance", "registry", "r", "l"],
+  ["quantize", "memorisation", "r", "l"], ["memorisation", "calibrate", "r", "l"], ["calibrate", "acceptance", "r", "l"], ["acceptance", "registry", "r", "l"],
 ];
 
 export default function PipelinePage() {
@@ -100,7 +101,7 @@ export default function PipelinePage() {
   ], [rows, selected, gate]);
 
   const edges: Edge[] = useMemo(() => EDGES.map(([s, t, sh, th, label]) => {
-    const done = rows[s]?.status === "ok" || rows[s]?.status === "reused";
+    const done = rows[s]?.status === "ok";
     const taken = label ? (gate?.branch ?? gate?.decision) === (label === "no" ? "HYBRID" : "LLM") : true;
     return {
       id: `${s}-${t}`, source: s, target: t, sourceHandle: sh, targetHandle: th, label, animated: done && taken,
@@ -141,7 +142,7 @@ export default function PipelinePage() {
                   <span className="text-muted">peak GPU</span><span className="text-right tabular-nums">{row.peak_gpu_gb != null ? `${row.peak_gpu_gb.toFixed(2)} GB` : "–"}</span></div>
               </div>}
               {selected === "gate" && gate && <div className="rounded-xl border border-amber-400/30 bg-amber-400/10 p-3 text-xs">
-                Pilot LLM <b>{fmt.num(gate.llm_pr_auc)}</b> vs XGBoost <b>{fmt.num(gate.xgboost_pr_auc)}</b> → uplift {fmt.num(gate.uplift)} (needs +{gate.required_uplift}) → <b>{gate.decision}</b>{gate.mode && gate.mode !== "auto" && <>; branch forced to <b>{gate.branch}</b> (gate.mode={gate.mode})</>}
+                Pilot LLM <b>{fmt.num(gate.llm_pr_auc)}</b> vs XGBoost <b>{fmt.num(gate.xgboost_pr_auc)}</b> → uplift {fmt.num(gate.uplift)} (needs +{gate.required_uplift}) → <b>{gate.decision}</b>{gate.test_run && gate.branch && gate.branch !== gate.decision && <>; test run: ran <b>{gate.branch}</b> to exercise every stage (never served live)</>}
               </div>}
               {run && <Button asChild variant="primary" className="w-full"><Link to={`/runs/${run.name}`}>Open run results <ArrowRight className="h-4 w-4" /></Link></Button>}
             </CardBody>

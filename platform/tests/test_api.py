@@ -21,37 +21,37 @@ def test_profiles(client):
 
 def test_runs_list_and_detail(client):
     runs = client.get("/api/v1/runs").json()
-    assert [r["name"] for r in runs] == ["demo_run"]                      # mlruns is not a run
+    assert [r["name"] for r in runs] == ["sample_run"]                      # mlruns is not a run
     r = runs[0]
     assert r["status"] == "succeeded" and r["gate"]["decision"] == "HYBRID" and r["stages_done"] == 4
-    d = client.get("/api/v1/runs/demo_run").json()
+    d = client.get("/api/v1/runs/sample_run").json()
     assert [row["name"] for row in d["ladder"]] == ["data_checks", "xgboost", "pilot", "gate"]
     assert d["sections"]["pilot"]["selected"]["teacher"] == "org/model-a" and d["has_report_md"] is True
 
 
 def test_run_not_found_and_traversal(client):
     assert client.get("/api/v1/runs/ghost").status_code == 404
-    assert client.get("/api/v1/runs/demo_run/files/../../configs/base.yaml").status_code in (404, 400)
+    assert client.get("/api/v1/runs/sample_run/files/../../configs/base.yaml").status_code in (404, 400)
 
 
 def test_report_series_events(client):
-    assert client.get("/api/v1/runs/demo_run/report.md").text.startswith("# Run")
-    s = client.get("/api/v1/runs/demo_run/series").json()
+    assert client.get("/api/v1/runs/sample_run/report.md").text.startswith("# Run")
+    s = client.get("/api/v1/runs/sample_run/series").json()
     assert [p["loss"] for p in s["series"]["pilot"]] == [1.5, 0.9] and s["offset"] > 0
-    tail = client.get("/api/v1/runs/demo_run/events", params={"tail": 2}).json()["events"]
+    tail = client.get("/api/v1/runs/sample_run/events", params={"tail": 2}).json()["events"]
     assert [e["type"] for e in tail] == ["stage_end", "run_end"]
-    page = client.get("/api/v1/runs/demo_run/events", params={"after": 0, "limit": 1}).json()
+    page = client.get("/api/v1/runs/sample_run/events", params={"after": 0, "limit": 1}).json()
     assert len(page["events"]) == 1 and page["next"] > 0
 
 
 def test_event_stream_of_a_finished_run_ends(client):
-    with client.stream("GET", "/api/v1/runs/demo_run/events/stream") as resp:
+    with client.stream("GET", "/api/v1/runs/sample_run/events/stream") as resp:
         body = "".join(resp.iter_text())
     assert "event: events" in body and "event: end" in body and '"run_end"' in body
 
 
 def test_compare_validation(client):
-    assert client.get("/api/v1/compare", params={"runs": "demo_run"}).status_code == 200
+    assert client.get("/api/v1/compare", params={"runs": "sample_run"}).status_code == 200
     assert client.get("/api/v1/compare", params={"runs": ","}).status_code == 400
     assert client.get("/api/v1/compare", params={"runs": "a,b,c,d,e"}).status_code == 400
 
@@ -126,15 +126,14 @@ def test_gpu_endpoint_degrades_without_nvml(client):
     assert set(client.get("/api/v1/system/gpu").json()) == {"available", "gpus"}
 
 
-def test_ladder_includes_stages_reused_from_another_run(client, tree):
+def test_ladder_includes_stages_run_by_hand(client, tree):
     import json
-    path = tree["outputs"] / "demo_run" / "report.json"
+    path = tree["outputs"] / "sample_run" / "report.json"
     report = json.loads(path.read_text())
-    report["config"]["stages"] = ["gate"]                          # e.g. demo_llm_scorer: only its own stages
-    report["stages"]["pilot"]["reused_from"] = "other_run"
+    report["config"]["stages"] = ["gate"]                          # e.g. --stages gate after a full run
     path.write_text(json.dumps(report))
-    rows = {r["name"]: r["status"] for r in client.get("/api/v1/runs/demo_run").json()["ladder"]}
-    assert list(rows) == ["data_checks", "xgboost", "pilot", "gate"] and rows["pilot"] == "reused"
+    rows = {r["name"]: r["status"] for r in client.get("/api/v1/runs/sample_run").json()["ladder"]}
+    assert list(rows) == ["data_checks", "xgboost", "pilot", "gate"] and rows["pilot"] == "ok"
 
 
 def test_a_new_job_is_a_visible_queued_run_before_its_container_starts(client):
@@ -149,7 +148,23 @@ def test_a_new_job_is_a_visible_queued_run_before_its_container_starts(client):
 def test_a_run_cannot_read_a_sibling_run_with_the_same_prefix(container):
     from app.core.errors import NotFound
     outputs = container.runs.root
-    (outputs / "demo_run2").mkdir()
-    (outputs / "demo_run2" / "secret.txt").write_text("other run")
+    (outputs / "sample_run2").mkdir()
+    (outputs / "sample_run2" / "secret.txt").write_text("other run")
     with pytest.raises(NotFound):
-        container.runs.file_text("demo_run", "../demo_run2/secret.txt")
+        container.runs.file_text("sample_run", "../sample_run2/secret.txt")
+
+
+def test_samples_pick_up_a_dataset_synced_after_start(tmp_path):
+    """The playground's samples must not stay empty after a dataset sync (no platform restart needed)."""
+    import pandas as pd
+    from app.features.scoring.samples import sample_requests
+    assert [s["label"] for s in sample_requests(tmp_path)] == ["CRD 10.2 worked example (TX98231)", "Invalid: negative amount"]
+    folder = tmp_path / "raw" / "parquet" / "transactions" / "validation"
+    folder.mkdir(parents=True)
+    rows = [{"transaction_id": f"T{i}", "customer_id": "C1", "transaction_amount": 100.0 + i, "merchant_category": "gaming",
+             "transaction_time": pd.Timestamp("2025-11-01T01:00:00+05:30"), "device_id": "D1", "customer_age": 30,
+             "customer_location": '{"lat": 1, "lon": 2, "city": "Pune"}', "merchant_location": '{"lat": 1, "lon": 2, "city": "Pune"}',
+             "account_age": 10, "fraud_label": i % 2} for i in range(4)]
+    pd.DataFrame(rows).to_parquet(folder / "part-00001.parquet")
+    labels = [s["label"] for s in sample_requests(tmp_path)]
+    assert len(labels) > 2 and any(lbl.startswith("Known fraud") for lbl in labels)

@@ -36,12 +36,12 @@ def teacher_answers(ctx, rows: list[dict]) -> tuple[list[dict], int]:
 def run(ctx) -> dict:
     c, cfg = ctx.cfg.distill_explainer, ctx.cfg
     student_base = cfg.models.student_explainer
-    gold_train, _ = D.load_gold(cfg.data_dir, cfg.sft_explainer.val_rows)
+    gold_train, _ = ctx.gold()
     rows = random.Random(cfg.seed + 2).sample(gold_train, min(c.max_rows, len(gold_train)))
     rows, accepted = teacher_answers(ctx, rows)
 
     tok = load_tokenizer(student_base)
-    model = train_explainer(ctx, "explainer_student", student_base, tok, rows, c, answer_key="answer")
+    model, checkpoints = train_explainer(ctx, "explainer_student", student_base, tok, rows, c, answer_key="answer")
     adapter = ctx.path("explainer_student", "adapter")
     save_adapter(model, tok, adapter)
     metrics, samples = evaluate_explainer(ctx, model, tok)
@@ -51,4 +51,4 @@ def run(ctx) -> dict:
     merge_adapter(student_base, str(adapter), ctx.path("explainer_student", "merged"), "causal", tok)
 
     return {"student": student_base, "train_rows": len(rows), "teacher_answers_accepted": accepted,
-            "validation": metrics}
+            "validation": metrics, "checkpoints": checkpoints}

@@ -17,3 +17,7 @@ pyarrow==26.0.1
 pyyaml==6.0.3
 requests==2.34.2
 python-dotenv==1.2.4
+# Data governance (redact stage, DR-01 / DR-03). The spaCy NER models are wheels installed by the Dockerfile.
+presidio-analyzer==2.2.366
+spacy==3.8.21
+datasketch==2.0.0

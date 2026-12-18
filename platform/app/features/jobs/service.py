@@ -21,11 +21,10 @@ RUN_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{1,62}$")
 
 
 class JobRequest(BaseModel):
-    profile: str = Field(description="training profile, e.g. smoke, demo_hybrid, demo_llm_scorer")
+    profile: str = Field(description="training profile, e.g. prod_a100 (production) or smoke (test profile)")
     run_name: str | None = Field(None, description="defaults to the profile's run_name")
     overrides: list[str] = Field(default_factory=list, description="dotted key=value, e.g. dpo.max_pairs=200")
     stages: list[str] | None = Field(None, description="subset of stages to (re)run; default = the profile's")
-    reuse_from: str | None = Field(None, description="seed this run from another run's artefacts")
     skip_data_sync: bool = Field(True, description="use the cached Supabase data (sync downloads only changes)")
     allow_existing: bool = Field(False, description="continue in an existing run folder instead of refusing")
 
@@ -40,8 +39,6 @@ class JobService:
         cmd = ["python", "-m", "argus_ft.pipeline", "--config", f"configs/{req.profile}.yaml", "--set", f"run_name={run_name}"]
         for o in req.overrides:
             cmd += ["--set", o]
-        if req.reuse_from:
-            cmd += ["--set", f"reuse_from={req.reuse_from}"]
         if req.stages:
             cmd += ["--stages", ",".join(req.stages)]
         if req.skip_data_sync:
@@ -57,12 +54,6 @@ class JobService:
             unknown = set(req.stages) - set(DEFAULT_LADDER)
             if unknown:
                 raise BadRequest(f"unknown stages: {sorted(unknown)}; known: {DEFAULT_LADDER}")
-        reuse = req.reuse_from or cfg.get("reuse_from")
-        if reuse:
-            if reuse == run_name:
-                raise BadRequest("a run cannot reuse itself")
-            if reuse not in self.c.runs.names():
-                raise BadRequest(f"reuse_from: run '{reuse}' does not exist yet - train it first")
         if any(j["run_name"] == run_name for j in self.c.jobs.active()):
             raise Conflict(f"run '{run_name}' already has a queued or running job")
         if run_name in self.c.runs.names() and not req.allow_existing and not req.stages:
@@ -71,9 +62,11 @@ class JobService:
         return run_name, {**cfg, "run_name": run_name}  # what the job will really run with
 
     def create(self, req: JobRequest) -> dict:
+        if self.c.settings.deployment != "local":
+            raise Conflict("this console runs on AWS: training runs on the Hyperstack training VM (Launch page -> "
+                           "Training VM), not as a local job")
         run_name, cfg = self.validate(req)
         job = self.c.jobs.create(run_name=run_name, profile=req.profile, overrides=req.overrides, stages=req.stages,
-                                 reuse_from=req.reuse_from or cfg.get("reuse_from"),
                                  command=self.build_command(req, run_name))
         # the run exists from this moment (listed, its page loads with the planned ladder), not only once the
         # container has imported torch and written run_start

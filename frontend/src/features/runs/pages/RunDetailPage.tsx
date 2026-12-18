@@ -7,10 +7,11 @@ import { fmt } from "@/shared/lib/utils";
 import { Badge, Button, Card, CardBody, CardHeader, EmptyState, ErrorState, PageHeader, Progress, Skeleton, StatusBadge } from "@/shared/ui/core";
 import { CodeView, JsonView, MarkdownView } from "@/shared/ui/content";
 import { Tabs } from "@/shared/ui/overlays";
+import { RunStatusBadge } from "@/shared/ui/governance";
 import { useArtifacts, useCancelJob, useReportMd, useRun, useRunLive, useSeries, useTailEvents } from "../api";
 import { EventConsole, JobLogConsole } from "../components/Consoles";
 import { LadderTimeline } from "../components/LadderTimeline";
-import { LossChart } from "../components/LossChart";
+import { type Checkpoints, LossChart } from "../components/LossChart";
 import { renderSection } from "../components/sections";
 
 const TRAINING_STAGES = ["pilot", "cpt", "sft_scorer", "sft_explainer", "dpo", "distill_scorer", "distill_explainer"];
@@ -48,6 +49,7 @@ export default function RunDetailPage() {
   const chartStage = selected && series?.series?.[selected]?.length ? selected : data?.current_stage && series?.series?.[data.current_stage]?.length ? data.current_stage : trained[trained.length - 1];
   const events = useMemo(() => [...(tail.data?.events ?? []), ...feed], [tail.data, feed]);
   const resultStages = Object.keys(data?.sections ?? {});
+  const checkpoints = useMemo(() => Object.fromEntries(Object.entries(data?.sections ?? {}).map(([k, v]) => [k, (v as { checkpoints?: Checkpoints } | null)?.checkpoints])), [data?.sections]);
 
   if (error) return <ErrorState error={error} retry={refetch} />;
   if (isLoading || !data) return <div className="space-y-4"><Skeleton className="h-10 w-80" /><Skeleton className="h-64" /></div>;
@@ -59,10 +61,10 @@ export default function RunDetailPage() {
       <PageHeader eyebrow={data.profile?.replace("configs/", "")} title={<span className="flex items-center gap-3">{data.name}<StatusBadge status={data.status} /></span>}
         subtitle={<span className="flex flex-wrap items-center gap-2">
           {data.gate && <Badge tone={data.gate.branch === "LLM" ? "brand" : "violet"}>gate measured {data.gate.decision} · ran {data.gate.branch ?? data.gate.decision}</Badge>}
-          {data.gate?.forced && <Badge tone="warn">demo run, never promotable: {data.gate.forced_reason ?? `branch forced (gate.mode=${data.gate.mode})`}</Badge>}
+          <RunStatusBadge status={data.run_status} reason={data.run_status_reason} />
+          {data.gate?.test_run && data.gate.branch !== data.gate.decision && <Badge tone="warn">test run: ran {data.gate.branch} to exercise every stage</Badge>}
           {data.scorer && <Badge tone="brand">scorer: {data.scorer}</Badge>}
           {data.pilot_winner && <Badge>teacher {fmt.model(data.pilot_winner.teacher)} · {data.pilot_winner.format}</Badge>}
-          {data.reused_from && <Badge tone="violet">reuses {data.reused_from}</Badge>}
           {live && <Badge tone={state === "open" ? "ok" : "warn"} dot>live stream {state}</Badge>}
         </span>}
         actions={<>
@@ -89,7 +91,7 @@ export default function RunDetailPage() {
               <CardBody><LadderTimeline rows={data.ladder} liveProgress={progress} selected={selected} onSelect={setSelected} /></CardBody></Card>
             <div className="space-y-5">
               <Card><CardHeader title={chartStage ? `Training curve · ${stageLabel(chartStage)}` : "Training curves"} subtitle="Loss and learning rate per optimiser step (live while training)" />
-                <CardBody><LossChart series={series?.series ?? {}} stages={chartStage ? [chartStage] : []} /></CardBody></Card>
+                <CardBody><LossChart series={series?.series ?? {}} stages={chartStage ? [chartStage] : []} checkpoints={checkpoints} /></CardBody></Card>
               {selected && data.sections[selected] && (
                 <Card><CardHeader title={`${stageLabel(selected)} · results`} subtitle={STAGE_BY_ID[selected]?.what} /><CardBody>{renderSection(selected, data.sections, data.name)}</CardBody></Card>
               )}

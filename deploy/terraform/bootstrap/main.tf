@@ -121,6 +121,8 @@ resource "aws_iam_role_policy" "iam_scoped" {
         Resource = [
           "arn:aws:iam::${local.account}:role/${var.project}-*",
           "arn:aws:iam::${local.account}:policy/${var.project}-*",
+          "arn:aws:iam::${local.account}:user/${var.project}-*",             # the hand-over upload-only key
+          "arn:aws:iam::${local.account}:instance-profile/${var.project}-*", # the GPU serving host
         ]
       },
       { Sid = "ReadIam", Effect = "Allow", Action = ["iam:Get*", "iam:List*"], Resource = "*" },
@@ -133,7 +135,7 @@ resource "aws_iam_role_policy" "iam_scoped" {
         Resource = "arn:aws:iam::${local.account}:role/${var.project}-github-deploy"
       },
       {
-        # project roles get the project's own policies and the one AWS-managed policy the stack uses, never more
+        # project roles get the project's own policies and the AWS-managed policies the stack uses, never more
         Sid      = "OnlyProjectOrEcsPolicies"
         Effect   = "Deny"
         Action   = "iam:AttachRolePolicy"
@@ -141,6 +143,8 @@ resource "aws_iam_role_policy" "iam_scoped" {
         Condition = { ArnNotLike = { "iam:PolicyARN" = [
           "arn:aws:iam::${local.account}:policy/${var.project}-*",
           "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy",
+          "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore",                 # GPU host: Session Manager, Run Command
+          "arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole", # registrar Lambda in the VPC
         ] } }
       },
     ]

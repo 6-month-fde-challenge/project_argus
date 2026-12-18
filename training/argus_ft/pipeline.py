@@ -1,9 +1,9 @@
 """Run the ARGUS-LM model ladder end to end (the stage order is defined in stages/__init__.py).
 
-  python -m argus_ft.pipeline --config configs/local_demo.yaml                       # whole ladder
-  python -m argus_ft.pipeline --config configs/smoke.yaml                            # tiny sizes, crash test
-  python -m argus_ft.pipeline --config configs/local_demo.yaml --stages distill,quantize,calibrate
-  python -m argus_ft.pipeline --config configs/local_demo.yaml --set dpo.max_pairs=200
+  python -m argus_ft.pipeline --config configs/prod_a100.yaml                        # production run (A100)
+  python -m argus_ft.pipeline --config configs/smoke.yaml                            # test profile: tiny, every stage
+  python -m argus_ft.pipeline --config configs/prod_a100.yaml --stages quantize,calibrate,acceptance,registry
+  python -m argus_ft.pipeline --config configs/prod_a100.yaml --set dpo.max_pairs=200
 
 Steps: 0) sync data from Supabase -> 1..8) run each stage -> write outputs/<run_name>/report.json after every
 stage, so a partial run still leaves a full record of what finished.
@@ -28,14 +28,14 @@ from transformers import set_seed
 from .config import load_config
 from .context import Ctx
 from .events import EventLog
-from .runs import drop_llm_scorer, seed_from
+from .runs import drop_llm_scorer
 from .stages import LADDER
-from .supabase_data import fetch_tables, sync
+from .supabase_data import fetch_tables, have_dataset, sync
 
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="ARGUS-LM training ladder")
-    ap.add_argument("--config", required=True, help="profile YAML, e.g. configs/local_demo.yaml")
+    ap.add_argument("--config", required=True, help="profile YAML, e.g. configs/prod_a100.yaml")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override, e.g. dpo.max_pairs=200")
     ap.add_argument("--stages", help=f"comma-separated subset of: {','.join(LADDER)}")
     ap.add_argument("--no-sync", action="store_true", help="skip the Supabase download step")
@@ -54,7 +54,8 @@ def _stage_worker(config: str, overrides: list[str], name: str, results) -> None
         metrics, status = LADDER[name](ctx), "ok"
     except Exception:
         metrics, status = {"error": traceback.format_exc()}, "failed"
-    results.put({"status": status, "peak_gpu_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2), **metrics})
+    # the runner's own keys last: a stage's metrics can never overwrite its outcome (ok / failed)
+    results.put({**metrics, "status": status, "peak_gpu_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2)})
 
 
 def write_report_md(run_dir) -> None:
@@ -93,19 +94,20 @@ def main() -> None:
 
     ctx = Ctx(cfg)
     gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "none"
-    print(f"=== ARGUS ladder | run={cfg.run_name} | profile={args.config} | gpu={gpu}")
+    kind = "TEST profile: every stage runs, the run is tagged 'test' and never served in production" \
+        if cfg.get("test_run") else "production: the week-8 gate decides the branch"
+    print(f"=== ARGUS ladder | run={cfg.run_name} | profile={args.config} | gpu={gpu}\n    {kind}")
     print(f"    {' -> '.join(stages)}")
 
     report_path = ctx.path("report.json")
     report = json.loads(report_path.read_text()) if report_path.exists() else {"stages": {}}
-    if cfg.get("reuse_from"):  # variant run: start from another run's artefacts, re-run only `stages`
-        report["stages"] = seed_from(ctx.run_dir.parent / cfg.reuse_from, ctx.run_dir, stages)
-        report["reused_from"] = cfg.reuse_from
     report.update({"profile": args.config, "overrides": args.set, "gpu": gpu, "config": cfg})
 
     # 0) data: training files from the storage bucket, feature/label tables from Postgres
     t0 = time.time()
-    if not args.no_sync:
+    if args.no_sync and not have_dataset(cfg.data_dir, cfg.db_dir):
+        print("    no local dataset yet (a fresh machine): downloading it once despite --no-sync")
+    if not args.no_sync or not have_dataset(cfg.data_dir, cfg.db_dir):
         sync(cfg.data_dir)
         fetch_tables(cfg.db_dir)
 

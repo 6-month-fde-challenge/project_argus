@@ -17,7 +17,7 @@ from ..core.errors import UpstreamError
 
 # where the training image expects each folder; the platform mounts the same folders at the same paths
 JOB_MOUNTS = ("/workspace/outputs", "/workspace/data", "/workspace/.hf_cache", "/workspace/configs",
-              "/workspace/argus_ft")
+              "/workspace/argus_ft", "/workspace/argus_features")
 
 
 @dataclass

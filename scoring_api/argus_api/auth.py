@@ -1,8 +1,8 @@
-"""Service and admin bearer tokens (CRD 10 / LLD 4.1; production: mTLS + 15-min JWT, SSO + MFA for admins).
+"""Service and admin bearer tokens (CRD 10 / LLD 4.1; the client's design: mTLS + 15-min JWT, SSO + MFA for admins).
 
-The profile's `api.token` / `api.admin_token` are demo values committed to git. On any host other people can reach
-(a GPU VM, AWS), ARGUS_SCORING_TOKEN / ARGUS_SCORING_ADMIN_TOKEN (.env) replace them; the platform API reads the
-same two variables, so both sides always agree.
+Both tokens are required and come only from the environment (.env locally, Secrets Manager on AWS):
+ARGUS_SCORING_TOKEN for /v1/fraud/, ARGUS_SCORING_ADMIN_TOKEN for /admin/. The service refuses to start without them,
+and the platform and the stream read the same two variables, so every side always agrees.
 """
 from __future__ import annotations
 
@@ -10,13 +10,23 @@ import hmac
 import os
 
 TOKEN_ENV = {"token": "ARGUS_SCORING_TOKEN", "admin_token": "ARGUS_SCORING_ADMIN_TOKEN"}
+MIN_LENGTH = 16
+
+
+class MissingToken(RuntimeError):
+    """A required bearer token is not set (or too short to be a secret)."""
 
 
 def apply_token_env(api) -> None:
-    """Tokens from the environment win over the profile's (in place)."""
+    """Put both tokens from the environment into `api` (in place); raise MissingToken when one is unusable."""
     for key, env in TOKEN_ENV.items():
-        if os.environ.get(env):
-            api[key] = os.environ[env]
+        value = (os.environ.get(env) or "").strip()
+        if len(value) < MIN_LENGTH:
+            raise MissingToken(f"{env} must be set to a random secret of at least {MIN_LENGTH} characters "
+                               "(.env: python -c \"import secrets; print(secrets.token_urlsafe(32))\")")
+        api[key] = value
+    if api["token"] == api["admin_token"]:
+        raise MissingToken("ARGUS_SCORING_TOKEN and ARGUS_SCORING_ADMIN_TOKEN must differ")
 
 
 def bearer_ok(authorization: str | None, token: str) -> bool:

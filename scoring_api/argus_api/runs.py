@@ -1,20 +1,32 @@
-"""Facts about a trained run that serving decisions depend on. Light to import (no torch), unlike deployments."""
+"""Facts about a trained run that serving decisions depend on. Light to import (no torch), unlike deployments.
+
+The status rule itself (candidate / rejected / unverified / test) lives in argus_ft.run_status, shared with training,
+the registry and the platform.
+"""
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
-from argus_ft.branch import check
+from argus_ft.run_status import activation_refusal, shadow_refusal, status
 
 
-class ForcedRunRefused(Exception):
-    """Activating a forced-branch (demo) run where the profile does not allow it (api.allow_forced_runs: false)."""
+class ActivationRefused(Exception):
+    """The run may not be loaded for this use (live, or shadow) by this scoring API (see argus_ft.run_status)."""
 
 
-def forced(run_dir: Path) -> bool:
-    """Not a measured run (argus_ft.branch): the gate was overridden, its decision is missing or forced, or what it
-    serves differs from what the gate measured. Unreadable counts as forced."""
-    return check(Path(run_dir))["forced"]
+def run_status(run_dir: Path) -> tuple[str, str | None]:
+    return status(Path(run_dir))
+
+
+def check_activation(run_dir: Path, test_setup: bool) -> None:
+    if why := activation_refusal(Path(run_dir), test_setup):
+        raise ActivationRefused(f"run '{Path(run_dir).name}' cannot go live: {why}")
+
+
+def check_shadow(run_dir: Path, test_setup: bool) -> None:
+    if why := shadow_refusal(Path(run_dir), test_setup):
+        raise ActivationRefused(f"run '{Path(run_dir).name}' cannot shadow: {why}")
 
 
 def run_max_length(run_dir: Path, default: int) -> int:
@@ -25,7 +37,3 @@ def run_max_length(run_dir: Path, default: int) -> int:
         return int(value) if value else default
     except (OSError, ValueError, TypeError):
         return default
-
-
-def forced_reason(run_dir: Path) -> str | None:
-    return check(Path(run_dir))["reason"]

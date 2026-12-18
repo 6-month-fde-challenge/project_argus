@@ -1,0 +1,3 @@
+# On top of the training image (same torch / transformers stack): what only the online service needs.
+redis==5.2.1        # LLD 3.1 live feature store (pipelined reads, Lua updates)
+boto3==1.36.0       # drift --publish: CloudWatch metrics from the AWS GPU host (instance role)

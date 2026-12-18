@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends
 
 from ...core.container import Container, get_container
 from ...core.errors import BadRequest, UpstreamError
+from ...core.governance import configured_mode
 
 router = APIRouter(tags=["system"])
 
@@ -36,16 +37,35 @@ async def services(c: Container = Depends(get_container)):
             return False
         return await client.up(path)
 
-    scoring, mlflow, explainer, stream = await asyncio.gather(probe("scoring", c.scoring, "/v1/health"),
-                                                              c.mlflow.up("/health", timeout=5.0),
-                                                              probe("explainer", c.explainer, "/health"),
-                                                              c.stream.up("/live/health"))
+    async def scoring_health() -> dict | None:  # the body too: the serving setup and the live run's status
+        if containers.get("scoring", "running") != "running":
+            return None
+        try:
+            status, body = await c.scoring.request("GET", "/v1/health", timeout=2.0)
+        except UpstreamError:
+            return None
+        return body if status < 500 and isinstance(body, dict) else None
+
+    health, mlflow, explainer, stream = await asyncio.gather(scoring_health(), c.mlflow.up("/health", timeout=5.0),
+                                                             probe("explainer", c.explainer, "/health"),
+                                                             c.stream.up("/live/health"))
+    scoring = health is not None
     return {
         "platform": "ok", "docker": docker, "containers": containers,
         "scoring": "ok" if scoring else "down", "explainer": "ok" if explainer else "down",
         "mlflow": "ok" if mlflow else "down", "mlflow_url": c.settings.mlflow_public_url,
         "stream": "ok" if stream else "down",
         "gpu_jobs": [j["run_name"] for j in c.jobs.active() if j["status"] == "running"],
+        # top-bar badge: the setup (production | test = smoke profile), the live run and its status; no live run while
+        # the API is up means payments are decided by fail-open
+        "serving_setup": (health or {}).get("setup") or configured_mode(c)["setup"],
+        "active_run": (health or {}).get("active_run"),
+        "active_run_status": (health or {}).get("active_run_status"),
+        "test_setup": bool(health) and (health or {}).get("setup") == "test",
+        # LLD 3.1: the live feature store (Redis) as the scoring API sees it, and how the scorer is served (item 56)
+        "feature_store": (health or {}).get("feature_store") if isinstance((health or {}).get("feature_store"), dict) else None,
+        "scorer_backend": (health or {}).get("scorer_backend"),
+        "agent": c.ops.agent().get("online", False),
     }
 
 

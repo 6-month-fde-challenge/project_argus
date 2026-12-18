@@ -58,6 +58,86 @@ function DataChecks({ s }: { s: S }) {
   );
 }
 
+const Verdict = ({ passed }: { passed?: boolean }) =>
+  passed == null ? null : <Badge tone={passed ? "ok" : "bad"}>{passed ? "passed" : "failed"}</Badge>;
+
+/* ------------------------------------------------------------------ features (event replay + answer key) */
+function Features({ s }: { s: S }) {
+  const ak = s.answer_key ?? {};
+  const byColumn = Object.entries({ ...(ak.features?.by_column ?? {}), ...(ak.prompts?.by_column ?? {}) }) as [string, number][];
+  const examples = Object.entries({ ...(ak.features?.examples ?? {}), ...(ak.prompts?.examples ?? {}) }) as [string, S[]][];
+  return (
+    <div className="space-y-4">
+      <div className="grid gap-3 sm:grid-cols-4">
+        <Metric label="transactions replayed" value={fmt.int(s.transactions)} />
+        <Metric label="payment outcomes" value={fmt.int(s.outcomes)} />
+        <Metric label="feature mismatch rate" value={fmt.num(ak.mismatch_rate?.features, 6)} tone={ak.mismatch_rate?.features ? "text-bad" : "text-ok"} />
+        <Metric label="prompt mismatch rate" value={fmt.num(ak.mismatch_rate?.prompts, 6)} tone={ak.mismatch_rate?.prompts ? "text-bad" : "text-ok"} />
+      </div>
+      <Card>
+        <CardHeader title={<span className="flex items-center gap-2">Answer key <Verdict passed={ak.passed} /></span>}
+          subtitle={`The replay (the same library the live API uses, ${s.feature_version ?? "?"}) against the dataset's own features and prompts; at most ${fmt.num(ak.max_mismatch_rate, 4)} may differ (FR-FE-02, LLD 6.4)`} />
+        <CardBody className="space-y-3">
+          <KeyValue data={{ "columns checked": (ak.columns ?? []).length, "float tolerance": ak.float_abs_tol,
+            "FE-08 rates frozen at": s.mcc_encoder_frozen_at, ...Object.fromEntries(Object.entries(s.by_split ?? {}).map(([k, v]) => [`rows · ${k}`, v])) }} />
+          {byColumn.length > 0 && <Table head={["column", "rows that differ"]} rows={byColumn.map(([c, n]) => [c, fmt.int(n)])} />}
+          {examples.slice(0, 3).map(([c, xs]) => (
+            <div key={c} className="text-xs"><div className="mb-1 font-medium">{c}</div>
+              {xs.slice(0, 3).map((x, i) => <div key={i} className="font-mono text-[11px] text-muted">{String(x.transaction_id ?? "")} · replayed {JSON.stringify(x.replayed)} · dataset {JSON.stringify(x.dataset)}</div>)}
+            </div>
+          ))}
+        </CardBody>
+      </Card>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ redaction + de-duplication */
+function Redact({ s }: { s: S }) {
+  const tokens = Object.entries(s.tokens ?? {}) as [string, { before: number; after: number }][];
+  const audit = s.audit ?? {}, dedup = s.dedup ?? {};
+  return (
+    <div className="space-y-4">
+      <div className="grid gap-3 sm:grid-cols-4">
+        <Metric label="CPT documents kept" value={`${fmt.int(dedup.after)} / ${fmt.int(dedup.before)}`} />
+        <Metric label="near-duplicates removed" value={fmt.int(dedup.removed)} />
+        <Metric label="entities masked" value={fmt.int(Object.values(s.redacted?.entities ?? {}).reduce((a: number, b) => a + Number(b), 0))} />
+        <Metric label="leak audit" value={audit.passed ? "clean" : `${fmt.int(audit.leaking_docs)} leaking`} tone={audit.passed ? "text-ok" : "text-bad"} />
+      </div>
+      <div className="grid gap-4 lg:grid-cols-2">
+        <Card><CardHeader title="Masked entities" subtitle={`Presidio${s.engine?.spacy_model ? ` + ${s.engine.spacy_model}` : ""}, score >= ${s.engine?.score_threshold ?? "?"} (DR-03)`} />
+          <CardBody className="space-y-3">
+            <Table head={["entity", "masked"]} rows={Object.entries(s.redacted?.entities ?? {}).map(([k, v]) => [k, fmt.int(v as number)])} />
+            <KeyValue data={Object.fromEntries(Object.entries(s.redacted?.changed ?? {}).map(([k, v]) => [`texts changed · ${k}`, v]))} />
+          </CardBody>
+        </Card>
+        <Card><CardHeader title="Training tokens" subtitle={`${dedup.method ?? "near-duplicate removal"}, Jaccard >= ${dedup.threshold ?? "?"} (TR-DATA-03)`} />
+          <CardBody className="space-y-3">
+            <Table head={["corpus", "before", "after"]} rows={tokens.map(([k, v]) => [k, fmt.int(v.before), fmt.int(v.after)])} />
+            <KeyValue data={{ ...Object.fromEntries(Object.entries(dedup.removed_by_source ?? {}).map(([k, v]) => [`removed · ${k}`, v])),
+              ...Object.fromEntries(Object.entries(audit.by_entity ?? {}).map(([k, v]) => [`audit hit · ${k}`, v])), "audited texts": audit.docs }} />
+          </CardBody>
+        </Card>
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ memorisation (FR-ML-13) */
+function Memorisation({ s }: { s: S }) {
+  const models = Object.entries(s.models ?? {}) as [string, S][];
+  return (
+    <Card>
+      <CardHeader title={<span className="flex items-center gap-2">Verbatim memorisation <Verdict passed={s.passed} /></span>}
+        subtitle={`Each served model continues ${s.prefix_tokens ?? "?"}-token prefixes of training texts; ${s.min_run ?? 8}+ reproduced tokens is a leak, at most ${fmt.num((s.max_leak_rate ?? 0) * 100, 2)}% allowed (FR-ML-13)`} />
+      <CardBody>
+        <Table head={["model", "probes", "leaks", "leak rate", "longest verbatim run"]}
+          rows={models.map(([k, m]) => [k, fmt.int(m.samples), fmt.int(m.leaks), `${fmt.num((m.leak_rate ?? 0) * 100, 3)}%`, fmt.int(m.longest_run)])} />
+      </CardBody>
+    </Card>
+  );
+}
+
 /* ------------------------------------------------------------------ xgboost */
 function Xgboost({ s }: { s: S }) {
   const feats = Object.entries(s.top_features ?? {}) as [string, number][];
@@ -127,7 +207,7 @@ function Gate({ s }: { s: S }) {
       <div className="space-y-3">
         <Metric label="measured decision" value={<Badge tone={llm ? "brand" : "violet"}>{s.decision}</Badge>} />
         <Metric label="uplift" value={`${s.uplift >= 0 ? "+" : ""}${fmt.num(s.uplift)}`} tone={llm ? "text-ok" : "text-warn"} />
-        <Metric label="branch taken" value={<span className="text-base">{s.branch ?? s.decision}{s.mode && s.mode !== "auto" ? ` (mode=${s.mode})` : ""}</span>} />
+        <Metric label="branch taken" value={<span className="text-base">{s.branch ?? s.decision}{s.test_run && s.branch && s.branch !== s.decision ? " (test run)" : ""}</span>} />
       </div>
     </div>
   );
@@ -325,6 +405,9 @@ function Generic({ s }: { s: S }) {
 
 export const SECTION_RENDERERS: Record<string, (p: { s: S; sections: S; run: string }) => ReactNode> = {
   data_checks: ({ s }) => <DataChecks s={s} />,
+  features: ({ s }) => <Features s={s} />,
+  redact: ({ s }) => <Redact s={s} />,
+  memorisation: ({ s }) => <Memorisation s={s} />,
   xgboost: ({ s }) => <Xgboost s={s} />,
   pilot: ({ s }) => <Pilot s={s} />,
   gate: ({ s }) => <Gate s={s} />,

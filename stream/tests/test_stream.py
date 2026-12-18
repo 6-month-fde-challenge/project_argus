@@ -1,5 +1,6 @@
-"""Stream service: generator, Fraud Model API client + fail-open rule, actions, analytics store, API, and the Kinesis
-bus (moto, in memory). No network, no AWS account, no model."""
+"""Stream service: generator, Fraud Model API client + fail-open rule, actions, analytics store, API, and every AWS call
+(Kinesis, SNS, CloudWatch, S3) against Floci, the local AWS emulator (tests/conftest.py). No AWS account, no model; the
+Fraud Model API is an httpx mock transport."""
 from __future__ import annotations
 
 import json
@@ -14,8 +15,11 @@ from fastapi.testclient import TestClient
 from argus_stream import FAIL_OPEN_LIMIT, action_for
 from argus_stream.bus import stream_epoch
 from argus_stream.generator import FRAUD_TYPES, HoldoutSource, SyntheticSource, make_source
-from argus_stream.processor import BREAKER_OPEN_S, Metrics, Processor, ScoringClient, fail_open, score_event
+from argus_stream.processor import (BREAKER_OPEN_S, Metrics, Processor, ScoringClient, fail_open, outcome_of,
+                                    score_event)
 from argus_stream.store import Store
+
+from .conftest import drain, wait_gone
 
 ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 MCC = {"education", "electronics", "food", "gaming", "gift_cards", "grocery", "healthcare", "other", "quick_commerce",
@@ -46,19 +50,19 @@ def test_synthetic_events_are_valid_crd_requests_with_ground_truth():
     assert len({e["ring_id"] for e in wave}) == 1  # one ring per attack wave
 
 
-def test_fraud_patterns_carry_the_signals_the_api_sees(monkeypatch):
-    monkeypatch.setenv("TRANSACTION_TIME", "pattern")
+def test_fraud_patterns_carry_the_signals_the_api_sees():
     g = SyntheticSource(seed=1)
     takeover = g.fraud("account_takeover")["request"]
-    assert datetime.fromisoformat(takeover["transaction_time"]).hour < 5  # R03 odd hour
     assert takeover["customer_location"]["city"] != takeover["merchant_location"]["city"]  # R02 geo mismatch
+    assert takeover["device_id"].startswith("D_RING")  # R01 new device: the ring's, not the customer's
     assert g.fraud("mule_account")["request"]["account_age"] <= 20  # R06 new account
+    assert g.fraud("card_testing")["request"]["transaction_amount"] <= 250  # many small payments
 
 
-def test_transaction_time_now_mode_fits_the_15_minute_window(monkeypatch):
-    monkeypatch.setenv("TRANSACTION_TIME", "now")
+def test_every_event_is_stamped_now_and_fits_the_15_minute_window():
     g = SyntheticSource(seed=2)
-    for e in [g.fraud("account_takeover") for _ in range(20)]:
+    events = [g.fraud(kind) for kind in FRAUD_TYPES] + [g.genuine() for _ in range(20)]
+    for e in events:
         when = datetime.fromisoformat(e["request"]["transaction_time"])
         assert abs(datetime.now(timezone.utc) - when) < timedelta(minutes=1)
 
@@ -75,6 +79,33 @@ def test_holdout_replay_keeps_the_dataset_ids(tmp_path):
     assert e["source"] == "holdout" and e["request"]["transaction_id"].startswith("TX_")
     assert_crd_request(e["request"])
     assert all(x["fraud_label"] == 1 for x in src.burst(5))
+
+
+def test_holdout_replay_from_the_s3_data_bucket(floci, tmp_path):
+    """On AWS, DATASET_URI is s3://<data bucket>/holdout/ (ops.py dataset seeds it): downloaded once, then replayed."""
+    import shutil
+    from pathlib import Path
+    pd.DataFrame([{
+        "transaction_id": f"TX_S3{i:08d}", "customer_id": "C_s3", "transaction_amount": 120.0, "merchant_category": "food",
+        "transaction_time": pd.Timestamp("2026-01-05T10:00:00Z"), "device_id": "D_1", "customer_age": 41,
+        "customer_location": None, "merchant_location": None, "account_age": 90, "fraud_label": int(i == 0)}
+        for i in range(4)]).to_parquet(tmp_path / "part-0.parquet")
+    s3, bucket = floci.client("s3"), floci.name("argus-test-data")
+    s3.create_bucket(Bucket=bucket, CreateBucketConfiguration={"LocationConstraint": "ap-south-1"})
+    local = Path("/tmp/argus-holdout")  # where HoldoutSource downloads to
+    shutil.rmtree(local, ignore_errors=True)
+    try:
+        s3.upload_file(str(tmp_path / "part-0.parquet"), bucket, "holdout/part-0.parquet")
+        s3.put_object(Bucket=bucket, Key="holdout/_SUCCESS", Body=b"")      # not a parquet: not downloaded
+        s3.put_object(Bucket=bucket, Key="other/part-9.parquet", Body=b"")  # outside the prefix
+        src = HoldoutSource(f"s3://{bucket}/holdout/", seed=1)
+        assert len(src.rows) == 4 and sorted(p.name for p in local.iterdir()) == ["part-0.parquet"]
+        assert src.next()["request"]["transaction_id"].startswith("TX_S3")
+    finally:
+        shutil.rmtree(local, ignore_errors=True)
+        for key in ("holdout/part-0.parquet", "holdout/_SUCCESS", "other/part-9.parquet"):
+            s3.delete_object(Bucket=bucket, Key=key)
+        s3.delete_bucket(Bucket=bucket)
 
 
 def test_missing_holdout_falls_back_to_synthetic(monkeypatch, tmp_path):
@@ -221,6 +252,9 @@ def test_processor_publishes_every_decision():
 
 
 class NullProducer:
+    """Where the decisions go when a test is about the processor's logic, not Kinesis (the Kinesis path itself is
+    tested on Floci below): records what was produced."""
+
     def __init__(self):
         self.sent = []
 
@@ -236,7 +270,7 @@ class NullProducer:
 
 def test_shadow_runs_after_the_decision_is_published_and_never_decides(tmp_path):
     client = client_for(decision="ALLOW")
-    client.shadow_run = "argus_demo_hybrid"
+    client.shadow_run = "argus_prod_a100"
     store, producer = Store(str(tmp_path / "s.db")), NullProducer()
     p = Processor(store, client, kinesis=object())
     records = p.handle([event(label=0), event(label=1)], producer)
@@ -244,7 +278,7 @@ def test_shadow_runs_after_the_decision_is_published_and_never_decides(tmp_path)
     assert all("shadow_decision" not in v for v in producer.sent)  # published before the shadow is even asked
     assert p.last_shadow_job.result(timeout=10) == 2
     stored = store.recent(2)
-    assert {(r["shadow_run"], r["shadow_decision"]) for r in stored} == {("argus_demo_hybrid", "BLOCK")}
+    assert {(r["shadow_run"], r["shadow_decision"]) for r in stored} == {("argus_prod_a100", "BLOCK")}
     s = store.summary(60)["shadow"][0]
     assert s["n"] == 2 and s["agreement"] == 0 and s["live_recall"] == 0 and s["shadow_recall"] == 1
     assert s["shadow_precision_at_block"] == 0.5 and s["model_version"] == "argus-xgb-shadow"
@@ -282,40 +316,86 @@ def test_a_malformed_event_or_reply_never_stops_the_stream():
     assert rec["decision_source"] == "FAIL_OPEN" and client.status == "bad reply"
 
 
-def test_block_alerts_are_queued_not_dropped(monkeypatch):
-    sent = []
+def sns_inbox(floci):
+    """An SNS topic with an SQS queue subscribed to it -> (topic arn, read(n) -> the n messages' JSON, cleanup)."""
+    sns, sqs = floci.client("sns"), floci.client("sqs")
+    topic = sns.create_topic(Name=floci.name("argus-test-actions"))["TopicArn"]
+    url = sqs.create_queue(QueueName=floci.name("argus-test-inbox"))["QueueUrl"]
+    arn = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+    sns.subscribe(TopicArn=topic, Protocol="sqs", Endpoint=arn)
 
-    class FakeSns:
-        def publish(self, **kw):
-            sent.append(json.loads(kw["Message"]))
+    def read(n: int) -> list[dict]:
+        out: list = []
+        for _ in range(10):
+            for m in sqs.receive_message(QueueUrl=url, MaxNumberOfMessages=10, WaitTimeSeconds=1).get("Messages", []):
+                out.append(json.loads(json.loads(m["Body"])["Message"]))
+                sqs.delete_message(QueueUrl=url, ReceiptHandle=m["ReceiptHandle"])
+            if len(out) >= n:
+                break
+        return out
 
+    def cleanup():
+        sqs.delete_queue(QueueUrl=url)
+        sns.delete_topic(TopicArn=topic)
+    return topic, read, cleanup
+
+
+def test_block_alerts_are_queued_not_dropped(floci):
+    """CRD 10.4 BLOCK_AND_ALERT: every BLOCK reaches SNS, at most one message a second (Processor._notify, real SNS)."""
+    topic, read, cleanup = sns_inbox(floci)
+    try:
+        p = Processor(Store(":memory:"), client_for(decision="BLOCK"), kinesis=object())
+        p.sns_topic = topic                           # the client is created from the environment, as on Fargate
+        p.handle([event()], NullProducer())           # first window: published at once
+        p.handle([event(), event()], NullProducer())  # within 1 s: queued
+        assert [m["count"] for m in read(1)] == [1] and len(p.pending_blocks) == 2
+        p.last_sns -= 2
+        p._notify([])                                 # next window: everything queued goes out
+        second = read(1)
+        assert [m["count"] for m in second] == [2] and p.pending_blocks == []
+        assert second[0]["action"] == "BLOCK_AND_ALERT" and len(second[0]["transactions"]) == 2
+    finally:
+        cleanup()
+
+
+def test_the_local_stream_creates_its_alert_topic_like_its_streams(floci, monkeypatch):
+    """docker compose sets SNS_ACTIONS_TOPIC_ARN so BLOCK alerts show in Floci; nothing created that topic, so every
+    alert failed and was kept for retry. With KINESIS_CREATE=1 (local only) the stream creates it, as its streams."""
+    monkeypatch.setenv("KINESIS_CREATE", "1")
+    sns = floci.client("sns")
+    name = floci.name("argus-test-local-actions")
     p = Processor(Store(":memory:"), client_for(decision="BLOCK"), kinesis=object())
-    p.sns_topic, p.sns = "arn:aws:sns:ap-south-1:0:argus-prod-fraud-actions", FakeSns()
-    p.handle([event()], NullProducer())          # first window: published at once
-    p.handle([event(), event()], NullProducer())  # within 1 s: queued
-    assert [m["count"] for m in sent] == [1] and len(p.pending_blocks) == 2
-    p.last_sns -= 2
-    p._notify([])                                 # next window: everything queued goes out
-    assert [m["count"] for m in sent] == [1, 2] and p.pending_blocks == []
+    p.sns_topic = f"arn:aws:sns:ap-south-1:000000000000:{name}"
+    try:
+        p.handle([event()], NullProducer())
+        assert p.pending_blocks == []                                    # published, not kept for a retry
+        assert p.sns_topic in [t["TopicArn"] for t in sns.list_topics()["Topics"]]
+    finally:
+        sns.delete_topic(TopicArn=p.sns_topic)
 
 
-def test_producer_flush_keeps_records_produced_meanwhile():
-    from argus_stream.bus import KinesisProducer
+def test_producer_flush_keeps_records_produced_meanwhile(floci, streams):
+    from argus_stream.bus import KinesisProducer, ShardReader, ensure_streams, kinesis_client
+    tx, _ = streams
+    kin = kinesis_client()
+    ensure_streams(kin, [tx])
 
-    class SlowKinesis:
-        def __init__(self):
-            self.records = []
+    class ProduceDuringSend:
+        """The real Floci client; a record is produced while PutRecords is on its way (another thread would)."""
+        def __getattr__(self, name):
+            return getattr(kin, name)
 
-        def put_records(self, StreamName, Records):
-            producer.produce("s", key="k", value={"late": True})  # arrives while a flush is sending
-            self.records += Records
-            return {"FailedRecordCount": 0, "Records": [{} for _ in Records]}
+        def put_records(self, **kw):
+            if not producer.buffer:
+                producer.produce(tx, key="k", value={"late": True})
+            return kin.put_records(**kw)
 
-    kinesis = SlowKinesis()
-    producer = KinesisProducer(kinesis)
-    producer.produce("s", key="k", value={"early": True})
-    assert producer.flush() == 1 and len(producer.buffer["s"]) == 1  # the record produced mid-flush is kept
-    assert producer.flush() == 1 and [json.loads(r["Data"]) for r in kinesis.records] == [{"early": True}, {"late": True}]
+    producer = KinesisProducer(ProduceDuringSend())
+    producer.produce(tx, key="k", value={"early": True})
+    assert producer.flush() == 1 and len(producer.buffer[tx]) == 1  # the record produced mid-flush is kept
+    assert producer.flush() == 1
+    got = drain(ShardReader(tx, kin, start="TRIM_HORIZON"), 2)
+    assert [{k: v for k, v in e.items() if not k.startswith("_")} for e in got] == [{"early": True}, {"late": True}]
 
 
 def test_an_old_store_gains_the_new_columns(tmp_path):
@@ -398,12 +478,12 @@ def test_api_sets_the_shadow_run(api):
     assert client.post("/live/api/shadow", json={"run": "run_b"}, headers=key).status_code == 503  # no processor yet
     module.S["processor"] = Processor(module.S["store"], client_for(), kinesis=object())
     assert client.post("/live/api/shadow", json={"run": "../etc"}, headers=key).status_code == 422
-    assert client.post("/live/api/shadow", json={"run": "argus_demo_hybrid"}, headers=key).json() == {"shadow_run": "argus_demo_hybrid"}
-    assert client.get("/live/api/state", headers=key).json()["scoring"]["shadow_run"] == "argus_demo_hybrid"
+    assert client.post("/live/api/shadow", json={"run": "argus_prod_a100"}, headers=key).json() == {"shadow_run": "argus_prod_a100"}
+    assert client.get("/live/api/state", headers=key).json()["scoring"]["shadow_run"] == "argus_prod_a100"
     assert client.post("/live/api/shadow", json={"run": None}, headers=key).json() == {"shadow_run": None}
 
 
-# ------------------------------------------------------------------ Kinesis bus (moto, in memory)
+# ------------------------------------------------------------------ Kinesis bus (Floci)
 def test_clients_use_aws_region_like_ecs_and_compose_set_it(monkeypatch):
     from argus_stream.bus import aws_client
     monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
@@ -413,30 +493,20 @@ def test_clients_use_aws_region_like_ecs_and_compose_set_it(monkeypatch):
 
 
 
-def test_kinesis_round_trip(monkeypatch):
-    from moto import mock_aws
-    monkeypatch.setenv("AWS_DEFAULT_REGION", "ap-south-1")
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+def test_kinesis_round_trip(floci, streams, monkeypatch):
     monkeypatch.setenv("KINESIS_CREATE", "1")
-    monkeypatch.delenv("KINESIS_ENDPOINT", raising=False)
-    with mock_aws():
-        from argus_stream import STREAM_TX
-        from argus_stream.bus import KinesisProducer, ShardReader, kinesis_client
-        client = kinesis_client()
-        producer = KinesisProducer(client)
-        reader = ShardReader(STREAM_TX, client, start="TRIM_HORIZON")
-        assert stream_epoch(client, STREAM_TX)
-        sent = [SyntheticSource(seed=9).next() for _ in range(25)]
-        for e in sent:
-            producer.produce(STREAM_TX, key=e["request"]["customer_id"], value=e)
-        assert producer.flush() == 25 and producer.sent == 25
-        got: list = []
-        for _ in range(5):
-            batch, _ = reader.read()
-            got += batch
-            reader.next_call.clear()
-        assert [e["event_id"] for e in got] == [e["event_id"] for e in sent]
+    from argus_stream.bus import KinesisProducer, ShardReader, kinesis_client
+    tx, _ = streams
+    client = kinesis_client()
+    producer = KinesisProducer(client)            # KINESIS_CREATE=1: creates both streams, as the local service does
+    reader = ShardReader(tx, client, start="TRIM_HORIZON")
+    assert stream_epoch(client, tx)
+    sent = [SyntheticSource(seed=9).next() for _ in range(25)]
+    for e in sent:
+        producer.produce(tx, key="one-customer", value=e)  # one partition key: Kinesis keeps them in order
+    assert producer.flush() == 25 and producer.sent == 25
+    got = drain(reader, 25)
+    assert [e["event_id"] for e in got] == [e["event_id"] for e in sent]
 
 
 def tagged(seq: int, shard: str = "shardId-000000000000", **kw) -> dict:
@@ -447,6 +517,8 @@ def tagged(seq: int, shard: str = "shardId-000000000000", **kw) -> dict:
 
 def test_a_refused_publish_stores_nothing_and_keeps_the_checkpoint():
     class RefusingProducer(NullProducer):
+        """Kinesis refusing records after its retries (throttling): an error Floci cannot be made to return."""
+
         def flush(self):
             raise RuntimeError("Kinesis refused 2 of 2 records")
 
@@ -473,7 +545,7 @@ def test_a_running_shadow_job_is_not_queued_behind():
     import threading as th
     gate = th.Event()
     client = client_for(decision="ALLOW")
-    client.shadow_run = "argus_demo_hybrid"
+    client.shadow_run = "argus_prod_a100"
     p = Processor(Store(":memory:"), client, kinesis=object())
     p._shadow = lambda requests: gate.wait(10) and len(requests)  # a slow shadow
     p.handle([event()], NullProducer())
@@ -484,41 +556,34 @@ def test_a_running_shadow_job_is_not_queued_behind():
     first.result(timeout=10)
 
 
-def test_restart_resumes_after_the_checkpoint(monkeypatch):
-    from moto import mock_aws
-    monkeypatch.setenv("AWS_DEFAULT_REGION", "ap-south-1")
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+def test_restart_resumes_after_the_checkpoint(floci, streams, monkeypatch):
     monkeypatch.setenv("KINESIS_CREATE", "1")
-    monkeypatch.delenv("KINESIS_ENDPOINT", raising=False)
-    with mock_aws():
-        from argus_stream import STREAM_TX
-        from argus_stream.bus import KinesisProducer, ShardReader, kinesis_client
-        kin = kinesis_client()
-        producer = KinesisProducer(kin)
-        sent = [SyntheticSource(seed=3).next() for _ in range(6)]
-        for e in sent:
-            producer.produce(STREAM_TX, key=e["request"]["customer_id"], value=e)
-        producer.flush()
-        store = Store(":memory:")
-        p = Processor(store, client_for(), kinesis=kin)
-        p.tx_epoch = stream_epoch(kin, STREAM_TX)
-        assert p.resume_point(p.tx_epoch, 0) == "LATEST"  # first start: this stream is recorded
-        reader = ShardReader(STREAM_TX, kin, start="TRIM_HORIZON")
-        got, _ = reader.read()
-        p.handle(got[:4], producer)  # the process dies after 4 of 6
-        resumed = ShardReader(STREAM_TX, kin, start="LATEST", checkpoints=store.checkpoints())
-        rest, _ = resumed.read()
-        assert [e["event_id"] for e in rest] == [e["event_id"] for e in sent[4:]]
+    from argus_stream.bus import KinesisProducer, ShardReader, kinesis_client
+    tx, _ = streams
+    kin = kinesis_client()
+    producer = KinesisProducer(kin)
+    sent = [SyntheticSource(seed=3).next() for _ in range(6)]
+    for e in sent:
+        producer.produce(tx, key="one-customer", value=e)
+    producer.flush()
+    store = Store(":memory:")
+    p = Processor(store, client_for(), kinesis=kin)
+    p.tx_epoch = stream_epoch(kin, tx)
+    assert p.resume_point(p.tx_epoch, 0) == "LATEST"  # first start: this stream is recorded
+    got = drain(ShardReader(tx, kin, start="TRIM_HORIZON"), 6)
+    p.handle(got[:4], producer)  # the process dies after 4 of 6
+    resumed = ShardReader(tx, kin, start="LATEST", checkpoints=store.checkpoints())
+    rest = drain(resumed, 2)
+    assert [e["event_id"] for e in rest] == [e["event_id"] for e in sent[4:]]
 
-        # Fargate: a new task with an empty store gets the checkpoints back from the decisions stream
-        fresh = Store(":memory:")
-        q = Processor(fresh, client_for(), kinesis=kin)
-        q.tx_epoch = p.tx_epoch
-        monkeypatch.setenv("REBUILD_FROM_STREAM", "1")
-        assert q.rebuild(max_seconds=20) == 4 and fresh.checkpoints() == store.checkpoints()
-        assert q.resume_point(q.tx_epoch, fresh.last_event_ts()) != "TRIM_HORIZON"
-        assert fresh.checkpoints() == store.checkpoints()  # same stream: the precise resume point survives
+    # Fargate: a new task with an empty store gets the checkpoints back from the decisions stream
+    fresh = Store(":memory:")
+    q = Processor(fresh, client_for(), kinesis=kin)
+    q.tx_epoch = p.tx_epoch
+    monkeypatch.setenv("REBUILD_FROM_STREAM", "1")
+    assert q.rebuild(max_seconds=20) == 4 and fresh.checkpoints() == store.checkpoints()
+    assert q.resume_point(q.tx_epoch, fresh.last_event_ts()) != "TRIM_HORIZON"
+    assert fresh.checkpoints() == store.checkpoints()  # same stream: the precise resume point survives
 
 
 @pytest.mark.parametrize("amount", [500.0, 50_000.0])
@@ -535,48 +600,42 @@ def test_a_rejected_token_holds_every_payment_and_never_fails_open(amount):
     assert m.counts["AuthErrors"] == 2 and m.counts["FailOpen"] == 0
 
 
-def test_a_recreated_stream_never_inherits_old_checkpoints(monkeypatch):
+def test_a_recreated_stream_never_inherits_old_checkpoints(floci, streams, monkeypatch):
     """A restarted Kinesis emulator or a replaced stream numbers records from the start again: an old checkpoint
     would silently skip the new stream's first records."""
-    from moto import mock_aws
-    monkeypatch.setenv("AWS_DEFAULT_REGION", "ap-south-1")
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
     monkeypatch.setenv("KINESIS_CREATE", "1")
-    monkeypatch.delenv("KINESIS_ENDPOINT", raising=False)
-    with mock_aws():
-        import time as _time
-        from argus_stream import STREAM_TX
-        from argus_stream.bus import KinesisProducer, ShardReader, kinesis_client
-        kin = kinesis_client()
-        producer = KinesisProducer(kin)
-        store = Store(":memory:")
-        p = Processor(store, client_for(), kinesis=kin)
-        p.tx_epoch = stream_epoch(kin, STREAM_TX)
-        p.resume_point(p.tx_epoch, 0)
-        for e in [SyntheticSource(seed=4).next() for _ in range(5)]:
-            producer.produce(STREAM_TX, key="c", value=e)
-        producer.flush()
-        got, _ = ShardReader(STREAM_TX, kin, start="TRIM_HORIZON").read()
-        p.handle(got, producer)
-        assert store.checkpoints()
+    import time as _time
+    from argus_stream.bus import KinesisProducer, ShardReader, kinesis_client
+    tx, _ = streams
+    kin = kinesis_client()
+    producer = KinesisProducer(kin)
+    store = Store(":memory:")
+    p = Processor(store, client_for(), kinesis=kin)
+    p.tx_epoch = stream_epoch(kin, tx)
+    p.resume_point(p.tx_epoch, 0)
+    for e in [SyntheticSource(seed=4).next() for _ in range(5)]:
+        producer.produce(tx, key="c", value=e)
+    producer.flush()
+    got = drain(ShardReader(tx, kin, start="TRIM_HORIZON"), 5)
+    p.handle(got, producer)
+    assert store.checkpoints()
 
-        _time.sleep(1.1)  # the creation time has one-second resolution
-        kin.delete_stream(StreamName=STREAM_TX)
-        _time.sleep(0.2)
-        KinesisProducer(kin)  # KINESIS_CREATE=1 recreates it, as the restarted service does
-        fresh = [SyntheticSource(seed=5).next() for _ in range(3)]
-        for e in fresh:
-            producer.produce(STREAM_TX, key="c", value=e)
-        producer.flush()
+    _time.sleep(1.1)  # the creation time has one-second resolution
+    kin.delete_stream(StreamName=tx)
+    wait_gone(kin, tx)
+    KinesisProducer(kin)  # KINESIS_CREATE=1 recreates it, as the restarted service does
+    fresh = [SyntheticSource(seed=5).next() for _ in range(3)]
+    for e in fresh:
+        producer.produce(tx, key="c", value=e)
+    producer.flush()
 
-        epoch = stream_epoch(kin, STREAM_TX)
-        assert epoch != p.tx_epoch
-        start = p.resume_point(epoch, store.last_event_ts())
-        assert start == "TRIM_HORIZON" and store.checkpoints() == {}
-        reader = ShardReader(STREAM_TX, kin, start=start, checkpoints=store.checkpoints())
-        new, _ = reader.read()
-        assert [e["event_id"] for e in new] == [e["event_id"] for e in fresh]  # none skipped
+    epoch = stream_epoch(kin, tx)
+    assert epoch != p.tx_epoch
+    start = p.resume_point(epoch, store.last_event_ts())
+    assert start == "TRIM_HORIZON" and store.checkpoints() == {}
+    reader = ShardReader(tx, kin, start=start, checkpoints=store.checkpoints())
+    new = drain(reader, 3)
+    assert [e["event_id"] for e in new] == [e["event_id"] for e in fresh]  # none skipped
 
 
 def test_a_store_without_a_recorded_stream_resumes_by_time():
@@ -585,3 +644,140 @@ def test_a_store_without_a_recorded_stream_resumes_by_time():
     p = Processor(store, client_for(), kinesis=object())
     assert p.resume_point("2026-11-23T14:47:00+00:00", 1000.0) == 995.0 and store.checkpoints() == {}
     assert store.get_meta("tx_stream_epoch") == "2026-11-23T14:47:00+00:00"
+
+
+def health_api(**health) -> ScoringClient:
+    body = {"status": "ok", "scorer": "ok", "model_version": "m", "active_run": "argus_prod_a100", **health}
+    return ScoringClient("http://scoring:8080", "tok", transport=httpx.MockTransport(lambda r: httpx.Response(200, json=body)))
+
+
+@pytest.mark.parametrize("health,setup,status", [
+    ({"setup": "production", "active_run_status": "candidate"}, "production", "candidate"),
+    ({"setup": "test", "active_run_status": "test"}, "test", "test"),
+    ({"setup": "production", "active_run_status": "candidate", "scorer": "down"}, "production", None),  # fail-open
+    ({}, None, None),                                                  # an API that cannot say
+])
+def test_the_stream_shows_what_the_api_serves(health, setup, status):
+    client = health_api(**health)
+    client.check()
+    assert (client.setup, client.active_run_status) == (setup, status)
+
+
+def test_stream_metrics_reach_cloudwatch_and_no_demo_gauge_is_published(floci):
+    """The metrics the CloudWatch alarms watch (deploy/terraform/monitoring.tf), incl. raw ApiLatency values for the
+    p99 alarm (OBJ-10), land in the namespace; there is no demo-model gauge."""
+    from datetime import datetime, timedelta, timezone
+    ns = floci.name("Argus/test")
+    m = Metrics(ns)
+    m.add([score_event(event(500.0), client_for(decision="ALLOW")) for _ in range(3)])
+    m.add([score_event(event(50_000.0), client_for(decision="BLOCK"))])
+    m.flush(lag_ms=40, force=True)
+    cw = floci.client("cloudwatch")
+    names = {x["MetricName"] for x in cw.list_metrics(Namespace=ns)["Metrics"]}
+    assert set(Metrics.NAMES) | {"StreamLagMs", "ApiLatency"} <= names and "DemoModelServing" not in names
+    now = datetime.now(timezone.utc)
+    stat = lambda name, s: cw.get_metric_statistics(  # noqa: E731
+        Namespace=ns, MetricName=name, Dimensions=[{"Name": "Service", "Value": "stream"}], StartTime=now - timedelta(minutes=5),
+        EndTime=now + timedelta(minutes=5), Period=600, Statistics=[s])["Datapoints"]
+    assert sum(d["Sum"] for d in stat("Transactions", "Sum")) == 4 and sum(d["Sum"] for d in stat("Blocked", "Sum")) == 1
+    assert sum(d["SampleCount"] for d in stat("ApiLatency", "SampleCount")) == 4  # every latency value, not one average
+
+
+def test_mode_refresh_never_touches_the_breaker():
+    client = health_api(setup="test", active_run_status="test")
+    client.open_until = 0.0
+    client.refresh_mode(every_s=0)
+    assert client.setup == "test" and client.open_until == 0.0
+
+
+def test_the_stream_refuses_to_start_without_the_scoring_token(monkeypatch):
+    from argus_stream.processor import client_from_env
+    monkeypatch.setenv("SCORING_URL", "http://scoring:8080")
+    monkeypatch.delenv("ARGUS_SCORING_TOKEN", raising=False)
+    with pytest.raises(RuntimeError, match="ARGUS_SCORING_TOKEN"):
+        client_from_env()
+    monkeypatch.setenv("ARGUS_SCORING_TOKEN", "x" * 20)
+    assert client_from_env().enabled
+
+
+def test_ensure_streams_tolerates_losing_the_create_race(floci, streams):
+    """The scorer and the traffic producer create the local streams at the same time: the loser must wait, not die.
+    Both threads see the stream missing before either creates it, so one of them gets Kinesis' ResourceInUseException."""
+    import threading
+    from argus_stream.bus import ensure_streams, kinesis_client
+    tx, _ = streams
+    kin = kinesis_client()
+    both_looked = threading.Barrier(2, timeout=20)
+    errors: list = []
+
+    class Racer:
+        """The real Floci client; create_stream only goes out once both threads have found the stream missing."""
+        def __getattr__(self, name):
+            return getattr(kin, name)
+
+        def create_stream(self, **kw):
+            both_looked.wait()
+            return kin.create_stream(**kw)
+
+    def start():
+        try:
+            ensure_streams(Racer(), [tx], wait_s=30)
+        except Exception as e:  # noqa: BLE001 - the assertion below reports it
+            errors.append(e)
+
+    threads = [threading.Thread(target=start) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(40)
+    assert not errors, errors  # the loser waited instead of raising
+    assert kin.describe_stream_summary(StreamName=tx)["StreamDescriptionSummary"]["StreamStatus"] == "ACTIVE"
+
+
+def test_a_shed_shadow_request_is_skipped_without_backing_off():
+    """The API sheds the shadow when live traffic needs every slot: skip that one, try the next transaction at once."""
+    calls: list = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(503, json={"error": "UNAVAILABLE", "retry": True})
+
+    client = ScoringClient("http://scoring:8080", "tok", transport=httpx.MockTransport(handler))
+    client.shadow_run = "argus_prod_a100"
+    assert client.shadow_score(event()["request"]) is None and client.shadow_score(event()["request"]) is None
+    assert len(calls) == 2 and client.shadow_skipped == 2   # asked again: no back-off
+    assert client.shadow_open_until == 0.0
+
+
+def test_payment_outcomes_go_back_to_the_api_for_live_features():
+    """F2 / FR-FE-03: what happened to each payment updates the customer's live features (Redis, via the API)."""
+    gen = SyntheticSource(seed=3)
+    genuine, testing = gen.genuine(), gen.fraud("card_testing")
+    allow = {"transaction_id": genuine["request"]["transaction_id"], "customer_id": "C1", "decision": "ALLOW"}
+    out = outcome_of(allow, genuine)
+    assert out == {"transaction_id": allow["transaction_id"], "customer_id": "C1", "status": "SUCCESS",
+                   "time": genuine["request"]["transaction_time"]}
+    assert outcome_of({**allow, "decision": "BLOCK"}, genuine) is None              # a blocked payment never happens
+    statuses = [outcome_of({**allow, "transaction_id": f"T{i}"}, testing)["status"] for i in range(200)]
+    assert 0.5 < statuses.count("FAILED") / 200 < 0.9                              # card testing mostly fails
+    assert statuses == [outcome_of({**allow, "transaction_id": f"T{i}"}, testing)["status"] for i in range(200)]
+
+    sent = []
+
+    def api(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200 if request.url.path == "/v1/fraud/outcomes" else 404, json={"applied": 1})
+    client = ScoringClient("http://scoring:8080", "x" * 20, transport=httpx.MockTransport(api))
+    assert client.outcomes([out]) and sent == [{"outcomes": [out]}] and client.outcomes_sent == 1
+    down = ScoringClient("http://scoring:8080", "x" * 20, transport=httpx.MockTransport(lambda r: httpx.Response(503)))
+    assert not down.outcomes([out]) and down.outcomes_failed == 1 and down.open_until == 0.0   # never trips live scoring
+
+
+def test_holdout_replay_sends_the_payment_channel_the_model_was_trained_with():
+    """The API's optional payment_channel: holdout rows carry it (prompt [TXN] / [HIST]); a row without one sends none."""
+    from argus_stream.generator import _request
+    row = {"transaction_id": "T1", "customer_id": "C1", "transaction_amount": 120.5, "merchant_category": "food",
+           "device_id": "D1", "customer_age": 30, "customer_location": '{"lat": 1, "lon": 2, "city": "Pune"}',
+           "merchant_location": '{"lat": 3, "lon": 4, "city": "Delhi"}', "account_age": 10, "payment_channel": "UPI"}
+    assert _request(row)["payment_channel"] == "UPI"
+    assert "payment_channel" not in _request({**row, "payment_channel": None})
