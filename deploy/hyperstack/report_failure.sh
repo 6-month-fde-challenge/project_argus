@@ -18,7 +18,7 @@ DIR="$LOGS/failure"                         # the file is written here, uploaded
 source "$(dirname "$0")/handover_cli.sh"
 handover_cli "$DIR"                         # the hand-over settings are checked before anything is written
 mkdir -p "$ROOT/$DIR"
-trap 'rm -rf "$ROOT/$DIR"' EXIT
+trap 'rm -rf "${ROOT:?}/${DIR:?}"' EXIT
 {
   echo "run: $RUN"
   echo "exit code: $CODE"

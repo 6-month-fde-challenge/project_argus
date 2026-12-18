@@ -1,7 +1,9 @@
+# shellcheck shell=bash
 # Sourced by upload.sh and report_failure.sh (after common.sh): the AWS CLI with the upload-only hand-over key.
 #   handover_cli <local folder>   ->  sets BUCKET, SRC (the folder as the CLI sees it) and the function awscli
 # The key (ARGUS_HANDOVER_KEY_ID / _SECRET in .env, from `python deploy/ops.py handover-env`) may only write under
 # s3://<bucket>/handover/: it can neither read nor delete anything.
+# shellcheck disable=SC2034  # BUCKET and SRC are read by the scripts that source this file
 handover_cli() {
   HANDOVER_DIR="$1"               # global: awscli runs after this function returned
   BUCKET="$(env_get ARGUS_MODEL_BUCKET)"; KEY_ID="$(env_get ARGUS_HANDOVER_KEY_ID)"; KEY_SECRET="$(env_get ARGUS_HANDOVER_KEY_SECRET)"

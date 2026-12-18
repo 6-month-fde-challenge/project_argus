@@ -474,3 +474,13 @@ def test_the_local_test_command_runs_the_deploy_tests_on_the_whole_checkout_as_c
     assert ':/repo:ro' in line and "-w /repo " in line and "/deploy:/deploy" not in line
     assert "deploy/tests/requirements.txt" in line and "ARGUS_FLOCI_URL" in ps1
     assert "deploy/tests" in (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+
+def test_no_shell_script_can_rm_rf_from_an_empty_variable():
+    """`rm -rf "$ROOT/$DIR"` with ROOT and DIR empty is `rm -rf /` (shellcheck SC2115, which CI runs): every
+    variable that starts an rm -rf path is guarded with ${VAR:?}."""
+    import re
+    bad = [f"{p.relative_to(ROOT)}:{n}" for p in sorted(DEPLOY.rglob("*.sh"))
+           for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1)
+           if re.search(r'rm -rf "\$(?!\{\w+:\?\})', line)]
+    assert not bad, f"guard the variable with ${{VAR:?}}: {bad}"

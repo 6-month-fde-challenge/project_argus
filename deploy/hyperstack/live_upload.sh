@@ -15,10 +15,10 @@ LOG_FILE="${LIVE_LOG:-$ROOT/$LOGS/train.log}"
 DIR="$LOGS/live_$RUN"                       # staging copy (a stable snapshot per round), removed on exit
 source "$(dirname "$0")/handover_cli.sh"
 handover_cli "$DIR"
-trap 'rm -rf "$ROOT/$DIR"' EXIT
+trap 'rm -rf "${ROOT:?}/${DIR:?}"' EXIT
 
 round() {
-  rm -rf "$ROOT/$DIR" && mkdir -p "$ROOT/$DIR" || return 1
+  rm -rf "${ROOT:?}/${DIR:?}" && mkdir -p "$ROOT/$DIR" || return 1
   for f in events.jsonl report.json; do
     [ -f "$ROOT/training/outputs/$RUN/$f" ] && cp "$ROOT/training/outputs/$RUN/$f" "$ROOT/$DIR/$f"
   done
