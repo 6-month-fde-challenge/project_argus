@@ -131,7 +131,7 @@ for Hyperstack, its API key are required.
 | `HYPERSTACK_API_KEY` | hs.py, retrain Lambda | Hyperstack console → API keys |
 | `HYPERSTACK_SSH_KEY` | hs.py | `~/.ssh/id_ed25519` (create one with `ssh-keygen -t ed25519`) |
 | `HYPERSTACK_REGION`, `HYPERSTACK_FLAVOR`, `HYPERSTACK_IMAGE` | hs.py | `CANADA-1`, `n3-A100x1`, `Ubuntu Server 22.04 LTS R550 CUDA 12.4 with Docker` (`hs.py list --images` shows the names) |
-| `SUPABASE_URL`, `SUPABASE_KEY`, `HF_TOKEN` | training VM | the dataset; `HF_TOKEN` must have accepted the Llama 3.2 and Gemma 2 licences (prod) |
+| `SUPABASE_URL`, `SUPABASE_KEY`, `HF_TOKEN` | training VM | the dataset; `HF_TOKEN` is optional (every model is ungated; a token raises download limits) |
 | `ARGUS_MODEL_BUCKET`, `ARGUS_HANDOVER_KEY_ID`, `ARGUS_HANDOVER_KEY_SECRET` | training VM | written by `python deploy/ops.py handover-env --write` after `up` |
 
 ## 5. Runbook

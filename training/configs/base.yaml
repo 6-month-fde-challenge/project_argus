@@ -22,7 +22,7 @@ efficiency:                 # applied to every Trainer run (stages/common.py)
   group_by_length: true     # similar-length batches -> less padding
   dataloader_workers: 4
 
-models:                     # TR-LLM-01; Llama 3.2 and Gemma 2 (pilot) are gated on Hugging Face: HF_TOKEN in .env
+models:                     # TR-LLM-01; every model of the ladder is ungated (Apache-2.0): no Hugging Face token needed
   teacher: Qwen/Qwen2.5-7B-Instruct              # fallback teacher if the pilot is skipped
   student_scorer: Qwen/Qwen2.5-0.5B              # 6a "~0.5B scorer"    -> FP8 on the L4 serving GPU
   student_explainer: Qwen/Qwen2.5-1.5B-Instruct  # 6b "~1.5B explainer" -> AWQ 4-bit
@@ -31,7 +31,7 @@ lora:                       # LLD 5.4 step 7: LoRA r=64, alpha=128 on attention 
   r: 64
   alpha: 128
   dropout: 0.05
-  target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]  # Qwen, Llama, Gemma
+  target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]  # Qwen 2.5, Mistral (and Llama, Gemma)
 
 eval:
   batch_size: 32
@@ -80,10 +80,10 @@ xgboost:
 
 # 2 ------------------------------------------------------------- pilot: 3 models x 2 formats, LoRA
 pilot:
-  candidates:               # Part 3 Section 5: "Qwen 2.5, Llama 3.2, Gemma 2" (1B-8B, commercial licences)
-    - Qwen/Qwen2.5-7B-Instruct
-    - meta-llama/Llama-3.2-3B-Instruct
-    - google/gemma-2-2b-it
+  candidates:               # CRD base-model selection: >= 3 open-weight models, 1B-8B, commercial licence; all three are
+    - Qwen/Qwen2.5-7B-Instruct            #   Apache-2.0 and ungated (Llama 3.2 / Gemma 2 need manual Hugging Face approval:
+    - mistralai/Mistral-7B-Instruct-v0.3  #   README "Deviations from the client documents")
+    - Qwen/Qwen2.5-1.5B-Instruct
   formats: [fmt-v1, fmt-v2]
   neg_per_pos: 20           # TR-DATA-09: genuine down-sampled 1:20
   max_steps: 300            # same budget for every pair

@@ -3,7 +3,7 @@
 # The VM only trains (Plan D): no scoring, no UI, no tokens. `python deploy/hyperstack/hs.py pipeline` runs this for
 # you after creating the VM; by hand:
 #
-#   PROFILE=prod  bash deploy/hyperstack/setup_vm.sh   # prod_a100 (Qwen2.5-7B, Llama 3.2, Gemma 2: needs HF_TOKEN)
+#   PROFILE=prod  bash deploy/hyperstack/setup_vm.sh   # prod_a100 (Qwen2.5-7B, Mistral-7B, Qwen2.5-1.5B pilots)
 #   PROFILE=smoke bash deploy/hyperstack/setup_vm.sh   # the test profile (tiny models)
 #
 #  1. checks: NVIDIA GPU, free disk
@@ -59,9 +59,6 @@ if [ -z "$(env_get SUPABASE_URL)" ] || env_get SUPABASE_URL | grep -q "<project-
   die "fill SUPABASE_URL and SUPABASE_KEY in $ROOT/.env (nano .env), then re-run"
 fi
 [ -n "$(env_get SUPABASE_KEY)" ] || die "SUPABASE_KEY is empty in $ROOT/.env"
-if [ "$PROFILE" = "prod" ] && [ -z "$(env_get HF_TOKEN)" ]; then
-  die "PROFILE=prod pilots Llama 3.2 and Gemma 2 (gated): set HF_TOKEN in .env for an account that accepted both licences"
-fi
 [ -n "$(env_get ARGUS_PROFILE)" ] || env_set ARGUS_PROFILE "$PROFILE"
 if [ -n "$(env_get ARGUS_MODEL_BUCKET)" ] && [ -n "$(env_get ARGUS_HANDOVER_KEY_ID)" ]; then
   ok "S3 hand-over set (s3://$(env_get ARGUS_MODEL_BUCKET)/handover/): finished runs are uploaded to AWS"

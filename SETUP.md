@@ -41,7 +41,7 @@ Get these before you start. Each key goes in `.env` (part A3), except the AWS lo
 | # | What | Needed for | Goes into |
 |---|---|---|---|
 | K1 | Supabase project URL + key (the ARGUS dataset) | everything (training data) | `.env`: `SUPABASE_URL`, `SUPABASE_KEY` |
-| K2 | Hugging Face token, with access to the gated models | production training (D) | `.env`: `HF_TOKEN` |
+| K2 | Hugging Face token (optional: no model is gated) | faster, unthrottled model downloads | `.env`: `HF_TOKEN` |
 | K3 | Hyperstack account, billing and API key | training on Hyperstack (D) | `.env`: `HYPERSTACK_API_KEY` |
 | K4 | An SSH key pair | the Hyperstack VM (D) | `~/.ssh/id_ed25519` (or `.env`: `HYPERSTACK_SSH_KEY`) |
 | K5 | AWS account, an admin login for the CLI, the GPU quota | serving on AWS (E) | the AWS CLI profile (never `.env`) |
@@ -69,21 +69,21 @@ API. You need its **project URL** and a **key that can read the bucket and the t
 ARGUS only reads (`training/argus_ft/supabase_data.py`). **The key cannot be regenerated in this project's setup:
 keep it only in `.env`.**
 
-### K2. Hugging Face token (production training only)
+### K2. Hugging Face token (optional)
 
-The production profile fine-tunes gated models (Llama 3.2 and Gemma 2). The smoke profile does not need a token.
+Every model the shipped profiles use is ungated and Apache-2.0: the pilot candidates Qwen2.5-7B-Instruct,
+Mistral-7B-Instruct-v0.3 and Qwen2.5-1.5B-Instruct, and the students Qwen2.5-0.5B and Qwen2.5-1.5B-Instruct. **No token
+is needed.** A token only raises Hugging Face's download limits (the production run downloads about 35 GB of weights).
+
+If you want one:
 
 1. Create an account at <https://huggingface.co/join>.
-2. Request access on each gated model's page (**Agree and access repository**), signed in with that account:
-   the Llama 3.2 and Gemma 2 models named in `training/configs/prod_a100.yaml` (`models:` section). Approval is
-   usually quick but can take hours; the model page says when you have access.
-3. **Settings → Access Tokens → New token** (<https://huggingface.co/settings/tokens>):
-   - simplest: type **Read**;
-   - or **Fine-grained** with *read access to contents of all public gated repos you can access* (a fine-grained token
-     without that permission gets 401/403 even after your access was approved).
-4. Copy the token (`hf_...`) into `.env` as `HF_TOKEN`.
+2. **Settings → Access Tokens → New token** (<https://huggingface.co/settings/tokens>), type **Read**.
+3. Copy the token (`hf_...`) into `.env` as `HF_TOKEN`.
 
-Check it on the VM later with `python deploy/hyperstack/hs.py check --full` (it tries each gated model).
+If you add a gated model to a profile later (for example Llama 3.2 or Gemma 2), the token is required, and its account
+must have been approved on each model's page. `python deploy/hyperstack/hs.py check --full` and
+`.\argus.ps1 prefetch <profile>` check that access before any training starts.
 
 ### K3. Hyperstack (training VMs)
 
@@ -232,7 +232,7 @@ Fill in (how to get each one: [part 0](#0-accounts-and-keys)):
 | Key | From | Required |
 |---|---|---|
 | `SUPABASE_URL`, `SUPABASE_KEY` | K1 | yes |
-| `HF_TOKEN` | K2 | production training only |
+| `HF_TOKEN` | K2 | optional |
 | `HYPERSTACK_API_KEY` | K3 | Hyperstack training only (part D) |
 | `ARGUS_GITHUB_TOKEN` | K6 | the UI's AWS deployment page only |
 | `TF_VAR_alert_email` | K7 | optional |
@@ -445,7 +445,7 @@ machine.
 
 1. The Hyperstack account, credit and API key: [K3](#k3-hyperstack-training-vms).
 2. An SSH key pair: [K4](#k4-ssh-key-pair).
-3. The Hugging Face token with access to the gated models: [K2](#k2-hugging-face-token-production-training-only).
+3. Optional: a Hugging Face token ([K2](#k2-hugging-face-token-optional)); no model is gated.
 4. In `.env`:
 
 | Key | Value |
@@ -454,7 +454,7 @@ machine.
 | `HYPERSTACK_SSH_KEY` | only if your key is not `~/.ssh/id_ed25519` |
 | `HYPERSTACK_REGION`, `HYPERSTACK_FLAVOR`, `HYPERSTACK_IMAGE` | only to change the defaults `CANADA-1`, `n3-A100x1`, `Ubuntu Server 22.04 LTS R550 CUDA 12.4 with Docker` |
 | `HYPERSTACK_MAX_HOURS` | only to change the overrun guard (prod 30 h, smoke 3 h) |
-| `HF_TOKEN` | required for production (gated models) |
+| `HF_TOKEN` | optional (no model is gated; raises download limits) |
 
 Check the key and the image before you spend money:
 
@@ -816,8 +816,9 @@ Global options: `--region` (default `ap-south-1`), `--project` (`argus`), `--env
 | A training job stays queued | serving holds the GPU: `.\argus.ps1 unserve` |
 | Hyperstack: image not offered | `hs.py list --images`, then set `HYPERSTACK_IMAGE` |
 | Hyperstack: 401 / "unauthorized" | the API key is wrong or was deleted: generate a new one (K3) |
+| Hyperstack: "key pair argus-operator … holds a different public key" | your SSH key changed since the key pair was registered: delete key pair `argus-operator` in the console (Key Pairs), then run again. No VM was created, nothing bills |
 | Hyperstack: no capacity for the flavor | try later, or another region with A100s (`HYPERSTACK_REGION`, then `list --images`) |
-| Hugging Face 401 / 403 on a gated model | access not yet approved, or a fine-grained token without gated-repo read (K2) |
+| Hugging Face 401 / 403 on a model | a gated model was added to the profile: approval and a token are needed (K2) |
 | Supabase 401 / 403 during `sync` | wrong key, or a publishable key without read policies: use a secret key (K1) |
 | AWS: `ExpiredToken` / "SSO session expired" | `aws sso login` again |
 | AWS: `VcpuLimitExceeded` / G/VT quota 0 | the GPU quota (K5, step 4) |

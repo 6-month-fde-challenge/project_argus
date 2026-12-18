@@ -66,7 +66,7 @@ resolve_profile() {
   local p="${PROFILE:-$(env_get ARGUS_PROFILE)}"
   if [ -z "$p" ]; then
     echo -e "\033[31mChoose a profile: PROFILE=prod|smoke bash $0   (or ARGUS_PROFILE in .env / the UI's Settings page)\033[0m" >&2
-    echo "  prod   prod_a100 on an A100 80GB: the production run (needs HF_TOKEN for the gated pilot models)" >&2
+    echo "  prod   prod_a100 on an A100 80GB: the production run" >&2
     echo "  smoke  the test profile: every stage with tiny models (~20 min); its runs are tagged test, never served" >&2
     return 1
   fi

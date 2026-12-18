@@ -6,7 +6,11 @@ Authentication: the `api_key` header (HYPERSTACK_API_KEY). Nothing here prints t
 """
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import json
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -16,6 +20,35 @@ API = "https://infrahub-api.nexgencloud.com/v1"
 
 class HyperstackError(RuntimeError):
     pass
+
+
+def key_blob(public_key: str) -> str:
+    """The `type base64` part of an OpenSSH public key line: the comment does not identify the key."""
+    return " ".join(public_key.split()[:2])
+
+
+def key_fingerprints(public_key: str) -> set[str]:
+    """Every form a fingerprint of this public key may be written in: MD5 (colon-separated or plain hex, as the
+    Hyperstack schema shows) and OpenSSH's SHA256:<base64>. Empty if the line is not an OpenSSH public key."""
+    parts = public_key.split()
+    try:
+        raw = base64.b64decode(parts[1], validate=True)
+    except (IndexError, binascii.Error, ValueError):
+        return set()
+    md5 = hashlib.md5(raw, usedforsecurity=False).hexdigest()
+    sha = base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=")
+    return {md5, ":".join(md5[i:i + 2] for i in range(0, 32, 2)), f"sha256:{sha.lower()}"}
+
+
+def same_key(stored: dict, public_key: str) -> bool | None:
+    """Does a key pair returned by the API hold this public key? None when the response carries neither the key nor a
+    fingerprint (then nothing can be compared)."""
+    if (stored.get("public_key") or "").strip():
+        return key_blob(stored["public_key"]) == key_blob(public_key)
+    fingerprint = (stored.get("fingerprint") or "").strip().lower()
+    if fingerprint:
+        return fingerprint.removeprefix("md5:") in key_fingerprints(public_key)
+    return None
 
 
 class Hyperstack:
@@ -61,9 +94,22 @@ class Hyperstack:
         self.call("POST", "/core/environments", {"name": name, "region": region})
 
     def ensure_keypair(self, name: str, environment: str, public_key: str) -> None:
+        """Register `public_key` as key pair `name`, or reuse the existing one, but only if it holds the same key: a VM
+        created with another key could never be reached by SSH, and would bill until deleted. Checked before any VM
+        is created."""
         for k in self.call("GET", "/core/keypairs").get("keypairs", []):
             env = k.get("environment") or {}
             if k.get("name") == name and (env.get("name") if isinstance(env, dict) else env) == environment:
+                same = same_key(k, public_key)
+                if same is False:
+                    raise HyperstackError(
+                        f"key pair {name} in environment {environment} holds a different public key than this one "
+                        "(the .pub of HYPERSTACK_SSH_KEY; in AWS: HYPERSTACK_SSH_PUBLIC_KEY of the training secret). "
+                        f"Delete key pair {name} in the Hyperstack console (Key Pairs), or set HYPERSTACK_KEYPAIR to a "
+                        "new name, then run again. No VM was created.")
+                if same is None:
+                    print(f"warning: the API does not show the public key of key pair {name}; it is reused unchecked "
+                          "(if SSH to the new VM is refused, delete the key pair in the console)", file=sys.stderr)
                 return
         self.call("POST", "/core/keypairs", {"name": name, "environment_name": environment,
                                              "public_key": public_key.strip()})

@@ -576,7 +576,7 @@ the platform keeps its state (approvals, change log) in `ARGUS_PLATFORM_STATE_DI
 |---|---|
 | Docker Desktop (WSL 2 backend) or Docker Engine + Compose v2, with GPU support | `docker run --rm --gpus all nvidia/cuda:12.6.0-base-ubuntu24.04 nvidia-smi` must print your GPU |
 | NVIDIA GPU, bf16-capable (Ampere or newer) | the test profile (`smoke`) runs on a 4 GB laptop GPU; production training (`prod_a100`) needs an A100 80GB (Hyperstack) |
-| `.env` (this folder) | copy `.env.example`: `SUPABASE_URL`, `SUPABASE_KEY`; `HF_TOKEN` for the gated production models. Git-ignored |
+| `.env` (this folder) | copy `.env.example`: `SUPABASE_URL`, `SUPABASE_KEY`; `HF_TOKEN` optional (no model is gated). Git-ignored |
 | Disk | about 80 GB: training image ~13 GB (scoring shares its layers), vLLM image ~35 GB, build cache, models and outputs |
 | For Hyperstack / AWS | Python 3.10+, the AWS CLI v2, Terraform 1.10 or newer, `ssh`; optionally the GitHub CLI `gh`; a Hyperstack API key; AWS credentials (see [deploy/README.md](deploy/README.md)) |
 
@@ -724,7 +724,7 @@ live in the UI too. The Hyperstack commands are in [deploy/README.md](deploy/REA
 | Profile | Purpose |
 |---|---|
 | `base.yaml` | the full ladder with the production values of the client documents; the others `extends:` it |
-| `prod_a100.yaml` | one A100 80GB with the models named in Part 3 (Qwen2.5-7B / Llama-3.2-3B / Gemma-2-2B pilots, 0.5B scorer, 1.5B explainer), 1,024-token prompts. Run name `argus_prod_a100` |
+| `prod_a100.yaml` | one A100 80GB with the models named in Part 3 (Qwen2.5-7B / Mistral-7B-v0.3 / Qwen2.5-1.5B pilots, 0.5B scorer, 1.5B explainer), 1,024-token prompts. Run name `argus_prod_a100` |
 | `smoke.yaml` | the **test profile**: every stage with tiny models, `test_run: true`; its runs are tagged `test` and never served in production. Run name `smoke` |
 
 There is no demo or forced profile: the gate always follows its measurement.
@@ -947,6 +947,7 @@ There is one production code path. The only other profile is the **test** profil
 | NFR-11 immutable 5-year audit | S3 Object Lock in **GOVERNANCE** mode for 1 day by default; `audit_lock_mode = "COMPLIANCE"`, `audit_lock_days = 1827` for real production | the test stack must be destroyable; COMPLIANCE cannot be deleted by anyone before retention ends |
 | FR-ML-13 memorisation threshold | `memorisation.max_leak_rate: 0.0`: any leaking probe makes the run NO-GO | the strictest reading of "no memorised training text" |
 | LLD 5.4 step 6 CPT full fine-tune | LoRA (`cpt.method: lora`) | fits one A100 within the GPU-hour budget |
+| Architecture shortlist: Qwen 2.5, Llama 3.2 / 3.1, Gemma 2; Capacity Plan pilot sizes ~1.5B, ~3B, ~8B | pilot candidates Qwen2.5-7B-Instruct, Mistral-7B-Instruct-v0.3, Qwen2.5-1.5B-Instruct (`pilot.candidates`) | the CRD rule holds (at least 3 open-weight models, 1B–8B, commercial licence; Mistral is one of its named families). All three are Apache-2.0 and ungated, while Llama 3.2 and Gemma 2 need manual approval on Hugging Face. Qwen2.5-3B was not taken: its licence does not allow commercial use. Two 7B candidates add about 30–45 min of pilot time on the A100 |
 | Training on AWS | training on Hyperstack (A100, on demand); only the bundle crosses to AWS, with an upload-only key | A100 availability and cost; no transaction data is served from Hyperstack, and the VM is deleted after each run |
 | Payment outcomes from the Payment API | the stream simulates them (BLOCK is never attempted; most card-testing attempts fail) | there is no Payment API in this build |
 

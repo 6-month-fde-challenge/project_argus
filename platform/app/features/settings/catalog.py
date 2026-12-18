@@ -117,7 +117,8 @@ SETTINGS: list[Setting] = [
     Setting("SUPABASE_KEY", "Secrets and keys", "Supabase key", "secret", "Read access to the dataset.",
             restart=("platform",)),
     Setting("HF_TOKEN", "Secrets and keys", "Hugging Face token", "secret",
-            "Needed for gated models (prod_a100 pilots Llama 3.2 and Gemma 2).", restart=("platform",)),
+            "Only for gated models (none in the shipped profiles); also raises Hugging Face download limits.",
+            restart=("platform",)),
     # ------------------------------------------------------------------ stream
     Setting("ARGUS_STREAM_URL", "Stream", "Stream service URL", "url",
             "Local: http://stream:8003. On AWS Terraform sets it for the console (the stream service in the VPC).",

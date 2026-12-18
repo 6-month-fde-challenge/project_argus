@@ -114,6 +114,42 @@ def test_every_profile_resolves_and_lists_known_stages(profile):
     assert len(profile_models(cfg)) >= 3
 
 
+UNGATED_PILOT = ["Qwen/Qwen2.5-7B-Instruct", "mistralai/Mistral-7B-Instruct-v0.3", "Qwen/Qwen2.5-1.5B-Instruct"]
+
+
+def test_production_pilots_three_ungated_apache_models():
+    """CRD base-model selection: >= 3 open-weight models, 1B-8B, commercial licence. All three are Apache-2.0 and ungated
+    on Hugging Face (Llama 3.2 / Gemma 2 need manual approval: README, deviations); Qwen2.5-3B is excluded (its licence
+    does not allow commercial use)."""
+    for name in ("base", "prod_a100"):
+        cfg = load_config(CONFIGS / f"{name}.yaml")
+        assert list(cfg.pilot.candidates) == UNGATED_PILOT, name
+        assert "Qwen/Qwen2.5-3B-Instruct" not in cfg.pilot.candidates
+
+
+@pytest.mark.parametrize("arch", ["Qwen2", "Mistral"])
+def test_lora_targets_exist_in_every_pilot_architecture_and_the_scorer_runs_with_eos_padding(arch):
+    """The LoRA target modules of the production profile name real layers of each pilot architecture (a wrong name
+    makes PEFT fail at load time on the GPU VM); Mistral has no pad token, so the scorer pads with EOS
+    (modeling.load_tokenizer) and must still score a right-padded batch."""
+    transformers = pytest.importorskip("transformers")
+    import torch
+    from argus_ft.modeling import add_lora
+    cfg = load_config(CONFIGS / "prod_a100.yaml")
+    eos = 2
+    conf = getattr(transformers, f"{arch}Config")(vocab_size=40, hidden_size=16, intermediate_size=32,
+                                                  num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=2,
+                                                  max_position_embeddings=64, pad_token_id=eos, eos_token_id=eos,
+                                                  num_labels=D.NUM_HEADS)
+    torch.manual_seed(0)
+    model = add_lora(getattr(transformers, f"{arch}ForSequenceClassification")(conf), "scorer", "lora", cfg.lora, False)
+    adapted = {name.rsplit(".", 2)[-2] for name, _ in model.named_modules() if name.endswith(".lora_A")}
+    assert set(cfg.lora.target_modules) <= adapted
+    batch = torch.tensor([[5, 6, 7, eos, eos], [5, 6, 7, 8, 9]])
+    out = model(input_ids=batch, attention_mask=(batch != eos).long()).logits
+    assert out.shape == (2, D.NUM_HEADS) and torch.isfinite(out).all()
+
+
 def test_only_the_smoke_profile_is_a_test_profile_and_production_uses_the_lld_values():
     profiles = {path.stem: load_config(path) for path in sorted(CONFIGS.glob("*.yaml"))}
     assert set(profiles) == {"base", "prod_a100", "smoke"}

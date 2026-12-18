@@ -357,3 +357,18 @@ def test_register_and_retrain_invoke_their_lambda_functions(floci, ctx, monkeypa
     assert '"vm_id": "42"' in capsys.readouterr().out
     with pytest.raises(SystemExit):                                         # {"ok": false} -> exit 1
         ops.retrain(ctx, "start", "prod", "argus_r2", "")
+
+
+def test_hf_token_stays_available_but_no_shipped_profile_requires_it():
+    """No pilot model is gated any more, so setup must not stop a production run for a missing HF_TOKEN; the setting
+    itself stays everywhere (a gated model may be added later): .env.example, the VM copy list, the Settings page."""
+    root = ops.ROOT
+    setup = (root / "deploy" / "hyperstack" / "setup_vm.sh").read_text(encoding="utf-8")
+    assert "env_get HF_TOKEN" not in setup                    # no profile-wide requirement left in the VM setup
+    assert "HF_TOKEN=" in (root / ".env.example").read_text(encoding="utf-8")
+    assert '"HF_TOKEN"' in (root / "platform" / "app" / "features" / "settings" / "catalog.py").read_text(encoding="utf-8")
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("hs_keys", root / "deploy" / "hyperstack" / "hs.py")
+    hs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hs)
+    assert "HF_TOKEN" in hs.VM_ENV_KEYS                       # still copied to the training VM when set

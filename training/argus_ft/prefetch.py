@@ -3,7 +3,7 @@
     python -m argus_ft.prefetch --config configs/prod_a100.yaml
     docker compose run --rm trainer python -m argus_ft.prefetch --config configs/smoke.yaml
 
-A long GPU run should never stop at stage 2 because a gated model (Llama 3.2, Gemma 2) needs a licence that the
+A long GPU run should never stop at stage 2 because a gated model (none in the shipped profiles) needs a licence that the
 HF_TOKEN account has not accepted, or spend paid GPU-VM time downloading weights. This reads the profile (pilot
 candidates, fallback teacher, both students), checks access to each model first, then downloads only the files
 training needs. Already-cached files are skipped, so it is safe to re-run.
