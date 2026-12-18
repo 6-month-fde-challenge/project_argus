@@ -82,6 +82,8 @@ class KinesisProducer:
         self.buffer: dict[str, list[dict]] = {}
         self.last = time.time()
         self.sent = self.failed = 0
+        self.sent_by: dict[str, int] = {}       # stream -> records accepted by Kinesis
+        self.throttled = 0                      # records Kinesis refused once (retried): capacity reached
         self._lock = threading.Lock()
         if os.getenv("KINESIS_CREATE") == "1":
             from . import STREAM_DECISIONS, STREAM_TX
@@ -115,6 +117,8 @@ class KinesisProducer:
             resp = self.client.put_records(StreamName=stream, Records=records)
             failed = [rec for rec, res in zip(records, resp["Records"]) if res.get("ErrorCode")]
             self.sent += len(records) - len(failed)
+            self.sent_by[stream] = self.sent_by.get(stream, 0) + len(records) - len(failed)
+            self.throttled += len(failed)
             if not failed:
                 return total
             records = failed  # only the throttled / failed records go round again
@@ -135,6 +139,8 @@ class ShardReader:
         self.sequence: dict[str, str] = dict(checkpoints or {})  # shard -> last sequence number read
         self.lag_ms: dict[str, int] = {}
         self.next_call: dict[str, float] = {}
+        self.records: dict[str, int] = {}       # shard -> records read since start (the Live stream page)
+        self.parents: dict[str, str | None] = {}  # shard -> the shard it was split / merged from
         self.listed = 0.0
 
     def _iterator(self, shard: str) -> str:
@@ -159,7 +165,14 @@ class ShardReader:
         for s in shards:
             if s["ShardId"] not in self.iterators:
                 self.iterators[s["ShardId"]] = self._iterator(s["ShardId"])
+            self.parents[s["ShardId"]] = s.get("ParentShardId")
         self.listed = time.time()
+
+    def stats(self) -> list[dict]:
+        """Every shard this reader knows: open or closed (drained after a reshard), records read, lag, position."""
+        return [{"shard": s, "open": it is not None, "records": self.records.get(s, 0), "lag_ms": self.lag_ms.get(s),
+                 "sequence": self.sequence.get(s), "parent": self.parents.get(s)}
+                for s, it in sorted(self.iterators.items())]
 
     @property
     def lag(self) -> int | None:
@@ -186,6 +199,7 @@ class ShardReader:
                 caught_up = False
                 continue
             self.next_call[shard] = time.time() + 0.21
+            self.records[shard] = self.records.get(shard, 0) + len(resp["Records"])
             for rec in resp["Records"]:
                 self.sequence[shard] = rec["SequenceNumber"]
                 try:

@@ -12,18 +12,19 @@ script in `deck/`, using the icons in `icons/`.
 | 4 | AWS network and security groups |
 | 5 | One scoring request, step by step |
 | 6 | The GPU serving host, opened up |
-| 7 | The real-time stream |
-| 8 | Training on Hyperstack: from the operator's machine or from AWS |
-| 9 | The 17-stage training ladder and the run statuses |
-| 10 | From a finished run to a live model (hand-over, registrar, activation, failures) |
-| 11 | What is kept in S3 |
-| 12 | Identity, secrets and access |
-| 13 | Logs, metrics and alarms, and how a training run shows live in the console |
-| 14 | Build, test, deploy |
-| 15 | Running it on one machine (compose profiles, the operations agent) |
-| 16 | Rehearsing AWS on a laptop (Floci) |
-| 17 | The two UIs and the commands behind them |
-| 18 | Setting it up |
+| 7 | The real-time stream (and its festive-peak settings) |
+| 8 | The Live stream page: every transaction animated through Kinesis shards, the scorer and the API's steps |
+| 9 | Training on Hyperstack: from the operator's machine or from AWS (machine size, overrides, resume, the reaper) |
+| 10 | The 17-stage training ladder and the run statuses (several GPUs, resume) |
+| 11 | From a finished run to a live model (hand-over, registrar, activation, failures) |
+| 12 | What is kept in S3 |
+| 13 | Identity, secrets and access |
+| 14 | Logs, metrics and alarms, and how a training run shows live in the console |
+| 15 | Build, test, deploy |
+| 16 | Running it on one machine (compose profiles, the operations agent) |
+| 17 | Rehearsing AWS on a laptop (Floci) |
+| 18 | The two UIs and the commands behind them |
+| 19 | Setting it up |
 
 Every fact on the slides comes from the repository: `deploy/terraform/`, `docker-compose.yml`, `deploy/hyperstack/`,
 `deploy/terraform/lambda/`, `training/` and `frontend/`. When one of those changes, change the slide too.

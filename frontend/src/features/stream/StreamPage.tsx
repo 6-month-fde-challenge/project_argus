@@ -1,10 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowRight, Pause, Play, Radio, Skull } from "lucide-react";
+import { Pause, Play, Radio, Skull, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { api, errorMessage, showError } from "@/shared/api/client";
 import { keys } from "@/shared/api/queries";
 import { DriftPanel } from "./DriftPanel";
+import type { KinesisState } from "./flow";
+import { DECISION_COLOR as FLOW_COLOR, type FlowScoring, PipelineFlow } from "./PipelineFlow";
 import { axisStyle, baseOption, EChart, PALETTE } from "@/shared/charts/EChart";
 import { REASONS } from "@/shared/lib/reasons";
 import { cn, fmt } from "@/shared/lib/utils";
@@ -14,12 +16,12 @@ import { Badge, Button, Card, CardBody, CardHeader, EmptyState, Input, NativeSel
 interface Producer { running: boolean; rate: number; sent: number; attacks: number; source: string; error: string | null }
 interface StreamState {
   stream: string; consumed: number; lag_ms: number | null; head: number; uptime_s?: number;
-  scoring: {
-    url: string; status: string; model_version: string | null; active_run: string | null; scored: number; errors: number;
-    breaker_open: boolean; shadow_run: string | null; shadow_status: string;
+  scoring: (FlowScoring & {
+    url: string; scored: number; errors: number; shadow_status: string;
     setup?: string | null; active_run_status?: string | null;   // what the API serves (production | test)
-  } | null;
+  }) | null;
   producer: Producer;
+  kinesis?: KinesisState | null;   // the two streams, shard by shard (stream/argus_stream/processor.py _kinesis)
 }
 interface Group { key: string | null; n: number; review: number; block: number; fraud: number; amount: number; avg_probability: number | null }
 interface Summary {
@@ -37,6 +39,35 @@ interface StreamEvent {
   merchant_city: string; fraud_label: number | null; fraud_type: string | null; decision: "ALLOW" | "REVIEW" | "BLOCK";
   risk_level: string; probability: number | null; decision_source: string; reason_codes: string[]; action: string;
   api_latency_ms: number | null; model_version: string | null;
+  scored_ts?: number | null; source_shard?: string | null; source_seq?: string | null; explanation?: string | null;
+  customer_id?: string; shadow_run?: string | null; shadow_decision?: string | null;
+}
+
+/** One transaction's way through the pipeline, from the stored decision record. */
+function TraceCard({ e, onClose }: { e: StreamEvent; onClose: () => void }) {
+  const steps: [string, string][] = [
+    ["produced", `${new Date(e.ts * 1000).toLocaleTimeString()} · ${e.source} · ₹${fmt.int(e.amount)} ${e.merchant_category} · ${e.city ?? "?"} → ${e.merchant_city}`],
+    ["Kinesis transactions", e.source_shard ? `${e.source_shard} · sequence ${e.source_seq}` : "–"],
+    ["Fraud Model API", `${e.decision_source}${e.api_latency_ms != null ? ` · ${fmt.int(e.api_latency_ms)} ms` : ""}${e.model_version ? ` · ${e.model_version}` : ""}`],
+    ["decision", `${e.decision} (${e.risk_level}${e.probability != null ? `, p = ${fmt.num(e.probability)}` : ""})${e.reason_codes.length ? ` · ${e.reason_codes.map((c) => REASONS[c]?.label ?? c).join(", ")}` : ""}`],
+    ["action", e.action],
+    ["Kinesis decisions", `published${e.scored_ts ? ` ${fmt.int((e.scored_ts - e.ts) * 1000)} ms after it was produced` : ""}${e.decision === "BLOCK" ? " · SNS alert" : ""}`],
+    ["ground truth", e.fraud_label ? `fraud: ${(e.fraud_type ?? "fraud").replaceAll("_", " ")}${e.decision === "ALLOW" ? " (missed)" : " (caught)"}` : `genuine${e.decision === "BLOCK" ? " (false decline)" : ""}`],
+    ...(e.shadow_run ? [["shadow", `${e.shadow_run}: ${e.shadow_decision ?? "not scored"}`] as [string, string]] : []),
+  ];
+  return (
+    <div className="mt-4 rounded-xl border border-line bg-white/[0.02] p-4" data-testid="trace">
+      <div className="mb-2 flex items-center gap-2 text-sm font-medium">
+        <span className="h-2.5 w-2.5 rounded-full" style={{ background: FLOW_COLOR[e.decision] }} />
+        Transaction <span className="font-mono text-xs">{e.transaction_id}</span>
+        <button className="ml-auto text-muted hover:text-ink" onClick={onClose} aria-label="close trace"><X className="h-4 w-4" /></button>
+      </div>
+      <ol className="space-y-1 text-xs">{steps.map(([k, v], i) => (
+        <li key={k} className="grid grid-cols-[1.2rem_9.5rem_1fr] gap-2"><span className="text-muted tabular-nums">{i + 1}</span><span className="text-muted">{k}</span><span>{v}</span></li>))}
+      </ol>
+      {e.explanation && <div className="mt-2 border-t border-line pt-2 text-xs text-muted">{e.explanation}</div>}
+    </div>
+  );
 }
 
 interface ShadowRow {
@@ -92,18 +123,6 @@ const FRAUD_TYPES =["account_takeover", "card_testing", "mule_account", "impossi
 const DECISION_TONE = { ALLOW: "ok", REVIEW: "warn", BLOCK: "bad" } as const;
 const DECISION_COLOR = { ALLOW: "#34d399", REVIEW: "#fbbf24", BLOCK: "#fb7185" };
 
-function Stage({ label, detail, ok }: { label: string; detail?: string | null; ok: boolean | null }) {
-  return (
-    <div className="min-w-0 flex-1 rounded-xl border border-line bg-white/[0.02] px-3 py-2">
-      <div className="flex items-center gap-2 text-xs font-medium">
-        <span className={cn("h-2 w-2 shrink-0 rounded-full", ok == null ? "bg-muted" : ok ? "bg-ok animate-pulse-soft" : "bg-bad")} />
-        <span className="truncate">{label}</span>
-      </div>
-      {detail && <div className="mt-0.5 truncate text-[10px] text-muted" title={detail}>{detail}</div>}
-    </div>
-  );
-}
-
 function GroupTable({ rows, label }: { rows: Group[]; label: string }) {
   return (
     <table className="w-full text-xs">
@@ -125,7 +144,8 @@ export default function StreamPage() {
   const [attack, setAttack] = useState("");
   const state = useQuery({ queryKey: keys.streamState, queryFn: () => api.get<StreamState>("/stream/state"), refetchInterval: 2000, retry: false });
   const summary = useQuery({ queryKey: keys.streamSummary(minutes), queryFn: () => api.get<Summary>(`/stream/summary?minutes=${minutes}`), refetchInterval: 3000, retry: false, enabled: state.isSuccess });
-  const feed = useQuery({ queryKey: keys.streamEvents, queryFn: () => api.get<{ events: StreamEvent[] }>("/stream/events?limit=25"), refetchInterval: 2000, retry: false, enabled: state.isSuccess });
+  const feed = useQuery({ queryKey: keys.streamEvents, queryFn: () => api.get<{ events: StreamEvent[] }>("/stream/events?limit=80"), refetchInterval: 1000, retry: false, enabled: state.isSuccess });
+  const [selected, setSelected] = useState<number | null>(null);
 
   const refresh = () => qc.invalidateQueries({ queryKey: ["stream"] });
   const traffic = useMutation({
@@ -198,17 +218,18 @@ export default function StreamPage() {
         </div>)}
       <DriftPanel />
       <Card className="mb-5 p-4">
-        <div className="flex flex-wrap items-center gap-2">
-          <Stage label="Producer" detail={p ? `${p.running ? `${p.rate} tx/s` : "off"} · ${fmt.int(p.sent)} sent · ${p.source}` : null} ok={p ? p.running && !p.error : null} />
-          <ArrowRight className="h-4 w-4 shrink-0 text-muted" />
-          <Stage label="Kinesis · transactions" detail={st ? `${st.stream}${st.lag_ms != null ? ` · lag ${fmt.int(st.lag_ms)} ms` : ""}` : null} ok={st ? st.stream === "connected" : null} />
-          <ArrowRight className="h-4 w-4 shrink-0 text-muted" />
-          <Stage label="Fraud Model API" detail={sc ? `${sc.status}${sc.model_version ? ` · ${sc.model_version}` : ""}${sc.breaker_open ? " · breaker open (fail-open)" : ""}` : null} ok={sc ? sc.status === "ok" && !sc.breaker_open : null} />
-          <ArrowRight className="h-4 w-4 shrink-0 text-muted" />
-          <Stage label="Decision → action" detail={st ? `${fmt.int(st.consumed)} scored since start` : null} ok={st ? st.consumed > 0 : null} />
-          <ArrowRight className="h-4 w-4 shrink-0 text-muted" />
-          <Stage label="Kinesis · decisions" detail="→ S3 audit (Firehose), SNS for BLOCK" ok={st ? st.stream === "connected" : null} />
+        <div className="mb-3 flex flex-wrap items-baseline gap-x-3 text-sm">
+          <span className="font-medium">The pipeline, live</span>
+          <span className="text-xs text-muted">every dot is a real transaction of this stream, moving through the shard it was written to; it takes its decision's colour at the Fraud Model API</span>
         </div>
+        <PipelineFlow stream={st?.stream ?? "connecting"} consumed={st?.consumed ?? 0} lagMs={st?.lag_ms ?? null} kinesis={st?.kinesis}
+          scoring={sc} producer={p} events={feed.data?.events ?? []} pollMs={1000}
+          counts={t ? { ALLOW: t.allow, REVIEW: t.review, BLOCK: t.block } : null}
+          selected={selected} onSelect={setSelected} />
+        {selected != null && (() => {
+          const e = feed.data?.events.find((x) => x.id === selected);
+          return e ? <TraceCard e={e} onClose={() => setSelected(null)} /> : null;
+        })()}
         <div className="mt-4 flex flex-wrap items-end gap-2 border-t border-line pt-4">
           <div><div className="mb-1 text-[10px] uppercase tracking-wider text-muted">rate (tx/s)</div>
             <Input value={rate} onChange={(e) => setRate(e.target.value)} className="h-9 w-24" inputMode="decimal" /></div>
@@ -240,16 +261,17 @@ export default function StreamPage() {
       </div>
 
       <div className="mb-5 grid gap-5 xl:grid-cols-[1.6fr_1fr]">
-        <Card><CardHeader title="Live feed" subtitle="Newest first · ground truth comes from the producer, never sent to the API" />
+        <Card><CardHeader title="Live feed" subtitle="Newest first · click a row to trace it through the pipeline · ground truth comes from the producer, never sent to the API" />
           <CardBody className="overflow-x-auto">
             {feed.data?.events.length ? (
               <table className="w-full text-xs">
-                <thead><tr>{["time", "transaction", "amount", "category", "route", "p", "decision", "action", "truth", "ms"].map((h) =>
+                <thead><tr>{["time", "transaction", "shard", "amount", "category", "route", "p", "decision", "action", "truth", "ms"].map((h) =>
                   <th key={h} className="border-b border-line px-2 py-1.5 text-left font-medium text-muted">{h}</th>)}</tr></thead>
-                <tbody>{feed.data.events.map((e) => (
-                  <tr key={e.id} className="hover:bg-white/[0.02]">
+                <tbody>{feed.data.events.slice(0, 25).map((e) => (
+                  <tr key={e.id} className={cn("cursor-pointer hover:bg-white/[0.02]", selected === e.id && "bg-white/[0.04]")} onClick={() => setSelected(e.id)}>
                     <td className="border-b border-line/50 px-2 py-1.5 text-muted">{new Date(e.ts * 1000).toLocaleTimeString()}</td>
                     <td className="border-b border-line/50 px-2 py-1.5 font-mono text-[11px]" title={e.reason_codes.join(", ")}>{e.transaction_id}</td>
+                    <td className="border-b border-line/50 px-2 py-1.5 text-[11px] text-muted" title={e.source_seq ?? undefined}>{e.source_shard ? e.source_shard.replace(/^shardId-0*/, "") || "0" : "–"}</td>
                     <td className="border-b border-line/50 px-2 py-1.5 tabular-nums">₹{fmt.int(e.amount)}</td>
                     <td className="border-b border-line/50 px-2 py-1.5">{e.merchant_category}</td>
                     <td className="border-b border-line/50 px-2 py-1.5 text-muted">{e.city ?? "?"} → {e.merchant_city}</td>

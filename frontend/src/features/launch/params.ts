@@ -47,3 +47,13 @@ export function diffOverrides(resolved: any, edits: Record<string, string>): str
     return [`${key}=${raw}`];
   });
 }
+
+/** "key=value" lines typed by a person -> the overrides list: blank lines and # comments dropped, spaces trimmed. */
+export function parseOverrides(text: string): string[] {
+  return text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+}
+
+/** The lines that are not key=value with a dotted key (the API refuses them too, with the same rule). */
+export function badOverrides(lines: string[]): string[] {
+  return lines.filter((l) => !/^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*=.{0,300}$/.test(l));
+}

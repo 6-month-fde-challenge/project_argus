@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CirclePlay, ListChecks, Square, Terminal, Wrench } from "lucide-react";
+import { CirclePlay, ListChecks, Server, Square, Terminal, Wrench } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 import { toast } from "sonner";
@@ -10,6 +10,7 @@ import { cn, fmt } from "@/shared/lib/utils";
 import { Badge, Button, Card, CardBody, CardHeader, EmptyState, ErrorState, Input, Label, NativeSelect, PageHeader, Skeleton, StatusBadge } from "@/shared/ui/core";
 import { AgentNote, ApprovalFields, approvalReady, CommandLine, emptyApproval, ServingBadge } from "@/shared/ui/governance";
 import { Dialog } from "@/shared/ui/overlays";
+import { badOverrides, parseOverrides } from "@/features/launch/params";
 
 type Params = Record<string, unknown>;
 const ACTIVE = ["queued", "running"];
@@ -25,6 +26,36 @@ function initialParams(a: OpsActionDef, cat: OpsCatalog): Params {
     else if (p.type === "services" || p.type === "runs") out[name] = [];
   }
   return out;
+}
+
+/** key=value lines -> the list the catalogue takes (blank lines and # comments dropped). */
+function OverridesInput({ value, onChange }: { value: unknown; onChange: (v: unknown) => void }) {
+  const [text, setText] = useState(() => ((value as string[] | null) ?? []).join("\n"));
+  const bad = badOverrides(parseOverrides(text));
+  return (
+    <div>
+      <textarea value={text} rows={3} aria-label="overrides" placeholder={"pilot.max_steps=200\ndpo.max_pairs=3000"}
+        onChange={(e) => { setText(e.target.value); const l = parseOverrides(e.target.value); onChange(l.length ? l : null); }}
+        className="w-full rounded-lg border border-line bg-black/20 p-2 font-mono text-xs outline-none focus:border-brand/60" />
+      {bad.length > 0 && <div className="text-[11px] text-bad">Not key=value: {bad.slice(0, 3).join(", ")}</div>}
+    </div>
+  );
+}
+
+/** A Hyperstack VM this machine created that no operation is driving: it bills until deleted. */
+export function LeftoverVm({ vm, onDelete, onStatus }: { vm: OpsCatalog["hyperstack_vm"]; onDelete: () => void; onStatus: () => void }) {
+  if (!vm) return null;
+  return (
+    <div className={cn("mb-5 flex flex-wrap items-center gap-3 rounded-xl border p-4 text-sm", vm.driven ? "border-line bg-white/[0.02]" : "border-warn/40 bg-warn/10 text-warn")} data-testid="leftover-vm">
+      <Server className="h-5 w-5 shrink-0" />
+      <div className="min-w-0 flex-1">
+        <b>{vm.driven ? "Training VM in use" : "A training VM is still up"}:</b> {vm.name} ({vm.flavor ?? "?"}, run {vm.run ?? "?"}
+        {vm.hours_up != null ? `, ${vm.hours_up} h` : ""}). {vm.driven ? "An operation is driving it and deletes it at the end."
+          : "Nothing here is driving it, and it bills until deleted: download or upload its run first if you need it, then delete it."}
+      </div>
+      {!vm.driven && <><Button size="sm" onClick={onStatus}>Status</Button><Button size="sm" variant="danger" onClick={onDelete}>Delete it…</Button></>}
+    </div>
+  );
 }
 
 function ParamInput({ p, value, onChange, cat }: { p: OpsParam; value: unknown; onChange: (v: unknown) => void; cat: OpsCatalog }) {
@@ -57,8 +88,13 @@ function ParamInput({ p, value, onChange, cat }: { p: OpsParam; value: unknown; 
           <option value="">choose…</option>
           <option value="prod">prod (prod_a100: the production run)</option>
           <option value="smoke">smoke (test profile: tiny models, never served live)</option>
-          {cat.profiles.filter((x) => !["base", "smoke"].includes(x)).map((r) => <option key={r} value={r}>{r}</option>)}
+          {cat.profiles.filter((x) => !["base", "smoke", "prod_a100"].includes(x)).map((r) => <option key={r} value={r}>{r}</option>)}
         </NativeSelect>);
+    case "overrides":
+      return <OverridesInput value={value} onChange={onChange} />;
+    case "flavor":
+      return <Input value={String(value ?? "")} placeholder="n3-A100x1 (Operations: Hyperstack machine sizes)" aria-label="flavor"
+        onChange={(e) => onChange(e.target.value.trim() || null)} />;
     case "serving_config":
       return <NativeSelect value={String(value ?? "")} onChange={(e) => onChange(e.target.value)}>{cat.profiles.filter((x) => x !== "base").map((r) => <option key={r} value={`configs/${r}.yaml`}>configs/{r}.yaml</option>)}</NativeSelect>;
     default:
@@ -160,6 +196,8 @@ export default function OperationsPage() {
       <PageHeader eyebrow="Operate" title="Operations"
         subtitle="The GPU VM's scripts (deploy/hyperstack) and argus.ps1, run from here through the operations agent on the host. Every action shows its command: the same command works by hand."
         actions={<div className="flex items-center gap-2"><ServingBadge serving={cat?.serving} /><AgentNote agent={cat?.agent} /></div>} />
+      {cat && <LeftoverVm vm={cat.hyperstack_vm} onStatus={() => { const a = cat.actions.find((x) => x.name === "hs_status"); if (a) setOpen(a); }}
+        onDelete={() => { const a = cat.actions.find((x) => x.name === "hs_delete"); if (a) setOpen(a); }} />}
       {error ? <ErrorState error={error} /> : isLoading || !cat ? <Skeleton className="h-96" /> : (
         <div className="grid gap-5 xl:grid-cols-[1fr_1.3fr]">
           <div className="space-y-5">

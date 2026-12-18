@@ -111,6 +111,24 @@ def test_data_runs_and_a_failed_stage_are_reported(check, tmp_path, capsys):
     assert rep.fails == 1 + 4                      # holdout + the four table snapshots
 
 
+def test_a_training_vm_left_by_this_machine_is_reported_and_a_day_old_one_fails(check, tmp_path, capsys):
+    """Backlog: VMs started from this machine (hs.py) bill until deleted; one nothing deletes must be visible."""
+    import time
+    rep = check.Report()
+    check.training_vm_section(rep)                                  # no state file: nothing to say
+    assert capsys.readouterr().out == "" and rep.fails == 0
+    state = tmp_path / "training" / "outputs" / "_deploy" / "hyperstack_vm.json"
+    state.parent.mkdir(parents=True)
+    state.write_text(json.dumps({"id": 9, "name": "argus-laptop-x", "flavor": "n3-A100x2", "run": "x",
+                                 "created": time.time() - 3600}))
+    check.training_vm_section(rep)
+    out = capsys.readouterr().out
+    assert "argus-laptop-x (n3-A100x2, run x) is up 1.0 h" in out and "hs.py" in out and rep.fails == 0
+    state.write_text(json.dumps({"id": 9, "name": "argus-laptop-x", "created": time.time() - 30 * 3600}))
+    check.training_vm_section(rep)
+    assert rep.fails == 1
+
+
 def test_a_whole_run_writes_nothing_and_exits_1_on_a_problem(check, tmp_path):
     before = sorted(p.name for p in tmp_path.rglob("*"))
     assert check.main([]) == 1                     # an empty folder: .env, data and keys missing

@@ -33,13 +33,16 @@
     },
     "pipeline": {
       "label": "Train on Hyperstack (whole run)", "group": "Hyperstack", "approval": null, "timeout_min": null,
-      "description": "Creates the training VM (Hyperstack API), copies the code and the training settings, sets it up, trains the profile, uploads the bundle to the AWS hand-over (when set), downloads a laptop copy and deletes the VM (deploy/hyperstack/hs.py pipeline). It does not start when training/outputs/<run> already exists here, unless replace is ticked. The training log appears here while it runs.",
+      "description": "Creates the training VM (Hyperstack API), copies the code and the training settings, sets it up, trains the profile, uploads the bundle to the AWS hand-over (when set), downloads a laptop copy and deletes the VM (deploy/hyperstack/hs.py pipeline). A failed run's finished stages are downloaded too: tick resume to continue it on a new VM from its first unfinished stage. It does not start when training/outputs/<run> already exists here, unless replace or resume is ticked. Overrides change single settings for this run only (key=value, one per line, keys of the profile). The training log appears here while it runs.",
       "params": {"profile": {"type": "vm_profile", "required": true, "label": "profile"},
                  "run_name": {"type": "run_name", "label": "run name (empty: the profile's)"},
+                 "overrides": {"type": "overrides", "label": "overrides for this run (key=value, one per line)"},
+                 "flavor": {"type": "flavor", "label": "machine (Hyperstack flavor; empty: HYPERSTACK_FLAVOR, else n3-A100x1)"},
+                 "resume": {"type": "bool", "label": "resume: continue training/outputs/<run> from its first unfinished stage"},
                  "keep_vm": {"type": "bool", "label": "keep the VM afterwards"},
                  "replace": {"type": "bool", "label": "replace a local copy of the same name"}},
-      "linux": ["python3", "deploy/hyperstack/hs.py", "pipeline", "--profile", "{profile}", "--run-name={run_name}", "{keep_vm?--keep-vm}", "{replace?--replace}"],
-      "windows": ["python", "deploy/hyperstack/hs.py", "pipeline", "--profile", "{profile}", "--run-name={run_name}", "{keep_vm?--keep-vm}", "{replace?--replace}"]
+      "linux": ["python3", "deploy/hyperstack/hs.py", "pipeline", "--profile", "{profile}", "--run-name={run_name}", "--flavor={flavor}", "{resume?--resume}", "{keep_vm?--keep-vm}", "{replace?--replace}", "{overrides?--}", "--set={overrides*}"],
+      "windows": ["python", "deploy/hyperstack/hs.py", "pipeline", "--profile", "{profile}", "--run-name={run_name}", "--flavor={flavor}", "{resume?--resume}", "{keep_vm?--keep-vm}", "{replace?--replace}", "{overrides?--}", "--set={overrides*}"]
     },
     "hs_status": {
       "label": "Training VM status", "group": "Hyperstack", "approval": null, "timeout_min": 5,
@@ -47,6 +50,13 @@
       "params": {},
       "linux": ["python3", "deploy/hyperstack/hs.py", "status"],
       "windows": ["python", "deploy/hyperstack/hs.py", "status"]
+    },
+    "hs_flavors": {
+      "label": "Hyperstack machine sizes", "group": "Hyperstack", "approval": null, "timeout_min": 5,
+      "description": "The GPU flavors of HYPERSTACK_REGION with their GPUs, CPUs, memory and whether they are in stock now (the names Train on Hyperstack and Settings -> Default machine accept).",
+      "params": {},
+      "linux": ["python3", "deploy/hyperstack/hs.py", "list", "--flavors"],
+      "windows": ["python", "deploy/hyperstack/hs.py", "list", "--flavors"]
     },
     "hs_check": {
       "label": "Training VM health check", "group": "Hyperstack", "approval": null, "timeout_min": 45,

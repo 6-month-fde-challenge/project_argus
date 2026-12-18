@@ -73,7 +73,8 @@ def pipeline() -> dict:
                         "scored": c.scored, "errors": c.errors, "breaker_open": time.monotonic() < c.open_until,
                         "shadow_run": c.shadow_run, "shadow_status": c.shadow_status, "shadow_skipped": c.shadow_skipped,
                         "outcomes_sent": c.outcomes_sent, "outcomes_failed": c.outcomes_failed,
-                        "setup": c.setup, "active_run_status": c.active_run_status},
+                        "setup": c.setup, "active_run_status": c.active_run_status,
+                        "scorer_kind": c.scorer_kind, "feature_store": c.feature_store},
             "producer": t.status() if t else {"running": False}}
 
 

@@ -56,6 +56,8 @@ class ScoringClient:
         # status of its live run (candidate / ...; None while no model is live and fail-open decides)
         self.setup: str | None = None
         self.active_run_status: str | None = None
+        self.scorer_kind: str | None = None        # llm | xgboost (HYBRID runs serve XGBoost): drawn on the Live page
+        self.feature_store: str | None = None      # the API's Redis feature store health
         self.mode_checked = 0.0
         self.scored = self.errors = 0
         self.auth_failed = False  # the last answer was 401: while the breaker is open, keep holding (never fail open)
@@ -84,6 +86,9 @@ class ScoringClient:
 
     def _mode(self, health: dict) -> None:
         self.setup = health.get("setup")
+        self.scorer_kind = health.get("scorer_kind") if health.get("scorer") == "ok" else None
+        fs = health.get("feature_store")
+        self.feature_store = (fs.get("status") if isinstance(fs, dict) else fs) if fs is not None else None
         self.active_run_status = health.get("active_run_status") if health.get("scorer") == "ok" else None
         self.mode_checked = time.monotonic()
 
@@ -359,7 +364,9 @@ class Processor(threading.Thread):
         self.stop_event = threading.Event()
         self.tx_epoch: str | None = None  # identity of the transactions stream being consumed (bus.stream_epoch)
         self.state = {"stream": "connecting", "consumed": 0, "lag_ms": None, "last_batch_ts": None,
-                      "started": time.time(), "errors": 0, "rebuilt": 0, "dead_letters": 0}
+                      "started": time.time(), "errors": 0, "rebuilt": 0, "dead_letters": 0, "kinesis": None}
+        self._summary: dict[str, dict] = {}
+        self._summary_at = 0.0
 
     def _score(self, event: dict) -> dict | None:
         """One event; a malformed one is logged and counted (dead letter), never allowed to stop the stream."""
@@ -486,6 +493,7 @@ class Processor(threading.Thread):
                         self.handle(events[i : i + self.batch], producer)
                     producer.poll()
                     self.state["lag_ms"] = reader.lag
+                    self.state["kinesis"] = self._kinesis(reader, producer)
                     self.client.refresh_mode()
                     self.metrics.flush(reader.lag)
                     if not events:
@@ -499,6 +507,27 @@ class Processor(threading.Thread):
                 self.state["errors"] += 1
                 log.exception("processor error, retrying in 5 s: %s", e)
                 self.stop_event.wait(5)
+
+    def _kinesis(self, reader, producer) -> dict:
+        """The two streams as the Live stream page draws them: the transactions stream's shards (records read, lag,
+        position) and what this scorer wrote to the decisions stream. Capacity mode and open shards are asked of
+        Kinesis once a minute (DescribeStreamSummary)."""
+        now = time.time()
+        if now - self._summary_at > 60:
+            self._summary_at = now
+            for name, key in ((STREAM_TX, "transactions"), (STREAM_DECISIONS, "decisions")):
+                try:
+                    d = self._client().describe_stream_summary(StreamName=name)["StreamDescriptionSummary"]
+                    self._summary[key] = {"mode": (d.get("StreamModeDetails") or {}).get("StreamMode", "PROVISIONED"),
+                                          "open_shards": d.get("OpenShardCount"),
+                                          "retention_h": d.get("RetentionPeriodHours")}
+                except Exception:  # noqa: BLE001 - only decoration for the page: never stops the scorer
+                    log.debug("describe_stream_summary %s failed", name, exc_info=True)
+        where = "emulator" if (os.getenv("KINESIS_ENDPOINT") or os.getenv("AWS_ENDPOINT_URL")) else "aws"
+        return {"where": where, "region": os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION"),
+                "batch": self.batch, "transactions": {"stream": STREAM_TX, **self._summary.get("transactions", {}), "shards": reader.stats()},
+                "decisions": {"stream": STREAM_DECISIONS, **self._summary.get("decisions", {}),
+                              "written": producer.sent_by.get(STREAM_DECISIONS, 0), "throttled": producer.throttled}}
 
     def resume_point(self, epoch: str, last_ts: float):
         """Where shards without a checkpoint start. Checkpoints only count on the stream they were taken on: a

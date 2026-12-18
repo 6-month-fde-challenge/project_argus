@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
-import { Button, EmptyState, ErrorState, StatusBadge } from "./core";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { Button, EmptyState, ErrorState, Stat, StatusBadge } from "./core";
 import { FEATURES } from "@/app/features";
 
 describe("shared UI", () => {
@@ -53,5 +53,21 @@ describe("feature registry", () => {
     const paths = FEATURES.flatMap((f) => (f.nav ? [f.nav.path] : []));
     expect(new Set(paths).size).toBe(paths.length);
     for (const f of FEATURES) expect(f.routes.length).toBeGreaterThan(0);
+  });
+});
+
+describe("Stat", () => {
+  it("never counts below zero when a frame's timestamp predates the animation start", () => {
+    // rAF passes the frame's start time, which can be earlier than performance.now() read in the effect
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => { frames.push(cb); return frames.length; });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+    vi.spyOn(performance, "now").mockReturnValue(10_000);
+    render(<Stat label="transactions" value={507} format={(v) => String(Math.round(v ?? 0))} />);
+    act(() => frames.shift()?.(2_000));                    // 8 s "before" the start: k would be -11
+    expect(screen.getByText("0")).toBeInTheDocument();
+    act(() => frames.shift()?.(20_000));                   // well past the 700 ms tween
+    expect(screen.getByText("507")).toBeInTheDocument();
+    vi.restoreAllMocks();
   });
 });

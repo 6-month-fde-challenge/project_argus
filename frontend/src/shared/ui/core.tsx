@@ -130,7 +130,8 @@ export function useCountUp(target: number | null | undefined, ms = 700) {
     const from = 0;
     let raf = 0;
     const tick = (t: number) => {
-      const k = Math.min(1, (t - start) / ms);
+      // a frame's timestamp can be earlier than `start` (taken later in the same frame): never extrapolate below 0
+      const k = Math.min(1, Math.max(0, (t - start) / ms));
       setV(from + (target - from) * (1 - Math.pow(1 - k, 3)));
       if (k < 1) raf = requestAnimationFrame(tick);
     };

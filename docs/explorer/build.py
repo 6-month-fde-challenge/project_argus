@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -80,13 +81,17 @@ def build(spec: dict) -> tuple[dict, list[str]]:
 
 
 def code_files() -> list[str]:
+    """Every code file of the repository. Skipped folders are never entered: a model cache written by a container
+    (training/.hf_cache) holds links this OS may not even be able to stat."""
     found = []
-    for path in ROOT.rglob("*"):
-        rel = path.relative_to(ROOT)
-        if not path.is_file() or SKIP_DIRS.intersection(rel.parts[:-1]) or path.name in SKIP_FILES:
-            continue
-        if any(fnmatch.fnmatch(path.name, pattern) for pattern in CODE):
-            found.append(rel.as_posix())
+    for folder, dirs, files in os.walk(ROOT):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for name in files:
+            if name in SKIP_FILES or not any(fnmatch.fnmatch(name, pattern) for pattern in CODE):
+                continue
+            path = Path(folder) / name
+            if os.path.isfile(path):                 # False (never an error) for a broken link
+                found.append(path.relative_to(ROOT).as_posix())
     return sorted(found)
 
 

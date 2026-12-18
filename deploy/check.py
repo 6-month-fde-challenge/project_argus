@@ -168,6 +168,25 @@ def runs_section(rep: Report) -> None:
         rep.info(f"{d.name}: {len(stages)} stages, " + (f"FAILED at {failed[0]}" if failed else "ok") + verdict)
 
 
+def training_vm_section(rep: Report) -> None:
+    """A Hyperstack VM this machine created and has not deleted (hs.py keeps its state file until it deletes it).
+    It bills until deleted: listed with the commands that end it. A FAIL only once it is older than a day."""
+    path = ROOT / "training" / "outputs" / "_deploy" / "hyperstack_vm.json"
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(state, dict) or not state.get("id"):
+        return
+    print("[training VM]")
+    import time
+    created = state.get("created")
+    hours = (time.time() - float(created)) / 3600 if isinstance(created, (int, float)) else 0.0
+    msg = (f"Hyperstack VM {state.get('name')} ({state.get('flavor') or '?'}, run {state.get('run') or '?'}) is up "
+           f"{hours:.1f} h and bills until deleted: python deploy/hyperstack/hs.py status | download <run> | delete -y")
+    (rep.fail if hours > 24 else rep.info)(msg)
+
+
 def services_section(rep: Report, env: dict[str, str]) -> None:
     print("[services]")
     port = {k: env.get(k) or v for k, v in PORTS.items()}
@@ -257,6 +276,7 @@ def main(argv: list[str] | None = None) -> int:
     env_section(rep, env)
     data_section(rep, docker_ok)
     runs_section(rep)
+    training_vm_section(rep)
     services_section(rep, env)
     if "--full" in args:
         if docker_ok:

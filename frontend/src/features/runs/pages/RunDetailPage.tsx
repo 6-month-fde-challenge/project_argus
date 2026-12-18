@@ -1,5 +1,10 @@
 import { motion } from "motion/react";
-import { ArrowLeft, Cpu, FileText, Gauge, RotateCcw, Square, Timer } from "lucide-react";
+import { useMutation } from "@tanstack/react-query";
+import { ArrowLeft, Cpu, FileText, Gauge, History, RotateCcw, Square, Timer } from "lucide-react";
+import { toast } from "sonner";
+import { api, showError } from "@/shared/api/client";
+import { useMe } from "@/shared/api/queries";
+import type { Job } from "@/shared/api/types";
 import { useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { STAGE_BY_ID, stageLabel } from "@/shared/lib/stages";
@@ -43,6 +48,14 @@ export default function RunDetailPage() {
   const report = useReportMd(run, !!data?.has_report_md);
   const artifacts = useArtifacts(run);
   const cancel = useCancelJob();
+  const { data: me } = useMe();
+  // a run that stopped half way continues from its first unfinished stage (argus_ft.pipeline --resume): locally as
+  // a job; on AWS the Launch page starts a VM that unpacks the stages kept in S3
+  const resume = useMutation({
+    mutationFn: () => api.post<Job>("/jobs", { profile: (data?.profile ?? "").replace(/^configs\//, "").replace(/\.yaml$/, ""), run_name: run, resume: true }),
+    onSuccess: () => { toast.success(`Resuming ${run}`, { description: "Its finished stages are kept; training continues from the first unfinished one." }); refetch(); },
+    onError: showError,
+  });
   const [selected, setSelected] = useState<string>();
 
   const trained = useMemo(() => TRAINING_STAGES.filter((s) => series?.series?.[s]?.length), [series]);
@@ -53,7 +66,7 @@ export default function RunDetailPage() {
 
   if (error) return <ErrorState error={error} retry={refetch} />;
   if (isLoading || !data) return <div className="space-y-4"><Skeleton className="h-10 w-80" /><Skeleton className="h-64" /></div>;
-  const cur = data.ladder.find((r) => r.status === "running");
+  const running = data.ladder.filter((r) => r.status === "running");   // several at once on a multi-GPU machine
 
   return (
     <>
@@ -69,10 +82,13 @@ export default function RunDetailPage() {
         </span>}
         actions={<>
           {data.job && ["queued", "running"].includes(data.job.status) && <Button variant="danger" onClick={() => cancel.mutate(data.job!.id)} loading={cancel.isPending}><Square className="h-4 w-4" /> Cancel</Button>}
+          {(data.status === "failed" || data.status === "interrupted") && data.stages_done > 0 && (me?.deployment === "aws"
+            ? <Button variant="primary" onClick={() => nav("/launch")}><History className="h-4 w-4" /> Resume on Hyperstack</Button>
+            : <Button variant="primary" onClick={() => resume.mutate()} loading={resume.isPending}><History className="h-4 w-4" /> Resume</Button>)}
           <Button onClick={() => nav(`/launch?rerun=${data.name}`)}><RotateCcw className="h-4 w-4" /> Re-run stages</Button>
         </>} />
 
-      {cur && <LiveStrip stage={cur.name} progress={progress[cur.name] ?? cur.progress} loss={cur.last_step?.loss} step={cur.last_step ? `step ${cur.last_step.step}/${cur.last_step.max_steps}` : undefined} />}
+      {running.map((cur) => <LiveStrip key={cur.name} stage={cur.name} progress={progress[cur.name] ?? cur.progress} loss={cur.last_step?.loss} step={cur.last_step ? `step ${cur.last_step.step}/${cur.last_step.max_steps}` : undefined} />)}
 
       <div className="mb-5 grid grid-cols-2 gap-3 md:grid-cols-4">
         {[{ icon: <Gauge className="h-4 w-4" />, label: "stages done", value: `${data.stages_done} / ${data.stages_total}` },

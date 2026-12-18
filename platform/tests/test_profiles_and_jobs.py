@@ -64,6 +64,16 @@ def test_existing_run_allowed_for_stage_reruns_or_explicitly(container):
     assert svc.validate(JobRequest(profile="smoke", run_name="sample_run", allow_existing=True))[0] == "sample_run"
 
 
+def test_a_run_that_stopped_half_way_resumes_from_its_report(container):
+    svc = JobService(container)
+    req = JobRequest(profile="smoke", run_name="sample_run", resume=True)
+    assert svc.validate(req)[0] == "sample_run"                        # exists: resume implies continuing in it
+    assert svc.build_command(req, "sample_run")[-1] == "--resume"
+    with pytest.raises(BadRequest, match="nothing to resume"):
+        svc.validate(JobRequest(profile="smoke", run_name="never_ran", resume=True))
+    assert "--resume" not in svc.build_command(JobRequest(profile="smoke"), "r2")
+
+
 def test_duplicate_active_job_is_a_conflict(container):
     svc = JobService(container)
     svc.create(JobRequest(profile="smoke", run_name="fresh"))

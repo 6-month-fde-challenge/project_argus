@@ -42,3 +42,21 @@ def test_a_pattern_that_matches_twice_is_refused(tmp_path, monkeypatch):
         assert "matches 2 times" in str(e)
     else:
         raise AssertionError("a pattern matching twice must be refused: a code link would point at a guess")
+
+
+def test_skipped_folders_are_never_entered(tmp_path, monkeypatch):
+    """After a training run, training/.hf_cache holds links a Windows host cannot stat: the walk must not touch them."""
+    import os
+    import pathlib
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "training" / ".hf_cache" / "hub").mkdir(parents=True)
+    (tmp_path / "training" / ".hf_cache" / "hub" / "blob.py").write_text("", encoding="utf-8")
+    real_is_file, real_isfile = pathlib.Path.is_file, os.path.isfile
+    def refuse(p, *a, **k):
+        if ".hf_cache" in str(p):
+            raise OSError(1920, "The file cannot be accessed by the system")
+        return (real_is_file(p) if isinstance(p, pathlib.Path) else real_isfile(p))
+    monkeypatch.setattr(pathlib.Path, "is_file", refuse)
+    monkeypatch.setattr(os.path, "isfile", refuse)
+    monkeypatch.setattr(build, "ROOT", tmp_path)
+    assert build.code_files() == ["app.py"]

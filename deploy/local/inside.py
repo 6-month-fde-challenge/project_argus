@@ -185,6 +185,16 @@ def verify() -> int:
     for key in ("STREAM_TRANSACTIONS", "STREAM_DECISIONS"):
         s = kin.describe_stream_summary(StreamName=env[key])["StreamDescriptionSummary"]
         r.check(f"Kinesis {key.split('_')[1].lower()} stream", s["StreamStatus"] == "ACTIVE", env[key])
+    # the capacity Terraform was given (kinesis_mode / kinesis_shards, README 16b), as the emulator built it
+    for want in resources("aws_kinesis_stream"):
+        s = kin.describe_stream_summary(StreamName=want["name"])["StreamDescriptionSummary"]
+        mode = (want.get("stream_mode_details") or [{}])[0].get("stream_mode", "PROVISIONED")
+        got = s.get("StreamModeDetails", {}).get("StreamMode", "PROVISIONED")
+        shards = s.get("OpenShardCount")
+        ok = got == mode and (mode == "ON_DEMAND" or shards == want.get("shard_count"))
+        r.check(f"Kinesis capacity as configured: {want['name'].rsplit('-', 1)[-1]}", ok,
+                f"{got}, {shards} open shard(s) (Terraform: {mode}"
+                + (f", {want.get('shard_count')})" if mode != "ON_DEMAND" else ")"))
 
     fh = client("firehose")
     name = fh.list_delivery_streams()["DeliveryStreamNames"][0]
@@ -208,6 +218,11 @@ def verify() -> int:
             f"{st['errors']} errors, {st.get('dead_letters', 0)} dead letters")
     sc = st.get("scoring") or {}
     r.check("Fraud Model API reached from the task", *api_reached(sc, env.get("SCORING_URL")))
+    kv = (st.get("kinesis") or {}).get("transactions") or {}
+    lanes = [x for x in kv.get("shards", []) if x.get("open")]
+    r.check("Live stream page: the task's per-shard view (the animated flow's lanes)",
+            bool(lanes) and sum(x.get("records", 0) for x in kv.get("shards", [])) > 0,
+            f"{len(lanes)} open shard(s), {sum(x.get('records', 0) for x in kv.get('shards', []))} records read")
 
     summ = http.get("/live/api/summary", params={"minutes": 60}).json()
     sources = {g["key"] for g in summ.get("by_source", [])}

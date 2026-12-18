@@ -6,6 +6,9 @@
 #   PROFILE=prod  bash deploy/hyperstack/train.sh                  # prod_a100: the production run
 #   PROFILE=smoke bash deploy/hyperstack/train.sh                  # the test profile
 #   PROFILE=prod  bash deploy/hyperstack/train.sh --set pilot.max_steps=30   # extra pipeline arguments
+#   PROFILE=my_profile bash deploy/hyperstack/train.sh                # any other profile of training/configs
+#   RESUME=1 RUN_NAME=argus_prod_202612 PROFILE=prod bash deploy/hyperstack/train.sh   # continue a failed run from
+#                                                                     # its first unfinished stage
 #   RUN_NAME=argus_prod_202612 PROFILE=prod bash deploy/hyperstack/train.sh   # another run name than the profile's
 #   UPLOAD_ONLY=1 bash deploy/hyperstack/train.sh <run>            # no training: upload an existing run's bundle
 #   NO_UPLOAD=1 ...                                                # train, keep the run on the VM only
@@ -40,6 +43,10 @@ fi
 CMD=($DOCKER compose run --rm -T trainer python -m argus_ft.pipeline --config "configs/$CFG.yaml")
 [ "${SYNC:-0}" = "1" ] || CMD+=(--no-sync)
 [ -z "${RUN_NAME:-}" ] || CMD+=(--set "run_name=$RUN")
+if [ "${RESUME:-0}" = "1" ]; then   # continue training/outputs/<run> from its first unfinished stage
+  [ -f "training/outputs/$RUN/report.json" ] || die "RESUME=1: training/outputs/$RUN/report.json is missing (nothing to resume)"
+  CMD+=(--resume)
+fi
 CMD+=("$@")
 UPLOAD=1
 [ "${NO_UPLOAD:-0}" = "1" ] && UPLOAD=0
@@ -57,8 +64,11 @@ RUNNER="$ROOT/$LOGS/.train_runner.sh"  # what tmux runs: exact argv, any quoting
   printf '[ -d %q ] && cp %q %q\n' "training/outputs/$RUN" "$LOG" "training/outputs/$RUN/train.log"
   if [ "$UPLOAD" = "1" ]; then
     printf 'kill "$live" 2>/dev/null; wait "$live" 2>/dev/null; bash deploy/hyperstack/live_upload.sh %q >/dev/null 2>&1\n' "$RUN"
-    # a finished run is handed over even when acceptance said NO-GO: the registrar records it as rejected
-    printf 'if [ -f %q ]; then bash deploy/hyperstack/upload.sh %q 2>&1 | tee -a %q; up=${PIPESTATUS[0]}; [ "$code" = 0 ] && code=$up; fi\n' \
+    # a finished run is handed over even when acceptance said NO-GO: the registrar records it as rejected. A run that
+    # failed half way is never registered: its finished stages go to handover/<run>/partial.tar, to resume it later
+    printf 'if [ -f %q ] && [ "$code" = 0 ]; then bash deploy/hyperstack/upload.sh %q 2>&1 | tee -a %q; up=${PIPESTATUS[0]}; [ "$code" = 0 ] && code=$up;\n' \
+      "training/outputs/$RUN/report.json" "$RUN" "$LOG"
+    printf 'elif [ -f %q ]; then bash deploy/hyperstack/upload_partial.sh %q 2>&1 | tee -a %q || true; fi\n' \
       "training/outputs/$RUN/report.json" "$RUN" "$LOG"
     # a failed run (no report, a failed stage, a failed upload) is reported to s3://.../handover/<run>/FAILED: the
     # retrain Lambda's reaper deletes the VM within 30 minutes and e-mails the log lines

@@ -114,6 +114,9 @@ export interface OpsActionDef {
 export interface OpsCatalog {
   actions: OpsActionDef[]; agent: AgentStatus; serving: ServingMode; runs: string[]; profiles: string[];
   defaults: { run: string | null; config: string | null; profile: string | null };
+  /** the Hyperstack VM this machine created and has not deleted (hs.py state); driven = an operation drives it now */
+  hyperstack_vm?: { id: string | number; name: string; ip: string | null; profile: string | null; run: string | null;
+    flavor: string | null; hours_up: number | null; driven: boolean } | null;
 }
 export interface OpsAction {
   id: string; action: string; label: string; params: Record<string, unknown>;
@@ -142,7 +145,12 @@ export interface ApprovalItem {
   what: string; reason: string; requested_by: string; approver_roles: string[]; method: string; path: string;
   decided_by: string | null; decided_at: number | null; result: { status: number; body: unknown } | null; can_decide: boolean;
 }
-export interface TrainingVm { id: string | number; name: string; status: string; created_at?: string; run_name?: string; profile?: string }
+export interface TrainingVm { id: string | number; name: string; status: string; created_at?: string; run_name?: string; profile?: string; flavor?: string | null; resume?: boolean }
+/** GET /training-vm on AWS: the VMs, and what a start may choose (the retrain Lambda's status). */
+export interface TrainingVmStatus {
+  available: boolean; vms: TrainingVm[]; flavors?: string[]; flavor?: string; profiles?: string[];
+  resumable?: { run: string; bytes: number; modified: string }[];
+}
 
 /* ----------------------------------------------------------------- drift (MLOPS-02) */
 export interface DriftResult {

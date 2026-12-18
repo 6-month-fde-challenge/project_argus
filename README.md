@@ -20,6 +20,9 @@ tools (the operations agent, Hyperstack and AWS commands, the AWS rehearsal).
 
 > **New here? Start with [SETUP.md](SETUP.md)**: from a clean machine to a served model, then Hyperstack training
 > and AWS, in numbered steps.
+>
+> **Finding your way in the code: the [Code Explorer](docs/explorer/index.html)** (open the file in a browser; it works
+> offline). Every part, file and flow on one map, each step linked to the line that does it.
 
 **Four ways to run it** (each has a step-by-step route in [SETUP.md, "The four scenarios"](SETUP.md#the-four-scenarios)):
 
@@ -52,7 +55,7 @@ few steps that need the command line: [SETUP.md, "The two UIs"](SETUP.md#the-two
 | What was asked | [1. The client brief](#1-the-client-brief) · [2. Requirements coverage](#2-requirements-coverage) |
 | Design | [3. System design](#3-system-design) · [4. Training ladder](#4-training-ladder-design) · [5. Data and features](#5-data-and-features) · [6. Scoring path](#6-scoring-path-design) · [7. Control plane and UI](#7-control-plane-and-ui-design) |
 | API design | [8. Fraud Model API](#8-api-design-fraud-model-api-scoring-8080) · [9. Platform API](#9-api-design-platform-api-8090apiv1) · [10. File contracts](#10-file-contracts) |
-| Running it | **[Setup from scratch](SETUP.md)** · [11. Prerequisites](#11-prerequisites) · [11a. Another machine](#11a-another-machine-or-another-cloud) · [12. Quick start](#12-quick-start) · [13. Services](#13-services-and-ports) · [14. UI](#14-the-ui) · [14a. UI and by hand](#14a-everything-from-the-ui-everything-by-hand) · [15. Training](#15-training) · [16. Serving](#16-serving-and-api-testing) · [16a. Real-time stream](#16a-real-time-stream) · [Deployment](deploy/README.md) |
+| Running it | **[Setup from scratch](SETUP.md)** · [Code Explorer](docs/explorer/index.html) · [11. Prerequisites](#11-prerequisites) · [11a. Another machine](#11a-another-machine-or-another-cloud) · [12. Quick start](#12-quick-start) · [13. Services](#13-services-and-ports) · [14. UI](#14-the-ui) · [14a. UI and by hand](#14a-everything-from-the-ui-everything-by-hand) · [15. Training](#15-training) · [16. Serving](#16-serving-and-api-testing) · [16a. Real-time stream](#16a-real-time-stream) · [16b. Festive peaks](#16b-festive-peaks-capacity-and-scaling) · [Deployment](deploy/README.md) |
 | Operating it | [17. Logs](#17-logs-where-to-look) · [18. Where to change things](#18-where-to-change-things) · [19. Tests](#19-tests) · [20. Troubleshooting](#20-troubleshooting) |
 | Results and plan | [21. Results](#21-results) · [22. Production and test setups](#22-production-and-test-setups) · [23. Deviations from the client documents](#23-deviations-from-the-client-documents) · [24. Plan](#24-plan) · [25. Risks](#25-risks-and-mitigations) · [26. Folder layout](#26-folder-layout) |
 
@@ -678,21 +681,26 @@ the GPU ("stop serving to free the GPU"); starting serving while a job runs is r
 |---|---|
 | **Overview** | headline numbers of the latest runs, active jobs, services, GPU |
 | **Pipeline** | Figure 4 as an interactive graph, including the features, redaction and memorisation stages |
-| **Launch** | locally: pick a profile, name the run, edit parameters, choose stages, preview the command, start. On AWS: start / stop the Hyperstack training VM |
-| **Runs** | every run with status, run status (candidate / rejected / unverified / test) and progress; a run page has the live ladder, loss charts with the best checkpoint and early stop, logs, per-stage results (answer key, redaction audit, pilot, gate, calibration, memorisation, holdout acceptance with GO / NO-GO), artefacts and `report.md` |
+| **Launch** | locally: pick a profile, name the run, edit parameters, choose stages, preview the command, start. On AWS: the Hyperstack training VM: profile, machine size (1, 2 or 4 A100s), overrides (checked against the profile), resume a failed run, stop / delete the VM (asks first) |
+| **Runs** | every run with status, run status (candidate / rejected / unverified / test) and progress; a run page has the live ladder (one live strip per stage running, on several GPUs), loss charts with the best checkpoint and early stop, logs, per-stage results (answer key, redaction audit, pilot, gate, calibration, memorisation, holdout acceptance with GO / NO-GO), artefacts and `report.md`; **Resume** on a failed or interrupted run |
 | **Compare** | up to 4 runs side by side |
 | **Registry** | registered models from MLflow, plus the MLflow UI |
 | **Scoring** | API playground with ready samples, deployments (activate: candidates only in production, with the reason when refused), recent decisions |
-| **Live stream** | start / stop traffic, inject an attack wave, decisions over time, live recall / precision, p99, fail-open count, shadow-run comparison, the drift panel (PSI per feature) |
+| **Live stream** | the pipeline, animated: every transaction moves from the producer through its Kinesis shard (one lane per shard: records/s, lag, position), the stream scorer and the Fraud Model API's steps (hard rule, Redis features, scorer, or the fail-open bypass) to its decision, the decisions stream and the S3 audit; click one to trace it. Start / stop traffic, inject an attack wave, decisions over time, live recall / precision, p99, fail-open count, shadow-run comparison, the drift panel (PSI per feature) |
 | **Rules & policy** | thresholds (global and per MCC), blocked devices, allowlisted customers, change log |
 | **Approvals** | AWS: pending changes, approve / reject (a different user with the right role) |
 | **System** | services (start / stop serving), GPU, job queue; the top bar shows the serving setup, the live run's status and Redis health |
-| **Operations** (local) | the host commands of `deploy/ops_actions.json`, run through the operations agent: serving, Hyperstack, AWS, health, scenarios, load test, stream, data, build. Every action shows its command and streams its log |
+| **Operations** (local) | the host commands of `deploy/ops_actions.json`, run through the operations agent: serving, Hyperstack (machine size, overrides, resume), AWS, health, scenarios, load test, stream, data, build. Every action shows its command and streams its log; a Hyperstack VM left running from this machine shows as a warning with Status / Delete |
 | **Settings** (local) | the repository's `.env`: serving profile, ports, binding, tokens (generate / rotate, never shown), keys, stream, AWS settings. Apply restarts what reads a changed value |
 | **Profiles** (local) | the training profiles: edit with validation, create, delete your own |
-| **AWS deployment** | the AWS stack through the repository's GitHub Actions: sync settings, deploy, destroy (typed confirmation), workflow runs |
+| **AWS deployment** (local) | the AWS stack through the repository's GitHub Actions: sync settings, deploy, destroy (typed confirmation), workflow runs |
 | **Dataset** | data card, quality report, splits |
 | **Docs & diagrams** | the client documents and the architecture diagrams |
+
+Pages marked *(local)* change this machine (its `.env`, its profiles, its host commands, the AWS stack itself). The
+AWS console hides them, and its platform refuses their APIs with 409 even when called directly
+(`platform/app/core/deployment.py`): on AWS, settings come from Terraform and Secrets Manager, and profiles from the
+deployed code.
 
 ### 14a. Everything from the UI, everything by hand
 
@@ -721,7 +729,8 @@ signed-in users (section 7).
 ### From the UI
 
 **Launch** → choose a profile → optionally change parameters and stages → **Start**. The run appears under **Runs**
-and the page follows it live. On AWS the Launch page starts the Hyperstack training VM instead.
+and the page follows it live. On AWS the Launch page starts the Hyperstack training VM instead: profile, machine size,
+overrides and resume, as on the command line.
 
 ### From the command line
 
@@ -744,7 +753,19 @@ live in the UI too. The Hyperstack commands are in [deploy/README.md](deploy/REA
 
 There is no demo or forced profile: the gate always follows its measurement.
 
-**Overrides.** Any value per run: `--set pilot.max_steps=30` on the CLI, or the parameter editor in **Launch**.
+**Overrides.** Any value per run: `--set pilot.max_steps=30` on the CLI, or the parameter editor in **Launch**. For a
+Hyperstack run (Operations → *Overrides*, one per line; AWS console → Launch; `hs.py pipeline ... -- --set=k=v`;
+`ops.py retrain start --set k=v`) every key must already be a setting of the profile: an unknown key is refused
+before a VM bills, rather than ignored after hours of training.
+
+**Several GPUs.** With more than one GPU (a 2- or 4-A100 Hyperstack VM: `--flavor n3-A100x2`) every stage whose inputs
+are ready starts on a free GPU (`training/argus_ft/schedule.py`). The scorer branch (SFT scorer → distil scorer) then
+runs beside the explainer branch (CPT → SFT explainer → DPO → distil explainer); the other stages keep their order.
+One GPU runs the ladder exactly as listed. The run page shows a live strip per running stage.
+
+**Resume a failed run.** A run that stops half way keeps its finished stages; `--resume` continues from the first
+unfinished one (the run page → **Resume**; on Hyperstack: `hs.py pipeline --profile P --run-name R --resume`, or the
+AWS console's *Runs to resume*). [deploy/README.md, "Resume a failed run"](deploy/README.md#resume-a-failed-run).
 
 **Acceptance** (`acceptance:` in `base.yaml`): the CRD 4 targets stage 9 checks (OBJ-01 recall 0.85, OBJ-02
 precision at BLOCK 0.70, OBJ-03 PR-AUC 0.80, OBJ-04 uplift 0.03, OBJ-08 false declines 1.4%, OBJ-09 12,000 REVIEW a
@@ -825,8 +846,29 @@ page shows the latest. On AWS a systemd timer runs it daily with `--publish` (Cl
 - **API down.** The fail-open rule decides (approve below ₹10,000, otherwise REVIEW), behind a circuit breaker.
 - **Ground truth.** Every event carries its true label, never sent to the API; the page measures live recall and
   precision with it.
+- **The page.** The Live stream page draws the pipeline and moves every decided transaction through it: its Kinesis
+  shard (one lane per open shard, with records per second, lag and the last sequence number; shards closed by a
+  reshard drawn dashed), the stream scorer, the API's steps (hard rule, Redis features, LLM or XGBoost scorer; the
+  fail-open bypass lights up when the circuit breaker is open), its decision bin, the decisions stream and the audit.
+  The positions come from the processor's `/live` state (`kinesis`: per-shard counts from the reader and
+  `DescribeStreamSummary`), so the picture is the stream's real state, locally on Floci and on AWS alike. Click a
+  token or a feed row to see that transaction's trace. Motion stops when the system asks for reduced motion.
 - **On AWS** the same image runs on Fargate against real Kinesis, with Firehose archiving decisions to S3.
 - **AWS rehearsal without an account.** `.\argus.ps1 aws-local up` (deploy/README.md, section 8).
+
+## 16b. Festive peaks: capacity and scaling
+
+The CRD sizes for 2,800 transactions a second at festive peaks. What scales, and how:
+
+| Layer | Default (test traffic) | For the peak | How it scales |
+|---|---|---|---|
+| Kinesis `argus-transactions` / `argus-decisions` | 1 provisioned shard each (1,000 records/s in) | `kinesis_shards = 4` (3 is the minimum for 2,800/s; one spare), or `kinesis_mode = "ON_DEMAND"` | Terraform variables (`TF_VAR_kinesis_*`, Settings page locally); ON_DEMAND follows the traffic on its own. The stream reads new shards within a minute of a reshard, and the page draws them |
+| Stream scorer (Fargate) | one task, `stream_batch_size = 32` | a larger batch (up to 500): fewer round trips per payment | Terraform variable; the task resumes from its checkpoint after a change |
+| Fraud Model API (GPU host) | one g6.xlarge (L4): FP8 scorer on vLLM with micro-batching, admission control | the 2,800 TPS load test on the real host (24.1) | **not scaled out in this build** (section 23): an overloaded API answers 503 and the stream applies the fail-open rule |
+| Throttling | the `kinesis-throttled` alarm | | e-mails when writes are throttled: raise the shards or switch to ON_DEMAND |
+
+Locally the same settings apply to Floci (`.\argus.ps1 aws-local up` creates the streams with them) and the load
+test (`.\argus.ps1 loadtest <rps> <seconds>`) measures the API.
 
 ## 17. Logs: where to look
 
@@ -888,12 +930,12 @@ and the unused build cache (the next build then downloads its packages again).
 
 | Suite | Runs in | Covers |
 |---|---|---|
-| platform (pytest) | `argus-platform:test` | events and live state, jobs and the GPU scheduler, profiles (removed keys refused), the run-status rule and its copy, the ladder matching training's, settings and operations, governance, ALB + Cognito sign-in, roles and the approval queue, AWS activation through SSM and the training VM through Lambda (both on Floci), AWS through GitHub, every route |
-| training (pytest) | `argus-training` | thresholds and curves, calibrators, prompt formats, label maturity, profiles, acceptance, run status, registry, the feature library and its answer key, redaction and dedup, memorisation, best checkpoints, bundle files, a tiny CPU training run, the dataset download |
+| platform (pytest) | `argus-platform:test` | local-only APIs refused on AWS, events and live state (several running stages, resumed runs), jobs (resume) and the GPU scheduler, profiles (removed keys refused), the run-status rule and its copy, the ladder matching training's, settings and operations, governance, ALB + Cognito sign-in, roles and the approval queue, AWS activation through SSM and the training VM through Lambda (both on Floci), AWS through GitHub, every route |
+| training (pytest) | `argus-training` | the ladder on 1 and 2 GPUs and `--resume`, thresholds and curves, calibrators, prompt formats, label maturity, profiles, acceptance, run status, registry, the feature library and its answer key, redaction and dedup, memorisation, best checkpoints, bundle files, a tiny CPU training run, the dataset download |
 | scoring (pytest) | `argus-scoring` | request validation, policy, hard rules, allowlist, MCC overrides, approval, reason codes, explanation guard, deployments and run status, bundle and feature-version checks, the Redis feature store (parity with the training replay, degraded reads, outcomes, FE-08), auth, admission, shadow, drift metrics to CloudWatch (Floci) |
-| stream (pytest) | `argus-stream:test` | events, fraud patterns, fail-open + circuit breaker, actions, store, payment outcomes back to the API, shadow, checkpoints; Kinesis, SNS alerts, CloudWatch metrics and the S3 holdout on Floci |
-| deploy (pytest) | `python:3.12` | `ops.py` (its AWS commands on Floci), the operations agent and catalogue, the shell scripts under bash (docker / tmux stubbed; uploads to Floci S3), the Hyperstack and bundle tools, the Lambdas on Floci, the rehearsal's and the test emulator's logic |
-| frontend (vitest) | `node` build stage | formatters, overrides, API client, UI states, the feature registry, the stage list |
+| stream (pytest) | `argus-stream:test` | per-shard Kinesis state on a 2-shard stream, events, fraud patterns, fail-open + circuit breaker, actions, store, payment outcomes back to the API, shadow, checkpoints; Kinesis, SNS alerts, CloudWatch metrics and the S3 holdout on Floci |
+| deploy (pytest) | `python:3.12` | `ops.py` (its AWS commands on Floci), the operations agent and catalogue (overrides, machine sizes), the shell scripts under bash (docker / tmux stubbed; uploads and `partial.tar` to Floci S3), the Hyperstack and bundle tools, the Lambdas on Floci (retrain options, resume, the laptop-VM reaper), the health check's leftover-VM warning, the rehearsal's and the test emulator's logic, the Code Explorer's links |
+| frontend (vitest) | `node` build stage | formatters, overrides, API client, UI states, the feature registry, the stage list, the stream flow's geometry and animation, the training-VM panel (delete asks first) |
 
 CI (`.github/workflows/ci.yml`) runs the same suites on every push and pull request, each against its own Floci, plus
 `terraform fmt` and `validate`, shellcheck and the compose file. The whole Terraform stack on Floci, end to end:
@@ -959,6 +1001,7 @@ There is one production code path. The only other profile is the **test** profil
 | Feature store seeded with history | Redis starts empty; history builds from live traffic and payment outcomes; a customer without history is flagged `cold_start` | the dataset's payments are mostly older than the 90-day window, so seeding them would be invisible to every read |
 | CRD 10.2 request (no channel field); training data has `payment_channel` | the API accepts an optional `payment_channel` (cleaned exactly as training cleaned it); without it the prompt says `channel=unk` | the prompt carries the channel (LLD 5.3) and training saw it: a caller that sends it closes that train/serve gap, one that follows the CRD contract still works. The holdout stream and the UI samples send it; synthetic stream traffic does not |
 | EKS node group for serving | one g6.xlarge GPU host with Docker Compose (scoring, vLLM scorer, vLLM explainer, Redis) | test-sized deployment, destroyed after use; EKS is the scale-out path |
+| Auto-scaling for festive peaks (Capacity Plan) | Kinesis scales (shard count or ON_DEMAND, a throttling alarm, the stream follows reshards); the GPU serving host is **one host, not auto-scaled** | several scoring hosts need the rules, lists and active run in a shared store first (today a file with hot reload and an SSM parameter per host, section 23 above); until then an overloaded API answers 503 and the CRD fail-open rule decides. The path: EKS + a shared rules store + Redis cluster (24.2) |
 | mTLS + service JWT (NFR-07) | bearer tokens (16+ characters, generated, in Secrets Manager on AWS), the API reachable only from the stream and the console security groups | sufficient inside one VPC for this build |
 | Aurora for the rules config | a JSON file with hot reload on the GPU host | single serving host |
 | MLflow / registry approval flow | MLflow on ECS + RDS; the run-status rule (`candidate` only) and the bundle check enforce approval | the same guarantee with less infrastructure |
@@ -988,7 +1031,7 @@ There is one production code path. The only other profile is the **test** profil
 1. Run `prod_a100` on Hyperstack and review its verdict.
 2. `ops.py up`, activate the candidate, run the stream, watch the alarms and the drift report, then `down --all`.
 3. Wire reviewer verdicts back into SFT and DPO data (MLOPS-08).
-4. Scale-out: EKS, mTLS, a Redis cluster.
+4. Scale-out: EKS with several GPU scoring hosts (after a shared rules store), mTLS, a Redis cluster (16b).
 
 ## 25. Risks and mitigations
 
@@ -1001,7 +1044,8 @@ There is one production code path. The only other profile is the **test** profil
 | Redis slow or down | features from the request alone (`FEATURES_DEGRADED`), counted on `/v1/health` and the top bar |
 | Hallucinated explanations | JSON schema + grounding guard + reason-code consistency check, template fallback |
 | PII memorised | Presidio redaction and dedup before training, leak audit, the memorisation test (FR-ML-13) |
-| Cost left running | `ops.py down --all` destroys everything; the Hyperstack VM is deleted after each run and reaped by schedule |
+| Cost left running | `ops.py down --all` destroys everything; the Hyperstack VM is deleted after each run and reaped by schedule; a VM left by a laptop that went to sleep is flagged by `check` and the Operations page, and reaped by AWS once its run is safe in S3 |
+| A long run fails half way | its finished stages are kept (laptop copy, `handover/<run>/partial.tar`); `--resume` continues from the first unfinished stage instead of starting again |
 | Model lost after a destroy | a laptop copy of every run; `hs.py handover <run>` brings it back without retraining |
 
 ## 26. Folder layout
@@ -1021,7 +1065,8 @@ argus_solution/
 |-- .env.example              template of .env (secrets; .env itself is git-ignored and never committed)
 |
 |-- training/                 the model training ladder (17 stages)                  -> image argus-training
-|   |-- argus_ft/             pipeline.py (the ladder), stages/, data + Supabase sync, bundle, run_status, events
+|   |-- argus_ft/             pipeline.py (the ladder), schedule.py (stages per GPU, resume), stages/, data +
+|   |                         Supabase sync, bundle, run_status, events
 |   |-- argus_features/       the feature library: the same code computes features in training and in serving
 |   |-- configs/              base.yaml, prod_a100.yaml (production), smoke.yaml (the test profile)
 |   |-- tests/
@@ -1047,7 +1092,8 @@ argus_solution/
 |   |-- common.sh             shared by the shell scripts: profiles, ports, .env helpers
 |   |-- compose/              Linux Docker host: serve.sh, apply.sh, check.sh (wrapper of check.py)
 |   |-- hyperstack/           training VMs: hs.py (API + SSH, from any OS), hyperstack_api.py, and the scripts
-|   |                         that run ON the VM: setup_vm.sh, train.sh, upload.sh, report_failure.sh, check.sh
+|   |                         that run ON the VM: setup_vm.sh, train.sh, upload.sh, upload_partial.sh,
+|   |                         report_failure.sh, check.sh
 |   |-- terraform/            the AWS stack (*.tf), lambda/ (registrar, retrain + reaper, weekly report),
 |   |                         templates/ (the GPU host's compose file and scripts), bootstrap/ (state bucket, CI role)
 |   |-- local/                AWS without an account: rehearse.py (the real Terraform on Floci), test_floci.py
@@ -1056,7 +1102,7 @@ argus_solution/
 |   `-- tests/                the deploy suite (scripts, agent, ops, Lambdas, Terraform rehearsal, check)
 |
 |-- docs/                     README.md (where the design write-ups live); architecture/ (the deck's icons and
-|                             its build script)
+|                             its build script); explorer/ (the Code Explorer: index.html, spec.json, build.py)
 `-- .github/workflows/        ci.yml (every suite on every push), deploy.yml (main -> AWS via OIDC), destroy.yml
 ```
 

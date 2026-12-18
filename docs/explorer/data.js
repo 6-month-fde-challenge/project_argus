@@ -519,9 +519,35 @@ window.ARGUS_CODEMAP = {
       },
       {
        "path": "frontend/src/features/stream/StreamPage.tsx",
-       "purpose": "Live stream: Kinesis → API → decisions.",
+       "purpose": "Live stream: the animated pipeline, traffic and attacks, shadow run, live accuracy, feed (click a row to trace it).",
        "glob": false,
        "fns": []
+      },
+      {
+       "path": "frontend/src/features/stream/PipelineFlow.tsx",
+       "purpose": "The animated pipeline: each decided transaction moves through its Kinesis shard, the stream scorer, the API's steps (or fail-open), its decision, the decisions stream and the audit.",
+       "glob": false,
+       "fns": [
+        {
+         "label": "component",
+         "line": 71
+        }
+       ]
+      },
+      {
+       "path": "frontend/src/features/stream/flow.ts",
+       "purpose": "The flow's geometry, unit-tested: a lane per shard, each transaction's route, records/s per shard.",
+       "glob": false,
+       "fns": [
+        {
+         "label": "layout",
+         "line": 37
+        },
+        {
+         "label": "route",
+         "line": 64
+        }
+       ]
       },
       {
        "path": "frontend/src/features/stream/DriftPanel.tsx",
@@ -548,7 +574,7 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "submit an action",
-         "line": 78
+         "line": 114
         }
        ]
       },
@@ -843,6 +869,17 @@ window.ARGUS_CODEMAP = {
        "fns": []
       },
       {
+       "path": "platform/app/core/deployment.py",
+       "purpose": "Profiles, settings, operations and the AWS deploy are local only: 409 on the AWS console.",
+       "glob": false,
+       "fns": [
+        {
+         "label": "guard",
+         "line": 20
+        }
+       ]
+      },
+      {
        "path": "platform/app/core/sse.py",
        "purpose": "Server-sent events with heartbeats.",
        "glob": false,
@@ -902,11 +939,11 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "build_command",
-         "line": 38
+         "line": 40
         },
         {
          "label": "scheduler",
-         "line": 121
+         "line": 127
         }
        ]
       },
@@ -971,7 +1008,7 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "POST /actions",
-         "line": 48
+         "line": 49
         }
        ]
       },
@@ -982,7 +1019,7 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "submit",
-         "line": 32
+         "line": 56
         }
        ]
       },
@@ -1219,6 +1256,12 @@ window.ARGUS_CODEMAP = {
        "fns": []
       },
       {
+       "path": "platform/tests/test_local_only.py",
+       "purpose": "Every local-only route answers 409 on AWS and changes nothing.",
+       "glob": false,
+       "fns": []
+      },
+      {
        "path": "platform/tests/test_profiles_and_jobs.py",
        "purpose": "Profiles and the job service.",
        "glob": false,
@@ -1254,12 +1297,12 @@ window.ARGUS_CODEMAP = {
     {
      "label": "hs.py pipeline(): a whole Hyperstack run",
      "path": "deploy/hyperstack/hs.py",
-     "line": 386
+     "line": 509
     },
     {
      "label": "ops.py deploy(): code to AWS",
      "path": "deploy/ops.py",
-     "line": 562
+     "line": 569
     },
     {
      "label": "agent.py: runs the UI's actions",
@@ -1269,7 +1312,7 @@ window.ARGUS_CODEMAP = {
     {
      "label": "rehearse.py: AWS on your laptop (Floci)",
      "path": "deploy/local/rehearse.py",
-     "line": 259
+     "line": 277
     }
    ],
    "groups": [
@@ -1284,47 +1327,55 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "main",
-         "line": 436
+         "line": 577
         },
         {
          "label": "pipeline",
-         "line": 386
+         "line": 509
         },
         {
          "label": "create",
-         "line": 150
+         "line": 227
         },
         {
          "label": "push",
-         "line": 211
+         "line": 301
         },
         {
          "label": "setup",
-         "line": 225
+         "line": 315
         },
         {
          "label": "train",
-         "line": 234
+         "line": 324
         },
         {
          "label": "follow (live log)",
-         "line": 242
+         "line": 336
         },
         {
          "label": "download",
-         "line": 297
+         "line": 391
         },
         {
          "label": "delete",
-         "line": 374
+         "line": 497
         },
         {
          "label": "files pushed",
-         "line": 62
+         "line": 66
         },
         {
          "label": "VM state file",
-         "line": 55
+         "line": 59
+        },
+        {
+         "label": "resume: push the run",
+         "line": 429
+        },
+        {
+         "label": "machine size",
+         "line": 165
         }
        ]
       },
@@ -1335,11 +1386,15 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "create_vm",
-         "line": 135
+         "line": 149
         },
         {
          "label": "allow_ssh",
-         "line": 167
+         "line": 181
+        },
+        {
+         "label": "flavors",
+         "line": 117
         }
        ]
       },
@@ -1395,11 +1450,11 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "the pipeline command",
-         "line": 40
+         "line": 43
         },
         {
          "label": "tmux",
-         "line": 70
+         "line": 80
         }
        ]
       },
@@ -1417,6 +1472,17 @@ window.ARGUS_CODEMAP = {
         {
          "label": "bundle.json",
          "line": 19
+        }
+       ]
+      },
+      {
+       "path": "deploy/hyperstack/upload_partial.sh",
+       "purpose": "A run that failed half way: its finished stages → handover/<run>/partial.tar, to resume on a new VM (never registered).",
+       "glob": false,
+       "fns": [
+        {
+         "label": "destination",
+         "line": 25
         }
        ]
       },
@@ -1451,31 +1517,31 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "bootstrap",
-         "line": 400
+         "line": 402
         },
         {
          "label": "deploy",
-         "line": 562
+         "line": 569
         },
         {
          "label": "build_push (ECR)",
-         "line": 442
+         "line": 444
         },
         {
          "label": "upload_code",
-         "line": 455
+         "line": 457
         },
         {
          "label": "run_refusal",
-         "line": 205
+         "line": 207
         },
         {
          "label": "serve",
-         "line": 621
+         "line": 628
         },
         {
          "label": "retrain",
-         "line": 667
+         "line": 684
         }
        ]
       },
@@ -1551,7 +1617,7 @@ window.ARGUS_CODEMAP = {
         },
         {
          "label": "aws_local",
-         "line": 128
+         "line": 138
         }
        ]
       },
@@ -1718,15 +1784,15 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "handler",
-         "line": 240
+         "line": 384
         },
         {
          "label": "start",
-         "line": 147
+         "line": 245
         },
         {
          "label": "reap",
-         "line": 206
+         "line": 371
         }
        ]
       },
@@ -1753,27 +1819,27 @@ window.ARGUS_CODEMAP = {
         },
         {
          "label": "apply_stack",
-         "line": 259
+         "line": 277
         },
         {
          "label": "run_stream",
-         "line": 284
+         "line": 302
         },
         {
          "label": "traffic",
-         "line": 307
+         "line": 325
         },
         {
          "label": "verify",
-         "line": 323
+         "line": 341
         },
         {
          "label": "destroy",
-         "line": 328
+         "line": 346
         },
         {
          "label": "down",
-         "line": 352
+         "line": 370
         }
        ]
       },
@@ -1896,7 +1962,7 @@ window.ARGUS_CODEMAP = {
     {
      "label": "pipeline.py main(): the runner",
      "path": "training/argus_ft/pipeline.py",
-     "line": 88
+     "line": 116
     },
     {
      "label": "stages/__init__.py: LADDER",
@@ -1915,25 +1981,48 @@ window.ARGUS_CODEMAP = {
      "summary": "Arguments, settings, one process per stage.",
      "files": [
       {
+       "path": "training/argus_ft/schedule.py",
+       "purpose": "Which stages may run at once (one per GPU) and what a resumed run still has to do.",
+       "glob": false,
+       "fns": [
+        {
+         "label": "dependencies",
+         "line": 22
+        },
+        {
+         "label": "run_ladder",
+         "line": 65
+        },
+        {
+         "label": "resume",
+         "line": 55
+        },
+        {
+         "label": "GPU slots",
+         "line": 39
+        }
+       ]
+      },
+      {
        "path": "training/argus_ft/pipeline.py",
-       "purpose": "Runs the stage ladder end to end, one process per stage.",
+       "purpose": "Runs the stage ladder end to end, one process per stage (several at once on several GPUs; --resume continues a failed run).",
        "glob": false,
        "fns": [
         {
          "label": "parse_args",
-         "line": 36
+         "line": 45
         },
         {
          "label": "main",
-         "line": 88
+         "line": 116
         },
         {
          "label": "run_stage (spawn)",
-         "line": 70
+         "line": 90
         },
         {
          "label": "dataset sync",
-         "line": 111
+         "line": 154
         }
        ]
       },
@@ -2396,7 +2485,7 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "stages",
-         "line": 16
+         "line": 18
         }
        ]
       },
@@ -2469,6 +2558,12 @@ window.ARGUS_CODEMAP = {
       {
        "path": "training/tests/test_governance_and_checkpoints.py",
        "purpose": "Redaction, memorisation, checkpoints, answer key, bundle.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "training/tests/test_schedule_and_resume.py",
+       "purpose": "The ladder on 1 and 2 GPUs, failures, HYBRID skips, --resume.",
        "glob": false,
        "fns": []
       },
@@ -2770,12 +2865,12 @@ window.ARGUS_CODEMAP = {
     {
      "label": "processor.py run(): the main loop",
      "path": "stream/argus_stream/processor.py",
-     "line": 468
+     "line": 475
     },
     {
      "label": "processor.py handle(): one batch",
      "path": "stream/argus_stream/processor.py",
-     "line": 373
+     "line": 380
     },
     {
      "label": "api.py: startup",
@@ -2818,15 +2913,15 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "run",
-         "line": 468
+         "line": 475
         },
         {
          "label": "handle",
-         "line": 373
+         "line": 380
         },
         {
          "label": "score_event",
-         "line": 218
+         "line": 223
         },
         {
          "label": "ScoringClient",
@@ -2834,15 +2929,15 @@ window.ARGUS_CODEMAP = {
         },
         {
          "label": "fail_open",
-         "line": 213
+         "line": 218
         },
         {
          "label": "_notify (SNS)",
-         "line": 413
+         "line": 420
         },
         {
          "label": "Metrics",
-         "line": 266
+         "line": 271
         }
        ]
       },
@@ -2853,7 +2948,7 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "ShardReader",
-         "line": 127
+         "line": 131
         },
         {
          "label": "ensure_streams",
@@ -2985,15 +3080,15 @@ window.ARGUS_CODEMAP = {
      "title": "Start: refuse if a local run of that name exists",
      "detail": "pipeline() reads the run name from the profile and stops before any VM is created if training/outputs/<run> exists.",
      "path": "deploy/hyperstack/hs.py",
-     "line": 386
+     "line": 509
     },
     {
      "from": "you",
      "to": "hsapi",
      "title": "Create the VM",
-     "detail": "Environment, key pair (refuses one holding another key), the A100 VM, then SSH opened only from your IP.",
+     "detail": "Environment, key pair (refuses one holding another key), the VM of the chosen size (--flavor; labelled run, profile, flavor, keep), then SSH opened only from your IP.",
      "path": "deploy/hyperstack/hs.py",
-     "line": 150
+     "line": 227
     },
     {
      "from": "hsapi",
@@ -3001,7 +3096,7 @@ window.ARGUS_CODEMAP = {
      "title": "VM is ACTIVE",
      "detail": "The VM id is saved in training/outputs/_deploy/hyperstack_vm.json so status, logs and delete find it.",
      "path": "deploy/hyperstack/hs.py",
-     "line": 55
+     "line": 59
     },
     {
      "from": "you",
@@ -3009,7 +3104,15 @@ window.ARGUS_CODEMAP = {
      "title": "Push the code",
      "detail": "A tarball of docker-compose.yml, training/ and deploy/hyperstack, plus only the listed .env keys.",
      "path": "deploy/hyperstack/hs.py",
-     "line": 62
+     "line": 66
+    },
+    {
+     "from": "you",
+     "to": "vm",
+     "title": "Resume: push the run",
+     "detail": "With --resume, this machine's copy of the failed run goes to the VM (checked against bundle.json); the ladder continues from its first unfinished stage.",
+     "path": "deploy/hyperstack/hs.py",
+     "line": 429
     },
     {
      "from": "you",
@@ -3033,7 +3136,7 @@ window.ARGUS_CODEMAP = {
      "title": "Train in tmux",
      "detail": "train.sh runs python -m argus_ft.pipeline in the trainer container, inside tmux so a dropped SSH does not stop it.",
      "path": "deploy/hyperstack/train.sh",
-     "line": 40
+     "line": 43
     },
     {
      "from": "vm",
@@ -3041,7 +3144,7 @@ window.ARGUS_CODEMAP = {
      "title": "Live log",
      "detail": "Your laptop tails train.log every 60 s until the finished line, with an hours guard.",
      "path": "deploy/hyperstack/hs.py",
-     "line": 242
+     "line": 336
     },
     {
      "from": "vm",
@@ -3053,11 +3156,19 @@ window.ARGUS_CODEMAP = {
     },
     {
      "from": "vm",
+     "to": "s3",
+     "title": "Or keep the finished stages",
+     "detail": "A failed run is never registered: its finished stages go to handover/<run>/partial.tar (to resume), FAILED reports the exit code.",
+     "path": "deploy/hyperstack/upload_partial.sh",
+     "line": 25
+    },
+    {
+     "from": "vm",
      "to": "out",
      "title": "Laptop copy",
      "detail": "Streamed to a temporary folder, every file checked against bundle.json, then renamed into place.",
      "path": "deploy/hyperstack/hs.py",
-     "line": 297
+     "line": 391
     },
     {
      "from": "you",
@@ -3065,7 +3176,7 @@ window.ARGUS_CODEMAP = {
      "title": "Delete the VM",
      "detail": "Billing stops. Kept only with --keep-vm, or if the run could be neither uploaded nor downloaded.",
      "path": "deploy/hyperstack/hs.py",
-     "line": 374
+     "line": 497
     }
    ]
   },
@@ -3114,7 +3225,7 @@ window.ARGUS_CODEMAP = {
      "title": "Download the dataset",
      "detail": "Skipped with --no-sync, except on a fresh machine with no data.",
      "path": "training/argus_ft/pipeline.py",
-     "line": 111
+     "line": 154
     },
     {
      "from": "cli",
@@ -3122,7 +3233,15 @@ window.ARGUS_CODEMAP = {
      "title": "Each stage in a fresh process",
      "detail": "run_stage() spawns a process per stage, so GPU memory is fully released between stages.",
      "path": "training/argus_ft/pipeline.py",
-     "line": 70
+     "line": 90
+    },
+    {
+     "from": "cli",
+     "to": "stage",
+     "title": "Several GPUs: stages side by side",
+     "detail": "Every ready stage starts on a free GPU (the scorer branch next to the explainer branch); one GPU keeps the listed order. --resume skips stages report.json records as finished.",
+     "path": "training/argus_ft/schedule.py",
+     "line": 65
     },
     {
      "from": "stage",
@@ -3331,6 +3450,10 @@ window.ARGUS_CODEMAP = {
     {
      "id": "cw",
      "name": "CloudWatch"
+    },
+    {
+     "id": "ui",
+     "name": "Live stream page"
     }
    ],
    "steps": [
@@ -3340,15 +3463,15 @@ window.ARGUS_CODEMAP = {
      "title": "Start and resume",
      "detail": "Creates the streams locally, rebuilds the store, resumes from the last checkpoint.",
      "path": "stream/argus_stream/processor.py",
-     "line": 468
+     "line": 475
     },
     {
      "from": "kin",
      "to": "proc",
      "title": "Read a batch",
-     "detail": "GetRecords per shard.",
+     "detail": "GetRecords on every shard; new shards after a reshard are picked up within a minute.",
      "path": "stream/argus_stream/bus.py",
-     "line": 127
+     "line": 131
     },
     {
      "from": "proc",
@@ -3356,7 +3479,7 @@ window.ARGUS_CODEMAP = {
      "title": "Score each payment",
      "detail": "HTTP POST /v1/fraud/score; the stream never imports scoring code.",
      "path": "stream/argus_stream/processor.py",
-     "line": 218
+     "line": 223
     },
     {
      "from": "api",
@@ -3364,7 +3487,7 @@ window.ARGUS_CODEMAP = {
      "title": "Fail-open if needed",
      "detail": "API down or late: ALLOW under ₹10,000, otherwise REVIEW.",
      "path": "stream/argus_stream/processor.py",
-     "line": 213
+     "line": 218
     },
     {
      "from": "proc",
@@ -3372,7 +3495,7 @@ window.ARGUS_CODEMAP = {
      "title": "Publish decisions",
      "detail": "Then store and advance the checkpoint; if publishing fails the checkpoint does not move.",
      "path": "stream/argus_stream/processor.py",
-     "line": 373
+     "line": 380
     },
     {
      "from": "proc",
@@ -3380,7 +3503,7 @@ window.ARGUS_CODEMAP = {
      "title": "Alert on BLOCK",
      "detail": "Every BLOCK to the SNS actions topic, at most one message per second.",
      "path": "stream/argus_stream/processor.py",
-     "line": 413
+     "line": 420
     },
     {
      "from": "proc",
@@ -3388,7 +3511,15 @@ window.ARGUS_CODEMAP = {
      "title": "Metrics",
      "detail": "Counters, lag and API latency every 60 s; the AWS alarms watch these.",
      "path": "stream/argus_stream/processor.py",
-     "line": 266
+     "line": 271
+    },
+    {
+     "from": "proc",
+     "to": "ui",
+     "title": "Draw it live",
+     "detail": "Records, lag and position per shard and the decisions written; the page moves every decided transaction through its shard and the API's steps.",
+     "path": "stream/argus_stream/processor.py",
+     "line": 511
     }
    ]
   },
@@ -3433,7 +3564,7 @@ window.ARGUS_CODEMAP = {
      "title": "Images and code",
      "detail": "Four images to ECR; the code tarball to S3 (the GPU host builds the API from it).",
      "path": "deploy/ops.py",
-     "line": 455
+     "line": 457
     },
     {
      "from": "ops",
@@ -3441,7 +3572,7 @@ window.ARGUS_CODEMAP = {
      "title": "terraform apply",
      "detail": "The whole stack, then wait until the services are stable.",
      "path": "deploy/ops.py",
-     "line": 562
+     "line": 569
     },
     {
      "from": "aws",
@@ -3465,7 +3596,7 @@ window.ARGUS_CODEMAP = {
      "title": "Only a candidate",
      "detail": "ops.py serve refuses test, unverified and rejected runs.",
      "path": "deploy/ops.py",
-     "line": 205
+     "line": 207
     },
     {
      "from": "ops",
@@ -3473,7 +3604,7 @@ window.ARGUS_CODEMAP = {
      "title": "Put it live",
      "detail": "SSM active-run parameter, then the GPU host refreshes through SSM Run Command.",
      "path": "deploy/ops.py",
-     "line": 621
+     "line": 628
     },
     {
      "from": "gpu",
@@ -3482,6 +3613,87 @@ window.ARGUS_CODEMAP = {
      "detail": "Syncs the run from S3 and starts scoring, Redis and vLLM. A timer runs this every 5 min.",
      "path": "deploy/terraform/templates/gpu_refresh.sh.tftpl",
      "line": 74
+    }
+   ]
+  },
+  {
+   "id": "awstrain",
+   "title": "Training from the AWS console",
+   "trigger": "AWS console: Launch → Train on Hyperstack (or the monthly schedule)",
+   "actors": [
+    {
+     "id": "page",
+     "name": "TrainingVm.tsx"
+    },
+    {
+     "id": "plat",
+     "name": "console platform"
+    },
+    {
+     "id": "lam",
+     "name": "retrain Lambda"
+    },
+    {
+     "id": "hsapi",
+     "name": "Hyperstack API"
+    },
+    {
+     "id": "vm",
+     "name": "training VM"
+    },
+    {
+     "id": "s3",
+     "name": "S3 models bucket"
+    }
+   ],
+   "steps": [
+    {
+     "from": "page",
+     "to": "plat",
+     "title": "Choose and start",
+     "detail": "Any deployed profile, the machine size, overrides, resume; Delete VM asks first.",
+     "path": "frontend/src/features/launch/TrainingVm.tsx",
+     "line": 38
+    },
+    {
+     "from": "plat",
+     "to": "s3",
+     "title": "Check the overrides",
+     "detail": "Every key must be a setting of the profile, read from the deployed profiles (code/configs/), before anything bills.",
+     "path": "platform/app/features/training_vm/router.py",
+     "line": 45
+    },
+    {
+     "from": "plat",
+     "to": "lam",
+     "title": "Invoke start",
+     "detail": "The console never holds the Hyperstack key.",
+     "path": "platform/app/features/training_vm/router.py",
+     "line": 89
+    },
+    {
+     "from": "lam",
+     "to": "hsapi",
+     "title": "Create the VM",
+     "detail": "Profile, quoted overrides, a flavor from the Terraform allowlist, resume only with a kept partial.tar; presigned code, env and run in cloud-init.",
+     "path": "deploy/terraform/lambda/retrain.py",
+     "line": 245
+    },
+    {
+     "from": "vm",
+     "to": "s3",
+     "title": "Train and hand over",
+     "detail": "bundle.json on success (the registrar registers it); partial.tar and FAILED on failure.",
+     "path": "deploy/hyperstack/train.sh",
+     "line": 71
+    },
+    {
+     "from": "lam",
+     "to": "hsapi",
+     "title": "Reap",
+     "detail": "Every 30 min: finished, failed or overrun VMs; laptop VMs once their run is safe in S3 and the grace period passed (never a kept VM or an unsaved run).",
+     "path": "deploy/terraform/lambda/retrain.py",
+     "line": 371
     }
    ]
   },
@@ -3518,7 +3730,7 @@ window.ARGUS_CODEMAP = {
      "title": "Click Run",
      "detail": "POST /api/v1/ops/actions with the action and its parameters.",
      "path": "frontend/src/features/ops/OperationsPage.tsx",
-     "line": 78
+     "line": 114
     },
     {
      "from": "plat",
@@ -3526,7 +3738,7 @@ window.ARGUS_CODEMAP = {
      "title": "Approval if production",
      "detail": "Actions marked production need two named people.",
      "path": "platform/app/features/ops/service.py",
-     "line": 32
+     "line": 56
     },
     {
      "from": "plat",
@@ -3558,7 +3770,7 @@ window.ARGUS_CODEMAP = {
      "title": "Live log",
      "detail": "The page polls the log while it runs.",
      "path": "frontend/src/features/ops/OperationsPage.tsx",
-     "line": 116
+     "line": 152
     }
    ]
   },
@@ -3603,7 +3815,7 @@ window.ARGUS_CODEMAP = {
      "title": "Apply the real Terraform",
      "detail": "The same deploy/terraform, with every endpoint pointed at Floci; a second plan must change nothing.",
      "path": "deploy/local/rehearse.py",
-     "line": 259
+     "line": 277
     },
     {
      "from": "tf",
@@ -3619,7 +3831,7 @@ window.ARGUS_CODEMAP = {
      "title": "Run the stream",
      "detail": "The stream task as ECS would run it, against the emulator.",
      "path": "deploy/local/rehearse.py",
-     "line": 284
+     "line": 302
     },
     {
      "from": "you",
@@ -3627,7 +3839,7 @@ window.ARGUS_CODEMAP = {
      "title": "Traffic",
      "detail": "Real payments, a blocklisted device and an attack wave.",
      "path": "deploy/local/rehearse.py",
-     "line": 307
+     "line": 325
     },
     {
      "from": "checks",
@@ -3643,7 +3855,7 @@ window.ARGUS_CODEMAP = {
      "title": "Destroy and clean up",
      "detail": "terraform destroy, check nothing is left, then remove containers, networks and volumes.",
      "path": "deploy/local/rehearse.py",
-     "line": 328
+     "line": 346
     }
    ]
   }

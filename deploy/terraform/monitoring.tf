@@ -42,6 +42,9 @@ locals {
     "kinesis-lag" = { desc = "The scorer is more than 60 s behind the transactions stream",
       ns = "AWS/Kinesis", metric = "GetRecords.IteratorAgeMilliseconds", stat = "Maximum", period = 300, n = 2, op = "GreaterThanThreshold", threshold = 60000, missing = "notBreaching",
     dims = tomap({ StreamName = aws_kinesis_stream.this["transactions"].name }) }
+    "kinesis-throttled" = { desc = "Writes to the transactions stream are throttled: more traffic than its capacity (festive peak: kinesis_mode = ON_DEMAND or more kinesis_shards)",
+      ns = "AWS/Kinesis", metric = "WriteProvisionedThroughputExceeded", stat = "Sum", period = 300, n = 1, op = "GreaterThanThreshold", threshold = 0, missing = "notBreaching",
+    dims = tomap({ StreamName = aws_kinesis_stream.this["transactions"].name }) }
     "alb-5xx" = { desc = "Item 33: server errors (5xx) from the console, MLflow or the stream API behind the load balancer",
     ns = "AWS/ApplicationELB", metric = "HTTPCode_Target_5XX_Count", stat = "Sum", dims = local.alb_dims, period = 300, n = 1, op = "GreaterThanThreshold", threshold = 5, missing = "notBreaching" }
     "alb-elb-5xx" = { desc = "Item 33: the load balancer itself answered 5xx (no healthy target, timeouts)",

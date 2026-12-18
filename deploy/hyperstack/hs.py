@@ -5,12 +5,16 @@ only trains. It is created through the Hyperstack API for a run and deleted when
     python deploy/hyperstack/hs.py pipeline --profile prod   # the whole thing, unattended:
                                   create VM -> copy code + training settings -> setup -> train -> upload the bundle to
                                   the AWS hand-over (if set) -> download a laptop copy -> delete the VM
+                                  [--flavor n3-A100x2] [--resume] [-- --set pilot.max_steps=30 ...]
+                                  --profile: prod, smoke or any profile of training/configs (not base)
+                                  --resume: continue this machine's copy of a failed run from its first unfinished stage
     python deploy/hyperstack/hs.py create                    # a VM (API), SSH open to this machine's IP only
     python deploy/hyperstack/hs.py status | list             # the VM this machine created | every ARGUS VM
+    python deploy/hyperstack/hs.py list --flavors | --images # the machine sizes / OS images of HYPERSTACK_REGION
     python deploy/hyperstack/hs.py push                      # code + the training settings of .env to the VM
     python deploy/hyperstack/hs.py setup --profile prod      # setup_vm.sh on the VM (Docker, image, data, models)
     python deploy/hyperstack/hs.py check [--full]            # check.sh on the VM
-    python deploy/hyperstack/hs.py train --profile prod [--wait] [-- --set pilot.max_steps=30]
+    python deploy/hyperstack/hs.py train --profile prod [--wait] [--resume] [-- --set pilot.max_steps=30]
     python deploy/hyperstack/hs.py logs                      # the VM's training log (follows it)
     python deploy/hyperstack/hs.py upload <run>              # on the VM: the run's bundle -> S3 hand-over (upload-only)
     python deploy/hyperstack/hs.py download <run>            # the run's bundle -> training/outputs/<run> on this machine
@@ -60,9 +64,11 @@ VM_ENV_KEYS = ("SUPABASE_URL", "SUPABASE_KEY", "HF_TOKEN", "ARGUS_MODEL_BUCKET",
                "ARGUS_HANDOVER_KEY_SECRET", "AWS_REGION", "PIP_INDEX_URL")
 # the code the VM needs to train: the compose file, the training package, the shared deploy scripts
 PUSH = ("docker-compose.yml", "training", "deploy/common.sh", "deploy/hyperstack")
-MAX_HOURS = {"prod": 30, "smoke": 3}
-PROFILES = ("prod", "smoke")             # prod = configs/prod_a100.yaml, smoke = the test profile
-PROFILE_CONFIG = {"prod": "prod_a100", "smoke": "smoke"}   # as deploy/common.sh config_for_profile
+MAX_HOURS = {"prod": 30, "smoke": 3}    # any other profile: 30
+PROFILES = ("prod", "smoke")             # prod = configs/prod_a100.yaml, smoke = the test profile, or any other
+PROFILE_CONFIG = {"prod": "prod_a100", "smoke": "smoke"}   # profile of training/configs (deploy/common.sh)
+PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$")
+FLAVOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$")  # e.g. n3-A100x1, n3-A100x2 (hs.py list --flavors)
 LAPTOP_PREFIX = "argus-laptop"           # VM names: argus-laptop-<run> (AWS retrain VMs are argus-train-<run>)
 DONE = re.compile(r"\[train\.sh\] finished with exit code (\d+)")
 
@@ -89,6 +95,77 @@ def load_env() -> None:
 
 def setting(name: str, default: str = "") -> str:
     return os.environ.get(name) or default
+
+
+def profile_arg(value: str) -> str:
+    """prod, smoke, or the name of another profile in training/configs (the VM gets the same folder; not base)."""
+    if value in PROFILES:
+        return value
+    if (PROFILE_RE.match(value) and value not in ("base", "prod_a100")
+            and (ROOT / "training" / "configs" / f"{value}.yaml").is_file()):
+        return value
+    raise argparse.ArgumentTypeError(f"'{value}': prod, smoke or a profile in training/configs (not base; prod_a100 "
+                                     "is prod)")
+
+
+def set_items(args: list[str]) -> list[str]:
+    """The key=value of every --set in the trainer's arguments (--set=k=v or --set k=v)."""
+    out, it = [], iter(args)
+    for a in it:
+        if a.startswith("--set="):
+            out.append(a[len("--set="):])
+        elif a == "--set":
+            out.append(next(it, ""))
+    return out
+
+
+def _profile_doc(path: Path) -> dict:
+    """A profile with its `extends:` chain merged, as argus_ft.config reads it."""
+    import yaml  # PyYAML: installed with the AWS CLI v1 (pip); optional for everything else in this tool
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    parent = raw.pop("extends", None)
+    if not parent:
+        return raw
+    def merge(base: dict, over: dict) -> dict:
+        out = dict(base)
+        for k, v in over.items():
+            out[k] = merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+        return out
+    return merge(_profile_doc(path.parent / parent), raw)
+
+
+def override_problem(profile: str, args: list[str]) -> str:
+    """'' when every --set key is a setting of the profile the run trains, else what is wrong. Checked before a VM
+    exists: the trainer ignores a key it does not read, so a typo would bill hours with the default value (the same
+    rule as the Operations page and the AWS console: platform ProfileRepository.check_run_overrides)."""
+    items = [i.strip() for i in set_items(args)]
+    if not items:
+        return ""
+    bad = [i for i in items if "=" not in i or not i.split("=", 1)[0].strip()]
+    if bad:
+        return f"override {bad[0]!r}: key=value expected"
+    name = "prod_a100" if profile == "prod" else profile
+    try:
+        doc = _profile_doc(ROOT / "training" / "configs" / f"{name}.yaml")
+    except ImportError:
+        print("note: PyYAML is not installed here (pip install pyyaml), so the override keys are not checked")
+        return ""
+    for item in items:
+        node = doc
+        for part in item.split("=", 1)[0].strip().split("."):
+            if not isinstance(node, dict) or part not in node:
+                return (f"override {item!r}: '{part}' is not a setting of profile '{name}' (a typo? add a new "
+                        "setting to a profile first)")
+            node = node[part]
+        if isinstance(node, dict):
+            return f"override {item!r}: a whole section cannot be replaced, set its keys one by one"
+    return ""
+
+
+def flavor_arg(value: str) -> str:
+    if not FLAVOR_RE.match(value):
+        raise argparse.ArgumentTypeError(f"'{value}': a Hyperstack flavor name such as n3-A100x1")
+    return value
 
 
 def api() -> Hyperstack:
@@ -147,7 +224,7 @@ def wait_ssh(ip: str, minutes: float = 10) -> None:
 
 
 # ------------------------------------------------------------------ commands
-def create(profile: str = "prod", run: str = "") -> dict:
+def create(profile: str = "prod", run: str = "", flavor: str = "", keep: bool = False) -> dict:
     if load_state().get("id"):
         s = load_state()
         if api().vm(s["id"]):
@@ -158,7 +235,7 @@ def create(profile: str = "prod", run: str = "") -> dict:
         sys.exit(f"{key}.pub not found: ssh-keygen -t ed25519 -f {key}   (or set HYPERSTACK_SSH_KEY)")
     hs = api()
     env, region = setting("HYPERSTACK_ENVIRONMENT", "argus"), setting("HYPERSTACK_REGION", "CANADA-1")
-    flavor = setting("HYPERSTACK_FLAVOR", "n3-A100x1")
+    flavor = flavor or setting("HYPERSTACK_FLAVOR", "n3-A100x1")
     image = setting("HYPERSTACK_IMAGE", "Ubuntu Server 22.04 LTS R550 CUDA 12.4 with Docker")
     keypair = setting("HYPERSTACK_KEYPAIR", "argus-operator")
     log(f"Hyperstack: environment {env} ({region}), key pair {keypair}")
@@ -167,11 +244,18 @@ def create(profile: str = "prod", run: str = "") -> dict:
     images = hs.image_names(region)
     if images and image not in images:
         sys.exit(f"image '{image}' is not offered in {region}. Set HYPERSTACK_IMAGE to one of:\n  " + "\n  ".join(images))
-    # argus-laptop-*: the AWS reaper acts on its own argus-train-* VMs only, never on one this machine drives
+    # argus-laptop-*: driven from this machine, which deletes it. The AWS reaper (when AWS is up) deletes one only if
+    # this machine stopped looking after it: its run reached S3 (or failed) more than a grace period ago, so a laptop
+    # that shut down mid-run cannot leave it billing. A run saved nowhere is never deleted (past the time limit the
+    # reaper e-mails instead), nor a VM kept with --keep-vm (terraform/lambda/retrain.py)
+    run = run or local_run_name(profile)
     name = vm_name(LAPTOP_PREFIX, run or f"{profile}_{time.strftime('%Y%m%d%H%M')}")
     log(f"Create VM {name}: {flavor}, {image}")
-    vm = hs.create_vm(name, env, flavor, image, keypair, labels=["argus", f"profile-{profile}"])
-    state = {"id": vm["id"], "name": name, "ip": "", "profile": profile, "created": time.time()}
+    labels = (["argus", f"profile={profile}", f"flavor={flavor}"] + ([f"run={run}"] if run else [])
+              + (["keep=1"] if keep else []))   # keep=1 (--keep-vm): the reaper never deletes it
+    vm = hs.create_vm(name, env, flavor, image, keypair, labels=labels)
+    state = {"id": vm["id"], "name": name, "ip": "", "profile": profile, "run": run, "flavor": flavor,
+             "created": time.time()}
     save_state(state)   # recorded before waiting: `delete` works even if the wait fails
     vm = hs.wait_active(vm["id"])
     state["ip"] = vm["floating_ip"]
@@ -198,10 +282,16 @@ def status() -> None:
           f"{(vm.get('flavor') or {}).get('name', '?')}  up {hours:.1f} h")
 
 
-def list_vms(images: bool = False) -> None:
+def list_vms(images: bool = False, flavors: bool = False) -> None:
     hs = api()
     if images:
         print("\n".join(hs.image_names(setting("HYPERSTACK_REGION", "CANADA-1"))))
+        return
+    if flavors:   # the machine sizes --flavor / HYPERSTACK_FLAVOR accept here (stock: what can be created now)
+        rows = hs.flavors(setting("HYPERSTACK_REGION", "CANADA-1"))
+        print("\n".join(f"{f['name']:<22} {f['gpu_count']} x {f['gpu']:<14} {f['cpu']} vCPU {f['ram']} GB RAM  "
+                        f"{'in stock' if f.get('stock_available') else 'no stock now'}" for f in rows)
+              or "no GPU flavors listed for this region")
         return
     vms = hs.vms(LAPTOP_PREFIX) + hs.vms("argus-train")     # this machine's kind, and the AWS retrain Lambda's
     print("\n".join(f"{v.get('id')}  {v.get('name')}  {v.get('status')}  {v.get('floating_ip')}" for v in vms)
@@ -232,8 +322,12 @@ def check(full: bool = False) -> int:
 
 
 def train(profile: str, args: list[str], run: str = "", wait: bool = False, max_hours: float = 0,
-          upload: bool = True) -> int:
-    env = f"PROFILE={shlex.quote(profile)}" + (f" RUN_NAME={shlex.quote(run)}" if run else "") + ("" if upload else " NO_UPLOAD=1")
+          upload: bool = True, resume: bool = False) -> int:
+    if why := override_problem(profile, args):
+        print(f"NOT STARTED: {why}")
+        return 1
+    env = (f"PROFILE={shlex.quote(profile)}" + (f" RUN_NAME={shlex.quote(run)}" if run else "")
+           + ("" if upload else " NO_UPLOAD=1") + (" RESUME=1" if resume else ""))
     log(f"train.sh ({profile}{', run ' + run if run else ''})")
     rsh(f"cd ~/{REMOTE_DIR} && {env} bash deploy/hyperstack/train.sh {' '.join(shlex.quote(a) for a in args)}")
     return follow(max_hours or MAX_HOURS.get(profile, 30)) if wait else 0
@@ -270,7 +364,7 @@ def local_run_name(profile: str, run: str = "") -> str:
     """The run name a profile trains under (its config's run_name, following `extends:`), or the given one."""
     if run:
         return run
-    cfg, seen = ROOT / "training" / "configs" / f"{PROFILE_CONFIG[profile]}.yaml", set()
+    cfg, seen = ROOT / "training" / "configs" / f"{PROFILE_CONFIG.get(profile, profile)}.yaml", set()
     while cfg.exists() and cfg not in seen:
         seen.add(cfg)
         text = cfg.read_text(encoding="utf-8")
@@ -332,6 +426,35 @@ def download(run: str, replace: bool = False) -> Path:
     return final
 
 
+def push_run(run: str) -> None:
+    """This machine's copy of a run (a failed run's finished stages, downloaded when it failed) -> the VM's
+    training/outputs/<run>, streamed (no copy in memory or on disk), then checked there against its bundle.json."""
+    run_dir = ROOT / "training" / "outputs" / run
+    if not (run_dir / "report.json").is_file():
+        sys.exit(f"nothing to resume: training/outputs/{run}/report.json is missing on this machine")
+    log(f"this machine -> VM: training/outputs/{run} (the finished stages)")
+    cmd = (f"rm -rf ~/{REMOTE_DIR}/training/outputs/{run} && mkdir -p ~/{REMOTE_DIR}/training/outputs && "
+           f"tar xf - -C ~/{REMOTE_DIR}/training/outputs")
+    proc = subprocess.Popen(ssh_base(current()["ip"]) + [cmd], stdin=subprocess.PIPE)
+    try:
+        with tarfile.open(fileobj=proc.stdin, mode="w|") as tar:
+            tar.add(run_dir, arcname=run, filter=lambda ti: None if excluded_member(ti.name, run) else ti)
+    finally:
+        proc.stdin.close()
+    if proc.wait() != 0:
+        sys.exit(f"copying training/outputs/{run} to the VM failed")
+    if (run_dir / "bundle.json").is_file():
+        rsh(f"cd ~/{REMOTE_DIR} && python3 deploy/hyperstack/bundle.py training/outputs/{shlex.quote(run)} --verify")
+    print(f"  training/outputs/{run} is on the VM")
+
+
+def excluded_member(name: str, run: str) -> bool:
+    """bundle.py EXCLUDE for a tar member <run>/<path> (checkpoints and optimizer states never travel)."""
+    from bundle import excluded
+    rel = name[len(run) + 1:] if name.startswith(run + "/") else ""
+    return bool(rel) and excluded(rel) and not rel.endswith("bundle.json")
+
+
 def aws_cli() -> list[str]:
     if shutil.which("aws"):
         return ["aws"]
@@ -384,26 +507,41 @@ def delete(yes: bool = False) -> None:
 
 
 def pipeline(profile: str, args: list[str], run: str = "", keep_vm: bool = False, skip_download: bool = False,
-             replace: bool = False) -> int:
+             replace: bool = False, flavor: str = "", resume: bool = False) -> int:
     """create -> push -> setup -> train (wait) -> upload (train.sh, when the hand-over is set) -> download -> delete.
     The VM is deleted on every exit unless --keep-vm / KEEP_VM=1 - except when a finished run exists ONLY on the VM
-    (neither uploaded nor downloaded): deleting would destroy it, so the VM is kept and you are told."""
+    (neither uploaded nor downloaded): deleting would destroy it, so the VM is kept and you are told.
+    A run that fails half way is downloaded too (its finished stages); --resume continues it on a new VM: this
+    machine's training/outputs/<run> goes to the VM, the ladder starts at its first unfinished stage, and the
+    finished run replaces the local copy."""
     t0 = time.time()
     run = run or ""
+    if why := override_problem(profile, args):
+        print(f"PIPELINE NOT STARTED: {why}")
+        return 1
+    if resume:
+        run = local_run_name(profile, run)
+        if not (ROOT / "training" / "outputs" / run / "report.json").is_file():
+            print(f"PIPELINE NOT STARTED: nothing to resume in training/outputs/{run} (no report.json on this machine)")
+            return 1
+        replace = True                       # the resumed run replaces its partial copy here, as a whole
     # checked before a VM exists (it costs nothing yet): the laptop copy at the end must not land on another run
     if not skip_download and not replace and (why := local_clash(local_run_name(profile, run))):
-        print(f"PIPELINE NOT STARTED: {why}")
+        print(f"PIPELINE NOT STARTED: {why} To continue a failed run from its first unfinished stage, add --resume.")
         return 1
     stage, trained, safe, code = "create", False, False, 1
     try:
-        state = create(profile, run)
+        state = create(profile, run, flavor, keep=keep_vm or os.environ.get("KEEP_VM") == "1")
         stage = "push"
         push()
+        if resume:
+            stage = "push the run"
+            push_run(run)
         stage = "setup"
         setup(profile)
         stage = "train"
         handover_set = all(setting(k) for k in ("ARGUS_MODEL_BUCKET", "ARGUS_HANDOVER_KEY_ID", "ARGUS_HANDOVER_KEY_SECRET"))
-        code = train(profile, args, run=run, wait=True,
+        code = train(profile, args, run=run, wait=True, resume=resume,
                      max_hours=float(setting("HYPERSTACK_MAX_HOURS") or MAX_HOURS.get(profile, 30)))
         out_run = run or rsh(f"cd ~/{REMOTE_DIR} && bash -c 'source deploy/common.sh >/dev/null; "
                              f"run_for_profile {shlex.quote(profile)}'", capture=True).stdout.decode().strip()
@@ -416,6 +554,9 @@ def pipeline(profile: str, args: list[str], run: str = "", keep_vm: bool = False
         print(f"\nPIPELINE {'DONE' if code == 0 else 'FINISHED WITH ERRORS'} in {(time.time() - t0) / 3600:.1f} h: "
               f"run {out_run}" + (", uploaded to the AWS hand-over" if handover_set and code == 0 else "")
               + ("" if skip_download else f", laptop copy in training/outputs/{out_run}"))
+        if code != 0 and trained and not skip_download:
+            print(f"  its finished stages are kept: continue it on a new VM with\n    python deploy/hyperstack/hs.py "
+                  f"pipeline --profile {profile} --run-name {out_run} --resume   (UI: Train on Hyperstack, tick resume)")
         return code
     except (SystemExit, HyperstackError, KeyboardInterrupt) as e:
         print(f"\nPIPELINE FAILED at {stage}: {e}")
@@ -438,27 +579,34 @@ def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("pipeline")
-    s.add_argument("--profile", required=True, choices=PROFILES)
+    s.add_argument("--profile", required=True, type=profile_arg, help="prod, smoke or another profile")
     s.add_argument("--run-name", default="")
+    s.add_argument("--flavor", default="", type=lambda v: flavor_arg(v) if v else "",
+                   help="Hyperstack flavor (default HYPERSTACK_FLAVOR, else n3-A100x1), e.g. n3-A100x2")
+    s.add_argument("--resume", action="store_true",
+                   help="continue training/outputs/<run> of this machine from its first unfinished stage")
     s.add_argument("--keep-vm", action="store_true")
     s.add_argument("--no-download", action="store_true", help="the AWS hand-over only (no laptop copy)")
     s.add_argument("--replace", action="store_true", help="replace a local training/outputs/<run> of the same name")
     s.add_argument("args", nargs=argparse.REMAINDER)
     s = sub.add_parser("create")
-    s.add_argument("--profile", default="prod", choices=PROFILES)
+    s.add_argument("--profile", default="prod", type=profile_arg)
+    s.add_argument("--flavor", default="", type=lambda v: flavor_arg(v) if v else "")
     sub.add_parser("status")
     s = sub.add_parser("list")
     s.add_argument("--images", action="store_true")
+    s.add_argument("--flavors", action="store_true", help="the GPU machine sizes of HYPERSTACK_REGION")
     sub.add_parser("push")
     s = sub.add_parser("setup")
-    s.add_argument("--profile", required=True, choices=PROFILES)
+    s.add_argument("--profile", required=True, type=profile_arg)
     s = sub.add_parser("check")
     s.add_argument("--full", action="store_true")
     s = sub.add_parser("train")
-    s.add_argument("--profile", required=True, choices=PROFILES)
+    s.add_argument("--profile", required=True, type=profile_arg)
     s.add_argument("--run-name", default="")
     s.add_argument("--wait", action="store_true")
     s.add_argument("--no-upload", action="store_true")
+    s.add_argument("--resume", action="store_true", help="continue the VM's training/outputs/<run> (RESUME=1 train.sh)")
     s.add_argument("args", nargs=argparse.REMAINDER)
     sub.add_parser("logs")
     for name in ("upload", "download", "handover"):
@@ -480,13 +628,13 @@ def main(argv=None) -> None:
     extra = [x for x in getattr(a, "args", []) or [] if x != "--"]
     try:
         if a.cmd == "pipeline":
-            sys.exit(pipeline(a.profile, extra, a.run_name, a.keep_vm, a.no_download, a.replace))
+            sys.exit(pipeline(a.profile, extra, a.run_name, a.keep_vm, a.no_download, a.replace, a.flavor, a.resume))
         elif a.cmd == "create":
-            create(a.profile)
+            create(a.profile, flavor=a.flavor)
         elif a.cmd == "status":
             status()
         elif a.cmd == "list":
-            list_vms(a.images)
+            list_vms(a.images, a.flavors)
         elif a.cmd == "push":
             push()
         elif a.cmd == "setup":
@@ -494,7 +642,7 @@ def main(argv=None) -> None:
         elif a.cmd == "check":
             sys.exit(check(a.full))
         elif a.cmd == "train":
-            sys.exit(train(a.profile, extra, a.run_name, a.wait, upload=not a.no_upload))
+            sys.exit(train(a.profile, extra, a.run_name, a.wait, upload=not a.no_upload, resume=a.resume))
         elif a.cmd == "logs":
             subprocess.run(ssh_base(current()["ip"]) + [f"tail -n 80 -f ~/{REMOTE_DIR}/training/outputs/_logs/train.log"])
         elif a.cmd == "upload":

@@ -102,7 +102,9 @@
         {"name": "Serving pages", "summary": "Score, set rules, watch the stream.", "files": [
           ["frontend/src/features/scoring/ScoringPage.tsx", "Scoring playground, active model, audit lookup."],
           ["frontend/src/features/rules/RulesPage.tsx", "Thresholds, lists, change log."],
-          ["frontend/src/features/stream/StreamPage.tsx", "Live stream: Kinesis → API → decisions."],
+          ["frontend/src/features/stream/StreamPage.tsx", "Live stream: the animated pipeline, traffic and attacks, shadow run, live accuracy, feed (click a row to trace it)."],
+          ["frontend/src/features/stream/PipelineFlow.tsx", "The animated pipeline: each decided transaction moves through its Kinesis shard, the stream scorer, the API's steps (or fail-open), its decision, the decisions stream and the audit.", [["component", "export function PipelineFlow\\("]]],
+          ["frontend/src/features/stream/flow.ts", "The flow's geometry, unit-tested: a lane per shard, each transaction's route, records/s per shard.", [["layout", "export function layout\\("], ["route", "export function route\\("]]],
           ["frontend/src/features/stream/DriftPanel.tsx", "Daily drift (PSI)."],
           ["frontend/src/features/system/SystemPage.tsx", "GPU telemetry; start / stop serving."]
         ]},
@@ -164,6 +166,7 @@
           ["platform/app/core/access.py", "Sign-in middleware and the two-person approval queue (AWS console)."],
           ["platform/app/core/governance.py", "Two-person approval rules; production vs test serving mode."],
           ["platform/app/core/errors.py", "One error shape for the whole API."],
+          ["platform/app/core/deployment.py", "Profiles, settings, operations and the AWS deploy are local only: 409 on the AWS console.", [["guard", "def local_only\\("]]],
           ["platform/app/core/sse.py", "Server-sent events with heartbeats."],
           ["platform/app/*__init__.py", "Package markers; each feature's __init__.py exports its router."],
           ["platform/app/features/__init__.py", "ROUTERS: one line per feature.", [["ROUTERS", "ROUTERS = \\["]]]
@@ -226,6 +229,7 @@
           ["platform/tests/test_fs.py", "Files written into the repository stay owned by the host user."],
           ["platform/tests/test_governance.py", "Settings, Operations queue, profiles, AWS, approval in production."],
           ["platform/tests/test_gpu.py", "GPU telemetry degrades per metric."],
+          ["platform/tests/test_local_only.py", "Every local-only route answers 409 on AWS and changes nothing."],
           ["platform/tests/test_profiles_and_jobs.py", "Profiles and the job service."],
           ["platform/tests/test_stream.py", "The stream relay (and the run_status copy check)."],
           ["platform/tests/test_training_vm.py", "The console invokes the retrain Lambda, never Hyperstack itself."]
@@ -247,8 +251,9 @@
           ["deploy/hyperstack/hs.py", "Hyperstack command line; pipeline() is the whole run.", [
             ["main", "def main\\(argv=None\\)"], ["pipeline", "def pipeline\\(profile"], ["create", "def create\\(profile"], ["push", "def push\\(\\)"],
             ["setup", "def setup\\(profile"], ["train", "def train\\(profile"], ["follow (live log)", "def follow\\(max_hours"],
-            ["download", "def download\\(run"], ["delete", "def delete\\(yes"], ["files pushed", "PUSH = \\("], ["VM state file", "STATE = ROOT"]]],
-          ["deploy/hyperstack/hyperstack_api.py", "Hyperstack REST client (also packed into the retrain Lambda).", [["create_vm", "def create_vm\\(self"], ["allow_ssh", "def allow_ssh\\(self"]]],
+            ["download", "def download\\(run"], ["delete", "def delete\\(yes"], ["files pushed", "PUSH = \\("], ["VM state file", "STATE = ROOT"],
+            ["resume: push the run", "def push_run\\(run"], ["machine size", "def flavor_arg\\("]]],
+          ["deploy/hyperstack/hyperstack_api.py", "Hyperstack REST client (also packed into the retrain Lambda).", [["create_vm", "def create_vm\\(self"], ["allow_ssh", "def allow_ssh\\(self"], ["flavors", "def flavors\\(self"]]],
           ["deploy/hyperstack/bundle.py", "Code tarball; bundle.json build and verify."],
           ["deploy/hyperstack/pipeline.sh", "Bash wrapper: the whole run (PROFILE, KEEP_VM, RUN_NAME)."],
           ["deploy/hyperstack/vm.sh", "Bash wrapper: one step at a time."],
@@ -259,6 +264,7 @@
           ["deploy/hyperstack/train.sh", "One run in tmux, then upload or failure report.", [["the pipeline command", "CMD=\\(\\$DOCKER compose run"], ["tmux", "tmux new-session -d -s train"]]],
           ["deploy/hyperstack/check.sh", "Is the VM ready to train? What is it doing?"],
           ["deploy/hyperstack/upload.sh", "Bundle → S3 hand-over, bundle.json last.", [["bundle.json", "step \"bundle.json for \\$RUN\""]]],
+          ["deploy/hyperstack/upload_partial.sh", "A run that failed half way: its finished stages → handover/<run>/partial.tar, to resume on a new VM (never registered).", [["destination", "DEST=\"s3://\\$BUCKET/handover/\\$RUN/partial\\.tar\""]]],
           ["deploy/hyperstack/live_upload.sh", "During training: progress to S3 every 60 s."],
           ["deploy/hyperstack/report_failure.sh", "On failure: writes handover/<run>/FAILED."],
           ["deploy/hyperstack/handover_cli.sh", "Sourced: the AWS CLI with the upload-only key."]
@@ -332,13 +338,14 @@
       "summary": "The model ladder: data checks → features → fine-tuning → distillation → quantisation → acceptance → registry. Also argus_features, the feature library live scoring imports.",
       "runs": "A Hyperstack A100 VM (or your own GPU), inside the trainer container.",
       "entries": [
-        ["pipeline.py main(): the runner", "training/argus_ft/pipeline.py", "def main\\(\\)"],
+        ["pipeline.py main(): the runner", "training/argus_ft/pipeline.py", "def main\\(argv=None\\)"],
         ["stages/__init__.py: LADDER", "training/argus_ft/stages/__init__.py", "LADDER = \\{"],
         ["run_status.py: may this run go live?", "training/argus_ft/run_status.py", "def status\\(run_dir"]
       ],
       "groups": [
         {"name": "Pipeline runner", "summary": "Arguments, settings, one process per stage.", "files": [
-          ["training/argus_ft/pipeline.py", "Runs the stage ladder end to end, one process per stage.", [["parse_args", "def parse_args\\("], ["main", "def main\\(\\)"], ["run_stage (spawn)", "def run_stage\\("], ["dataset sync", "sync\\(cfg.data_dir\\)"]]],
+          ["training/argus_ft/schedule.py", "Which stages may run at once (one per GPU) and what a resumed run still has to do.", [["dependencies", "^DEPENDS"], ["run_ladder", "def run_ladder\\("], ["resume", "def resume_state\\("], ["GPU slots", "def gpu_slots\\("]]],
+          ["training/argus_ft/pipeline.py", "Runs the stage ladder end to end, one process per stage (several at once on several GPUs; --resume continues a failed run).", [["parse_args", "def parse_args\\("], ["main", "def main\\(argv=None\\)"], ["run_stage (spawn)", "def run_stage\\("], ["dataset sync", "sync\\(cfg.data_dir\\)"]]],
           ["training/argus_ft/config.py", "Loads a YAML profile: extends:, --set overrides, refuses removed settings.", [["load_config", "def load_config\\("]]],
           ["training/argus_ft/context.py", "Ctx: config, output paths, cached data and predictions, shared by every stage."],
           ["training/argus_ft/stages/__init__.py", "LADDER: stage name → run(ctx).", [["LADDER", "LADDER = \\{"]]],
@@ -411,6 +418,7 @@
           ["training/tests/test_dataset_presence.py", "A fresh machine downloads the dataset even with --no-sync."],
           ["training/tests/test_db.py", "Table joins: every column from exactly one table."],
           ["training/tests/test_governance_and_checkpoints.py", "Redaction, memorisation, checkpoints, answer key, bundle."],
+          ["training/tests/test_schedule_and_resume.py", "The ladder on 1 and 2 GPUs, failures, HYBRID skips, --resume."],
           ["training/tests/test_tiny_training.py", "A real tiny training loop on the CPU."],
           ["training/tests/test_training_logic.py", "Metrics, calibration, prompt formats, profiles, acceptance."]
         ]}
@@ -510,14 +518,16 @@
       "actors": [["you", "Laptop: hs.py"], ["hsapi", "Hyperstack API"], ["vm", "A100 VM"], ["supa", "Supabase"], ["s3", "S3 hand-over"], ["out", "training/outputs"]],
       "steps": [
         ["you", "you", "Start: refuse if a local run of that name exists", "pipeline() reads the run name from the profile and stops before any VM is created if training/outputs/<run> exists.", "deploy/hyperstack/hs.py", "def pipeline\\(profile"],
-        ["you", "hsapi", "Create the VM", "Environment, key pair (refuses one holding another key), the A100 VM, then SSH opened only from your IP.", "deploy/hyperstack/hs.py", "def create\\(profile"],
+        ["you", "hsapi", "Create the VM", "Environment, key pair (refuses one holding another key), the VM of the chosen size (--flavor; labelled run, profile, flavor, keep), then SSH opened only from your IP.", "deploy/hyperstack/hs.py", "def create\\(profile"],
         ["hsapi", "vm", "VM is ACTIVE", "The VM id is saved in training/outputs/_deploy/hyperstack_vm.json so status, logs and delete find it.", "deploy/hyperstack/hs.py", "STATE = ROOT"],
         ["you", "vm", "Push the code", "A tarball of docker-compose.yml, training/ and deploy/hyperstack, plus only the listed .env keys.", "deploy/hyperstack/hs.py", "PUSH = \\("],
+        ["you", "vm", "Resume: push the run", "With --resume, this machine's copy of the failed run goes to the VM (checked against bundle.json); the ladder continues from its first unfinished stage.", "deploy/hyperstack/hs.py", "def push_run\\(run"],
         ["you", "vm", "Set up the VM", "setup_vm.sh: Docker and NVIDIA checks, then builds the trainer image.", "deploy/hyperstack/setup_vm.sh", "compose build trainer"],
         ["vm", "supa", "Download data and models", "The dataset from Supabase, then every model the profile uses, so GPU time is not spent downloading.", "deploy/hyperstack/setup_vm.sh", "argus_ft.prefetch"],
         ["you", "vm", "Train in tmux", "train.sh runs python -m argus_ft.pipeline in the trainer container, inside tmux so a dropped SSH does not stop it.", "deploy/hyperstack/train.sh", "CMD=\\(\\$DOCKER compose run"],
         ["vm", "you", "Live log", "Your laptop tails train.log every 60 s until the finished line, with an hours guard.", "deploy/hyperstack/hs.py", "def follow\\(max_hours"],
         ["vm", "s3", "Upload the bundle", "Every file first, bundle.json last, with the upload-only key: AWS only ever sees a complete bundle.", "deploy/hyperstack/upload.sh", "step \"bundle.json for \\$RUN\""],
+        ["vm", "s3", "Or keep the finished stages", "A failed run is never registered: its finished stages go to handover/<run>/partial.tar (to resume), FAILED reports the exit code.", "deploy/hyperstack/upload_partial.sh", "DEST=\"s3://\\$BUCKET/handover/\\$RUN/partial\\.tar\""],
         ["vm", "out", "Laptop copy", "Streamed to a temporary folder, every file checked against bundle.json, then renamed into place.", "deploy/hyperstack/hs.py", "def download\\(run"],
         ["you", "hsapi", "Delete the VM", "Billing stops. Kept only with --keep-vm, or if the run could be neither uploaded nor downloaded.", "deploy/hyperstack/hs.py", "def delete\\(yes"]
       ]
@@ -529,6 +539,7 @@
         ["cli", "cfg", "Read the settings", "base.yaml ← the profile (extends:) ← --set key=value. Removed settings stop the run.", "training/argus_ft/config.py", "def load_config\\("],
         ["cli", "supa", "Download the dataset", "Skipped with --no-sync, except on a fresh machine with no data.", "training/argus_ft/pipeline.py", "sync\\(cfg.data_dir\\)"],
         ["cli", "stage", "Each stage in a fresh process", "run_stage() spawns a process per stage, so GPU memory is fully released between stages.", "training/argus_ft/pipeline.py", "def run_stage\\("],
+        ["cli", "stage", "Several GPUs: stages side by side", "Every ready stage starts on a free GPU (the scorer branch next to the explainer branch); one GPU keeps the listed order. --resume skips stages report.json records as finished.", "training/argus_ft/schedule.py", "def run_ladder\\("],
         ["stage", "out", "Data checks, features, redaction", "Leakage checks, point-in-time features by event replay (the same code live scoring uses), PII redaction.", "training/argus_ft/stages/features.py", "def run\\(ctx"],
         ["stage", "out", "XGBoost baseline", "The bar the LLM must beat.", "training/argus_ft/stages/xgboost_baseline.py", "def run\\(ctx"],
         ["stage", "out", "Pilot", "Candidate models × prompt formats; picks the teacher and the format.", "training/argus_ft/stages/pilot.py", "def run\\(ctx"],
@@ -557,15 +568,16 @@
     },
     {
       "id": "stream", "title": "The live stream", "trigger": ".\\argus.ps1 stream (local, Floci) · Fargate service on AWS",
-      "actors": [["kin", "Kinesis"], ["proc", "processor.py"], ["api", "Fraud Model API"], ["dec", "decisions stream"], ["sns", "SNS alerts"], ["cw", "CloudWatch"]],
+      "actors": [["kin", "Kinesis"], ["proc", "processor.py"], ["api", "Fraud Model API"], ["dec", "decisions stream"], ["sns", "SNS alerts"], ["cw", "CloudWatch"], ["ui", "Live stream page"]],
       "steps": [
         ["proc", "kin", "Start and resume", "Creates the streams locally, rebuilds the store, resumes from the last checkpoint.", "stream/argus_stream/processor.py", "def run\\(self\\) -> None"],
-        ["kin", "proc", "Read a batch", "GetRecords per shard.", "stream/argus_stream/bus.py", "class ShardReader"],
+        ["kin", "proc", "Read a batch", "GetRecords on every shard; new shards after a reshard are picked up within a minute.", "stream/argus_stream/bus.py", "class ShardReader"],
         ["proc", "api", "Score each payment", "HTTP POST /v1/fraud/score; the stream never imports scoring code.", "stream/argus_stream/processor.py", "def score_event\\("],
         ["api", "proc", "Fail-open if needed", "API down or late: ALLOW under ₹10,000, otherwise REVIEW.", "stream/argus_stream/processor.py", "def fail_open\\("],
         ["proc", "dec", "Publish decisions", "Then store and advance the checkpoint; if publishing fails the checkpoint does not move.", "stream/argus_stream/processor.py", "def handle\\(self, events"],
         ["proc", "sns", "Alert on BLOCK", "Every BLOCK to the SNS actions topic, at most one message per second.", "stream/argus_stream/processor.py", "def _notify\\(self"],
-        ["proc", "cw", "Metrics", "Counters, lag and API latency every 60 s; the AWS alarms watch these.", "stream/argus_stream/processor.py", "class Metrics"]
+        ["proc", "cw", "Metrics", "Counters, lag and API latency every 60 s; the AWS alarms watch these.", "stream/argus_stream/processor.py", "class Metrics"],
+        ["proc", "ui", "Draw it live", "Records, lag and position per shard and the decisions written; the page moves every decided transaction through its shard and the API's steps.", "stream/argus_stream/processor.py", "def _kinesis\\(self"]
       ]
     },
     {
@@ -580,6 +592,18 @@
         ["ops", "ops", "Only a candidate", "ops.py serve refuses test, unverified and rejected runs.", "deploy/ops.py", "def run_refusal\\("],
         ["ops", "gpu", "Put it live", "SSM active-run parameter, then the GPU host refreshes through SSM Run Command.", "deploy/ops.py", "def serve\\(c"],
         ["gpu", "gpu", "Refresh", "Syncs the run from S3 and starts scoring, Redis and vLLM. A timer runs this every 5 min.", "deploy/terraform/templates/gpu_refresh.sh.tftpl", "apply_run\\(\\) \\{"]
+      ]
+    },
+    {
+      "id": "awstrain", "title": "Training from the AWS console", "trigger": "AWS console: Launch → Train on Hyperstack (or the monthly schedule)",
+      "actors": [["page", "TrainingVm.tsx"], ["plat", "console platform"], ["lam", "retrain Lambda"], ["hsapi", "Hyperstack API"], ["vm", "training VM"], ["s3", "S3 models bucket"]],
+      "steps": [
+        ["page", "plat", "Choose and start", "Any deployed profile, the machine size, overrides, resume; Delete VM asks first.", "frontend/src/features/launch/TrainingVm.tsx", "export function TrainingVmPanel"],
+        ["plat", "s3", "Check the overrides", "Every key must be a setting of the profile, read from the deployed profiles (code/configs/), before anything bills.", "platform/app/features/training_vm/router.py", "def _check_overrides\\("],
+        ["plat", "lam", "Invoke start", "The console never holds the Hyperstack key.", "platform/app/features/training_vm/router.py", "async def start\\("],
+        ["lam", "hsapi", "Create the VM", "Profile, quoted overrides, a flavor from the Terraform allowlist, resume only with a kept partial.tar; presigned code, env and run in cloud-init.", "deploy/terraform/lambda/retrain.py", "def start\\(event"],
+        ["vm", "s3", "Train and hand over", "bundle.json on success (the registrar registers it); partial.tar and FAILED on failure.", "deploy/hyperstack/train.sh", "upload_partial.sh"],
+        ["lam", "hsapi", "Reap", "Every 30 min: finished, failed or overrun VMs; laptop VMs once their run is safe in S3 and the grace period passed (never a kept VM or an unsaved run).", "deploy/terraform/lambda/retrain.py", "def reap\\(_event"]
       ]
     },
     {

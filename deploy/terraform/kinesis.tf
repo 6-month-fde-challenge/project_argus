@@ -1,5 +1,9 @@
-# Amazon Kinesis Data Streams: the event bus. One shard each (1 MB/s or 1,000 records/s in: enough for test traffic;
-# production scales shards with the 2,800 TPS peak). KMS-encrypted with the AWS managed key; 24 h retention.
+# Amazon Kinesis Data Streams: the event bus. KMS-encrypted with the AWS managed key; 24 h retention.
+# Capacity (festive peak, Capacity Plan: 2,800 TPS): kinesis_mode = "PROVISIONED" with kinesis_shards shards (each
+# 1 MB/s or 1,000 records/s in; 1 shard is enough for test traffic), or "ON_DEMAND": AWS adds capacity by itself (from
+# 4 MB/s or 4,000 records/s in, doubling with the traffic) - set it before a festive season, switch back after (a mode
+# change is allowed twice a day). The stream scorer reads every shard and follows a reshard (stream/argus_stream/bus.py).
+# Writes beyond the capacity are throttled: the kinesis-throttled alarm says so.
 #   <name>-transactions  producer (simulated Payment API) -> stream scorer
 #   <name>-decisions     every scored payment with its decision, features, model and rules version, explanation,
 #                        latency: the hook for downstream systems; Firehose archives it to the audit bucket (NFR-11),
@@ -13,11 +17,11 @@ resource "aws_kinesis_stream" "this" {
   for_each         = local.streams
   name             = "${local.name}-${each.key}"
   retention_period = each.value
-  shard_count      = 1
+  shard_count      = var.kinesis_mode == "ON_DEMAND" ? null : var.kinesis_shards
   encryption_type  = "KMS"
   kms_key_id       = "alias/aws/kinesis"
   stream_mode_details {
-    stream_mode = "PROVISIONED"
+    stream_mode = var.kinesis_mode
   }
 }
 

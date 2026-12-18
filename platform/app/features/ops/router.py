@@ -14,10 +14,11 @@ from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 
 from ...core.container import Container, get_container
+from ...core.deployment import local_only
 from ...core.governance import Approval
 from .service import OpsService
 
-router = APIRouter(prefix="/ops", tags=["operations"])
+router = APIRouter(prefix="/ops", tags=["operations"], dependencies=[Depends(local_only)])  # refused on AWS
 
 
 class ActionRequest(BaseModel):

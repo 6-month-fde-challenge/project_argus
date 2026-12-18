@@ -141,7 +141,7 @@ def test_images_on_ecr_are_the_small_ones_and_every_build_context_exists():
     assert 'ecr_repos    = toset(["stream", "platform", "frontend", "mlflow"])' in ecs
 
 
-def test_command_line_parses_every_command(monkeypatch):
+def test_command_line_parses_every_command(monkeypatch, tmp_path):
     seen = {}
     for name in ("check", "status", "audit", "secrets", "serve", "register", "retrain", "user", "down", "images"):
         monkeypatch.setattr(ops, {"check": "check", "status": "status", "audit": "audit", "secrets": "secrets",
@@ -155,14 +155,23 @@ def test_command_line_parses_every_command(monkeypatch):
                  ["down", "--all", "-y"], ["images", "stream", "mlflow"]):
         ops.main(argv)
     assert seen["serve"][1] == "argus_prod_a100"
-    assert seen["retrain"][1:] == ("start", "smoke", "argus_s1", "")
+    assert seen["retrain"][1:] == ("start", "smoke", "argus_s1", "", "", [], False)        # no size, overrides, resume
+    seen.pop("retrain")
+    monkeypatch.setattr(ops, "ROOT", tmp_path)
+    (tmp_path / "training" / "configs").mkdir(parents=True)
+    for name in ("fast", "base", "prod_a100"):
+        (tmp_path / "training" / "configs" / f"{name}.yaml").write_text("extends: base.yaml\n", encoding="utf-8")
+    ops.main(["retrain", "start", "--profile", "fast", "--run", "argus_s2", "--flavor", "n3-A100x2", "--set", "a.b=1",
+              "--set", "c.d=2", "--resume"])
+    assert seen["retrain"][1:] == ("start", "fast", "argus_s2", "", "n3-A100x2", ["a.b=1", "c.d=2"], True)
     assert seen["user"][1:] == ("add", "a@b.c", ["mlops"])
     assert seen["down"][1:] == (True, True)
     assert seen["images"][1:] == ("t1", ("stream", "mlflow"))
     with pytest.raises(SystemExit):
         ops.main(["images", "scoring"])        # never pushed from a laptop
-    with pytest.raises(SystemExit):
-        ops.main(["retrain", "start", "--profile", "demo"])
+    for bad in ("demo", "base", "prod_a100", "../fast"):
+        with pytest.raises(SystemExit):
+            ops.main(["retrain", "start", "--profile", bad])
 
 
 def test_serve_refuses_a_bad_run_name_before_touching_aws(monkeypatch):
@@ -225,7 +234,12 @@ def test_the_code_tarball_lands_in_s3_and_the_code_parameter_points_at_it(floci,
     key = ops.upload_code(ctx, "t1")
     ssm = floci.client("ssm")
     floci.on_cleanup(lambda: ssm.delete_parameter(Name=f"/{ctx.name}/code"))
-    assert key == "code/argus-t1.tar.gz" and floci.keys(models, "code/") == [key]
+    configs = sorted(f"code/configs/{f.name}" for f in (ops.ROOT / "training" / "configs").glob("*.yaml"))
+    assert "code/configs/prod_a100.yaml" in configs and "code/configs/smoke.yaml" in configs
+    assert key == "code/argus-t1.tar.gz" and floci.keys(models, "code/") == sorted([key, *configs])
+    floci.put(models, "code/configs/removed.yaml", b"x")                   # a profile deleted from the repository
+    ops.upload_code(ctx, "t1")
+    assert "code/configs/removed.yaml" not in floci.keys(models, "code/")
     assert ssm.get_parameter(Name=f"/{ctx.name}/code")["Parameter"]["Value"] == key
     names = tarfile.open(fileobj=io.BytesIO(floci.body(models, key))).getnames()
     assert any(n.endswith("deploy/common.sh") for n in names)
@@ -357,6 +371,18 @@ def test_register_and_retrain_invoke_their_lambda_functions(floci, ctx, monkeypa
     assert '"vm_id": "42"' in capsys.readouterr().out
     with pytest.raises(SystemExit):                                         # {"ok": false} -> exit 1
         ops.retrain(ctx, "start", "prod", "argus_r2", "")
+
+
+def test_retrain_start_sends_the_consoles_options(monkeypatch, capsys):
+    """`ops.py retrain start` offers what the console's Launch page offers: machine size, overrides, resume."""
+    sent = []
+    monkeypatch.setattr(ops, "deployed_outputs", lambda c: {"retrain_function": "fn"})
+    monkeypatch.setattr(ops, "invoke", lambda fn, payload, check=True: sent.append(payload) or {"ok": True})
+    ops.retrain(None, "start", "smoke", "argus_r3", "", "n3-A100x2", ["pilot.max_steps=30"], True)
+    assert sent[-1]["flavor"] == "n3-A100x2" and sent[-1]["overrides"] == ["pilot.max_steps=30"]
+    assert sent[-1]["resume"] is True and sent[-1]["profile"] == "smoke"
+    ops.retrain(None, "start", "prod", "argus_r4", "")
+    assert not {"flavor", "overrides", "resume"} & set(sent[-1])           # the Lambda's defaults
 
 
 def test_hf_token_stays_available_but_no_shipped_profile_requires_it():

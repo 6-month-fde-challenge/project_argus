@@ -63,7 +63,7 @@ def aws(floci, monkeypatch):
     floci.on_cleanup(lambda: ssm.delete_parameter(Name=param))
     for k, v in {"MODEL_BUCKET": bucket, "TRAINING_SECRET": secret, "CODE_PARAM": param, "ALERTS_TOPIC": topic,
                  "MLFLOW_URL": "",
-                 "HYPERSTACK": json.dumps({"region": "CANADA-1", "flavor": "n3-A100x1", "image": "img",
+                 "HYPERSTACK": json.dumps({"region": "CANADA-1", "flavor": "n3-A100x1", "flavors": ["n3-A100x2"], "image": "img",
                                            "environment": "argus", "keypair": "argus-operator"})}.items():
         monkeypatch.setenv(k, v)
     monkeypatch.syspath_prepend(str(HYPERSTACK))
@@ -147,7 +147,7 @@ class FakeHyperstack:
         pass
 
     def create_vm(self, name, env, flavor, image, key, user_data=None, labels=None):
-        FakeHyperstack.created.append({"name": name, "user_data": user_data, "labels": labels})
+        FakeHyperstack.created.append({"name": name, "user_data": user_data, "labels": labels, "flavor": flavor})
         return {"id": 7, "status": "CREATING"}
 
     def delete_vm(self, vm_id):
@@ -291,6 +291,97 @@ def test_the_registrar_is_triggered_by_bundle_json_only_never_by_failed():
     tf = (DEPLOY / "terraform" / "lambda.tf").read_text(encoding="utf-8")
     block = tf[tf.index('resource "aws_s3_bucket_notification"'):]
     assert 'filter_prefix       = "handover/"' in block and 'filter_suffix       = "/bundle.json"' in block
+
+
+# ---- start options (items: overrides from the UI, machine size, resume a failed run), the same on every console
+def test_start_passes_overrides_quoted_and_the_chosen_flavor(retrain):
+    out = retrain.handler({**START, "overrides": ["train.lr=1e-4", " cpt.max_steps=5 ", "note=a b;rm -rf /"],
+                           "flavor": "n3-A100x2"}, None)
+    assert out["ok"] and out["flavor"] == "n3-A100x2", out
+    vm = FakeHyperstack.created[0]
+    line = next(x for x in vm["user_data"].splitlines() if "train.sh" in x and "RUN_NAME" in x)
+    assert line.endswith("train.sh --set=train.lr=1e-4 --set=cpt.max_steps=5 '--set=note=a b;rm -rf /'")
+    assert vm["flavor"] == "n3-A100x2" and "flavor=n3-A100x2" in vm["labels"]
+
+
+def test_start_uses_the_default_flavor_and_no_overrides(retrain):
+    assert retrain.handler(dict(START), None)["ok"]
+    vm = FakeHyperstack.created[0]
+    assert vm["flavor"] == "n3-A100x1" and "--set" not in vm["user_data"] and "RESUME" not in vm["user_data"]
+
+
+@pytest.mark.parametrize("change,error", [
+    ({"flavor": "n3-H100x8"}, "flavor"), ({"overrides": ["no-equals"]}, "overrides"),
+    ({"overrides": ["a=1\nb=2"]}, "overrides"), ({"overrides": "a=1"}, "overrides"),
+    ({"overrides": [f"k{i}=1" for i in range(41)]}, "overrides"), ({"profile": "base"}, "profile"),
+    ({"profile": "prod_a100"}, "profile"), ({"profile": "../x"}, "profile")])
+def test_start_refuses_bad_options_before_any_vm(retrain, change, error):
+    out = retrain.handler({**START, **change}, None)
+    assert not out["ok"] and error in out["error"] and not FakeHyperstack.created
+
+
+def test_a_custom_profile_must_be_in_the_deployed_code(retrain, aws):
+    out = retrain.handler({**START, "profile": "fast"}, None)
+    assert not out["ok"] and "not in the deployed code" in out["error"] and not FakeHyperstack.created
+    aws.put(aws.models, "code/configs/fast.yaml", b"inherits: base\n")
+    aws.put(aws.models, "code/configs/base.yaml", b"{}")
+    aws.put(aws.models, "code/configs/prod_a100.yaml", b"{}")
+    assert retrain.handler({**START, "profile": "fast"}, None)["ok"]
+    assert "PROFILE=fast" in FakeHyperstack.created[0]["user_data"]
+    FakeHyperstack.vms_now = []
+    st = retrain.handler({"action": "status"}, None)
+    assert st["profiles"] == ["prod", "smoke", "fast"]
+    assert st["flavors"] == ["n3-A100x1", "n3-A100x2"] and st["flavor"] == "n3-A100x1"
+
+
+def test_resume_needs_the_partial_run_and_unpacks_it_before_training(retrain, aws):
+    out = retrain.handler({**START, "resume": True}, None)
+    assert not out["ok"] and "nothing to resume" in out["error"] and not FakeHyperstack.created
+    aws.put(aws.models, "handover/argus_202612/partial.tar", b"tar")
+    assert retrain.handler({**START, "resume": True}, None)["ok"]
+    ud = FakeHyperstack.created[0]["user_data"]
+    assert "handover/argus_202612/partial.tar" in ud and "tar xf - -C training/outputs" in ud
+    assert ud.index("partial.tar") < ud.index("setup_vm.sh") and "FORCE=1 RESUME=1 bash deploy/hyperstack/train.sh" in ud
+    assert "resume=1" in FakeHyperstack.created[0]["labels"]
+    FakeHyperstack.vms_now = []
+    assert [r["run"] for r in retrain.handler({"action": "status"}, None)["resumable"]] == ["argus_202612"]
+
+
+def test_a_registered_run_is_never_resumed(retrain, aws):
+    aws.put(aws.models, "handover/argus_202612/partial.tar", b"tar")
+    aws.put(aws.models, "models/argus_202612/bundle.json", b"{}")
+    assert "already registered" in retrain.handler({**START, "resume": True}, None)["error"]
+
+
+# ---- VMs started from an operator's machine (argus-laptop-*): cleaned up once that machine evidently left them
+def _laptop(vm_id, run, created, labels=()):
+    return {"id": vm_id, "name": f"argus-laptop-{run.replace('_', '-')}", "status": "ACTIVE", "created_at": created,
+            "labels": [{"label": f"run={run}"}, *({"label": x} for x in labels)]}
+
+
+def test_the_reaper_deletes_a_laptop_vm_whose_run_landed_after_the_grace(retrain, aws, monkeypatch):
+    monkeypatch.setattr(retrain, "LAPTOP_GRACE_HOURS", 0)
+    FakeHyperstack.vms_now = [_laptop(11, "argus_l1", _ago(3)), _laptop(12, "argus_l2", _ago(3)),
+                              _laptop(13, "argus_l3", _ago(3), ["keep=1"])]
+    aws.put(aws.models, "handover/argus_l1/bundle.json", b"{}")
+    aws.put(aws.models, "handover/argus_l2/FAILED", b"run: argus_l2\nexit code: 2\n")
+    aws.put(aws.models, "handover/argus_l3/bundle.json", b"{}")
+    out = retrain.handler({"action": "reap"}, None)
+    assert sorted(d["name"] for d in out["deleted"]) == ["argus-laptop-argus-l1", "argus-laptop-argus-l2"]
+    assert "partial.tar" in next(d["why"] for d in out["deleted"] if d["name"].endswith("l2"))
+    assert [v["id"] for v in FakeHyperstack.vms_now] == [13]                    # kept on purpose (--keep-vm)
+
+
+def test_the_reaper_gives_the_laptop_time_and_never_deletes_an_unsaved_run(retrain, aws):
+    FakeHyperstack.vms_now = [_laptop(14, "argus_l4", _ago(3)), _laptop(15, "argus_l5", _ago(30.2)),
+                              _laptop(16, "argus_l6", (datetime.now(timezone.utc) + timedelta(minutes=5))
+                                      .strftime("%Y-%m-%dT%H:%M:%S"))]
+    aws.put(aws.models, "handover/argus_l4/bundle.json", b"{}")      # just landed: the laptop is downloading it
+    aws.put(aws.models, "handover/argus_l6/bundle.json", b"{}")      # older than the VM: an earlier run's
+    assert retrain.handler({"action": "reap"}, None)["deleted"] == []
+    assert sorted(v["id"] for v in FakeHyperstack.vms_now) == [14, 15, 16]
+    mail = aws.messages(aws.queue)[-1]                                # past the time limit, saved nowhere: e-mail
+    assert "still running" in mail["Subject"] and "argus-laptop-argus-l5" in mail["Subject"]
 
 
 def test_unknown_action(retrain):

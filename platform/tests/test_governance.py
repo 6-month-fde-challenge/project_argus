@@ -109,8 +109,21 @@ def test_settings_are_validated_before_anything_is_written(test_setup, tmp_path)
     assert put({"SUPABASE_URL": "https://a\nB=1"}).status_code == 400  # never breaks the .env format
     assert put({"TF_VAR_allowed_cidrs": "1.2.3.4"}).status_code == 400
     assert put({"SCORING_CONFIG": "configs/nope.yaml"}).status_code == 400
+    assert put({"HYPERSTACK_FLAVOR": "n3 A100x1"}).status_code == 400     # a machine name, nothing else
+    assert put({"HYPERSTACK_MAX_HOURS": "200"}).status_code == 400
+    assert put({"TF_VAR_kinesis_mode": "AUTO"}).status_code == 400
+    assert put({"TF_VAR_kinesis_shards": "0"}).status_code == 400
     env = (tmp_path / "repo" / ".env").read_text()
     assert "ARGUS_UI_PORT" not in env and "CUSTOM_KEY=kept" in env
+
+
+def test_the_training_machine_and_aws_capacity_are_settings(test_setup, tmp_path):
+    """Backlog: the GPU size for Hyperstack runs, and the festive-peak capacity of the AWS streams, from the UI."""
+    r = test_setup.put("/api/v1/settings", json={"changes": {"HYPERSTACK_FLAVOR": "n3-A100x2",
+                                                             "TF_VAR_kinesis_mode": "ON_DEMAND", "TF_VAR_kinesis_shards": "4"}})
+    assert r.status_code == 200, r.text
+    env = (tmp_path / "repo" / ".env").read_text()
+    assert "HYPERSTACK_FLAVOR=n3-A100x2" in env and "TF_VAR_kinesis_mode=ON_DEMAND" in env and "TF_VAR_kinesis_shards=4" in env
 
 
 def test_saving_writes_env_logs_the_change_and_hides_secrets(test_setup, tmp_path):
@@ -184,6 +197,34 @@ def test_hyperstack_training_runs_from_a_windows_agent_too(test_setup, tmp_path)
     r = test_setup.post("/api/v1/ops/actions", json={"action": "pipeline", "params": {"profile": "prod", "keep_vm": True}})
     assert r.status_code == 200
     assert r.json()["commands"]["windows"] == "python deploy/hyperstack/hs.py pipeline --profile prod --keep-vm"
+
+
+@needs_catalogue
+def test_a_hyperstack_run_refuses_an_unknown_setting_before_it_queues(test_setup):
+    """The trainer would ignore a mistyped key (--set adds it) while the VM bills: Operations checks every key
+    against the profile it trains, as the AWS console does (training-vm/start)."""
+    body = {"action": "pipeline", "params": {"profile": "smoke", "overrides": ["pilot.max_stepz=5"]}}
+    r = test_setup.post("/api/v1/ops/actions", json=body)
+    assert r.status_code == 400 and "pilot.max_stepz" in r.json()["message"]
+    body["params"]["overrides"] = [" pilot.max_steps=5 ", ""]
+    r = test_setup.post("/api/v1/ops/actions", json=body)
+    assert r.status_code == 200, r.text
+    assert r.json()["commands"]["linux"].endswith("--profile smoke -- --set=pilot.max_steps=5")
+
+
+@needs_catalogue
+def test_a_training_vm_nothing_drives_is_shown_with_its_state(test_setup, tmp_path):
+    """Backlog: a VM this machine started (hs.py state file) and no operation drives bills until deleted."""
+    import time
+    assert test_setup.get("/api/v1/ops/catalog").json()["hyperstack_vm"] is None
+    state = tmp_path / "repo" / "training" / "outputs" / "_deploy" / "hyperstack_vm.json"
+    state.parent.mkdir(parents=True)
+    state.write_text(json.dumps({"id": 9, "name": "argus-laptop-x", "flavor": "n3-A100x1", "run": "x",
+                                 "created": time.time() - 7200}))
+    vm = test_setup.get("/api/v1/ops/catalog").json()["hyperstack_vm"]
+    assert vm["name"] == "argus-laptop-x" and vm["driven"] is False and vm["hours_up"] == 2.0
+    test_setup.post("/api/v1/ops/actions", json={"action": "hs_status", "params": {}})
+    assert test_setup.get("/api/v1/ops/catalog").json()["hyperstack_vm"]["driven"] is True
 
 
 @needs_catalogue

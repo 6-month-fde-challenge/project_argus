@@ -3,7 +3,9 @@
 #                  the run in MLflow (REST, through the VPC), SNS. In the private subnets (reaches MLflow by Cloud Map name).
 #   retrain        start / status / stop / reap Hyperstack training VMs (Hyperstack API key from Secrets Manager).
 #                  The console invokes it; monthly + quarterly schedules (off by default: retrain_enabled); the reaper
-#                  schedule (every 30 min, always on: an orphaned VM costs ~$1.4/h) deletes finished or overrun VMs.
+#                  schedule (every 30 min, always on: an orphaned VM costs ~$1.4/h) deletes finished or overrun VMs,
+#                  and VMs started from an operator's machine (argus-laptop-*) once their run is safe in S3 and that
+#                  machine did not delete them within laptop_vm_grace_hours.
 #   weekly-report  MLOPS-03: weekly CloudWatch summary -> s3://<model bucket>/reports/weekly/ + e-mail.
 
 data "aws_iam_policy_document" "lambda_assume" {
@@ -60,9 +62,10 @@ locals {
     retrain = {
       zip = data.archive_file.retrain, handler = "retrain.handler", timeout = 120, memory = 256
       env = {
-        MODEL_BUCKET = aws_s3_bucket.this["models"].bucket, TRAINING_SECRET = aws_secretsmanager_secret.training.arn,
-        CODE_PARAM   = aws_ssm_parameter.serving_code.name, TRAINING_MAX_HOURS = tostring(var.training_max_hours),
-        ALERTS_TOPIC = aws_sns_topic.alerts.arn, HYPERSTACK = jsonencode(var.hyperstack)
+        MODEL_BUCKET       = aws_s3_bucket.this["models"].bucket, TRAINING_SECRET = aws_secretsmanager_secret.training.arn,
+        CODE_PARAM         = aws_ssm_parameter.serving_code.name, TRAINING_MAX_HOURS = tostring(var.training_max_hours),
+        ALERTS_TOPIC       = aws_sns_topic.alerts.arn, HYPERSTACK = jsonencode(var.hyperstack),
+        LAPTOP_GRACE_HOURS = tostring(var.laptop_vm_grace_hours)
       }
       policy = [
         { Effect = "Allow", Action = ["secretsmanager:GetSecretValue"], Resource = aws_secretsmanager_secret.training.arn },

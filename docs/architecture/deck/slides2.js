@@ -216,8 +216,8 @@ function stream(pres, d, n) {
   d.arrow(s, [[inj.r, inj.cy], [2.45, inj.cy]], { color: C.req });
   d.arrow(s, [[src.r, src.cy], [2.45, src.cy]], { color: C.stream });
   d.arrow(s, [[3.25, 2.55], [3.25, 2.95]], { color: C.ctl, width: 1 });
-  const kt = d.icon(s, "kinesis-data-streams", 2.98, 4.75, 0.55, "Kinesis transactions\n1 shard, 24 h, KMS", { fs: 8.5, lw: 1.5 });
-  const kd = d.icon(s, "kinesis-data-streams", 6.6, 4.75, 0.55, "Kinesis decisions\n1 shard, 24 h, KMS", { fs: 8.5, lw: 1.5 });
+  const kt = d.icon(s, "kinesis-data-streams", 2.98, 4.75, 0.55, "Kinesis transactions\n1+ shards or ON_DEMAND", { fs: 8.5, lw: 1.5 });
+  const kd = d.icon(s, "kinesis-data-streams", 6.6, 4.75, 0.55, "Kinesis decisions\n24 h, KMS", { fs: 8.5, lw: 1.5 });
   d.arrow(s, [[3.25, 3.75], [3.25, kt.y]], { color: C.stream, label: "PutRecords", lw: 0.75, dx: -0.45 });
   d.arrow(s, [[kt.r, kt.cy], [4.95, kt.cy], [4.95, 3.75]], { color: C.stream, label: "GetRecords", lw: 0.75, seg: 1, dx: -0.45, dy: 0.15 });
   d.arrow(s, [[5.85, 3.75], [5.85, kd.cy], [kd.x, kd.cy]], { color: C.stream, label: "every decision", lw: 0.95, seg: 0, dx: 0.5, dy: 0.25 });
@@ -233,41 +233,99 @@ function stream(pres, d, n) {
   d.arrow(s, [[6.0, 2.95], [6.0, 2.75], [6.7, 2.75], [6.7, 1.3], [cw.cx, 1.3], [cw.cx, cw.y]], { color: C.ops, label: "counts, latency", lw: 0.9, seg: 4, dx: 0.5 });
   d.arrow(s, [[sns.cx, 1.3], [sns.cx, sns.y]], { color: C.ops, label: "BLOCK", lw: 0.5, dx: 0.35 });
   facts(d, s, 9.45, 2.75, 3.5, 1.4, "Alarms on the stream", [
-    "kinesis-lag (iterator age > 60 s), scoring-unreachable (fail-open), scoring-auth, missed-fraud, block-rate anomaly.",
+    "kinesis-lag (iterator age > 60 s), kinesis-throttled (shards full), scoring-unreachable (fail-open), scoring-auth, missed-fraud, block-rate anomaly.",
   ], { fs: 9 });
   facts(d, s, 0.4, 6.1, 7.0, 0.85, "On the laptop", [
     "The same stream service on Kinesis in Floci (compose profile stream), scoring against the local API: .\\argus.ps1 stream.",
   ], { fs: 9 });
+  facts(d, s, 7.6, 6.1, 5.35, 0.85, "Festive peak (README 16b)", [
+    "kinesis_shards ≥ 3 (2,800 TPS) or kinesis_mode = ON_DEMAND; the reader follows a reshard within a minute.",
+  ], { fs: 9 });
   d.footer(s, n, "stream/argus_stream, deploy/terraform/kinesis.tf");
+}
+
+// ------------------------------------------------------------------ 7b. the Live stream page, animated
+function streamPage(pres, d, n) {
+  const s = pres.addSlide();
+  d.title(s, "The Live stream page: every transaction, animated", "Our pipeline as it runs: Kinesis shards, the stream scorer, the API's steps, the decision; the same on Floci and on AWS");
+  const ALLOW = "1E8449", REVIEW = "B7950B", BLOCK = "C0392B", GREY = "AAB7B8";
+  d.card(s, 0.4, 2.55, 1.35, 0.95, "Producer", "holdout, synthetic,\nattack waves", { color: C.stream, fill: "F4ECFF", fs: 9.5, dfs: 8 });
+  d.group(s, 2.05, 1.3, 3.35, 3.45, "Kinesis argus-transactions", { color: C.stream, icon: "kinesis-data-streams", fs: 9.5 });
+  const lanes = [["shard …0000", "310/s · lag 40 ms · seq …8412", false], ["shard …0001", "295/s · lag 35 ms · seq …9077", false],
+    ["shard …0002 (closed by a reshard)", "0/s · its children carry on", true]];
+  lanes.forEach(([t, dt, closed], i) => {
+    const y = 1.8 + i * 0.95;
+    s.addShape(d.S.ROUNDED_RECTANGLE, { x: 2.2, y, w: 3.05, h: 0.7, rectRadius: 0.06, fill: { color: closed ? C.white : "F4ECFF" },
+      line: { color: C.stream, width: 0.75, dashType: closed ? "dash" : "solid" } });
+    d.text(s, t, 2.3, y + 0.05, 2.9, 0.22, { fontSize: 8.5, bold: true });
+    d.text(s, dt, 2.3, y + 0.27, 2.9, 0.2, { fontSize: 7.5, color: C.muted });
+    if (!closed) [0, 1, 2].forEach((k) => s.addShape(d.S.OVAL, { x: 2.45 + k * 0.85 + i * 0.3, y: y + 0.5, w: 0.13, h: 0.13,
+      fill: { color: GREY }, line: { color: GREY } }));
+  });
+  d.arrow(s, [[1.75, 3.02], [2.05, 3.02]], { color: C.stream });
+  d.card(s, 5.7, 2.55, 1.35, 0.95, "Stream scorer", "reads every shard,\nscores in batches", { color: C.stream, fill: "F4ECFF", fs: 9.5, dfs: 8 });
+  d.arrow(s, [[5.4, 3.02], [5.7, 3.02]], { color: C.stream });
+  d.group(s, 7.35, 1.3, 2.3, 2.95, "Fraud Model API", { color: C.req, icon: "fastapi", fs: 9.5 });
+  [["hard rule", "blocked devices (FR-RE-02)"], ["Redis features", "the customer's history"], ["scorer", "LLM (vLLM) or XGBoost"]].forEach(([t, dt], i) =>
+    d.card(s, 7.5, 1.75 + i * 0.78, 2.0, 0.62, t, dt, { color: C.req, fill: "EAF2FB", fs: 9, dfs: 7.5 }));
+  d.arrow(s, [[7.05, 3.02], [7.35, 3.02]], { color: C.stream });
+  d.arrow(s, [[6.38, 3.5], [6.38, 4.55], [9.95, 4.55]], { color: C.ctl, dash: "dash", width: 1, label: "API down (breaker open): fail-open, ALLOW < ₹10,000, else REVIEW", lw: 3.6, seg: 1, dy: -0.14 });
+  const bins = [["ALLOW", ALLOW, "1,842"], ["REVIEW", REVIEW, "203"], ["BLOCK", BLOCK, "57"]];
+  bins.forEach(([t, col, cnt], i) => {
+    const y = 1.45 + i * 0.95;
+    d.card(s, 10.05, y, 1.25, 0.75, t, cnt, { color: col, fill: C.white, tcolor: col, fs: 10, dfs: 9, lw: 1.25 });
+    d.arrow(s, [[9.65, y + 0.37], [10.05, y + 0.37]], { color: col, width: 1 });
+    s.addShape(d.S.OVAL, { x: 9.72, y: y + 0.3, w: 0.14, h: 0.14, fill: { color: col }, line: { color: i === 2 ? C.white : col, width: 1.5 } });
+  });
+  const kd = d.icon(s, "kinesis-data-streams", 11.85, 1.55, 0.45, "decisions\nwritten / throttled", { fs: 8, lw: 1.3 });
+  const s3a = d.icon(s, "s3-bucket", 11.85, 3.15, 0.45, "S3 audit\n(Firehose)", { fs: 8, lw: 1.1 });
+  d.arrow(s, [[11.3, 1.8], [kd.x, kd.cy]], { color: C.stream, width: 1 });
+  d.arrow(s, [[kd.cx, 2.45], [kd.cx, s3a.y]], { color: C.stream, width: 1 });
+  d.text(s, "SNS: every BLOCK", 11.45, 4.2, 1.5, 0.25, { fontSize: 8, color: BLOCK, italic: true, align: "center" });
+  facts(d, s, 0.4, 5.0, 4.1, 1.95, "What moves", [
+    "One token per decided transaction, in its own shard's lane.",
+    "Grey until decided, then the decision's colour; a white ring marks a true fraud.",
+    "Click a token or a feed row: that transaction's trace (shard, sequence, steps, latency).",
+  ], { fs: 9 });
+  facts(d, s, 4.65, 5.0, 4.1, 1.95, "Where the numbers come from", [
+    "The stream's /live state: per shard records, lag and sequence from the reader; open and closed shards from DescribeStreamSummary.",
+    "Decisions written and throttled from the producer. Nothing is simulated in the browser.",
+  ], { fs: 9 });
+  facts(d, s, 8.9, 5.0, 4.05, 1.95, "Same everywhere", [
+    "Locally on Floci (.\\argus.ps1 stream) and on AWS (Fargate + Kinesis).",
+    "Motion stops when the system asks for reduced motion.",
+    "frontend/src/features/stream/PipelineFlow.tsx, flow.ts.",
+  ], { fs: 9 });
+  d.footer(s, n, "stream/argus_stream/processor.py (state.kinesis), frontend/src/features/stream");
 }
 
 // ------------------------------------------------------------------ 8. training on Hyperstack
 function training(pres, d, n) {
   const s = pres.addSlide();
-  d.title(s, "Training on Hyperstack: two ways to start", "One A100 VM per run, created for it and deleted after; the same scripts run on the VM either way");
+  d.title(s, "Training on Hyperstack: two ways to start", "One VM per run (1, 2 or 4 A100s), created for it and deleted after; the same scripts run on the VM either way");
   // lane A
   d.group(s, 0.4, 1.2, 12.55, 2.45, "A. From the operator's machine: hs.py pipeline (local UI: Operations → Train on Hyperstack)", { color: C.local, icon: "laptop", fs: 10 });
-  const a = [["Create", "Hyperstack API: VM\nargus-laptop-<run>, key pair,\nSSH 22 from your /32 only"], ["Push", "code as a tar over SSH;\nSupabase/HF keys via\nstdin into .env (600)"],
+  const a = [["Create", "VM argus-laptop-<run>\n(--flavor: 1, 2 or 4 A100s),\nSSH 22 from your /32 only"], ["Push", "code as a tar over SSH;\nSupabase/HF keys via\nstdin into .env (600)"],
     ["Set up", "setup_vm.sh: Docker,\nNVIDIA toolkit, image,\ndata, model download"], ["Train", "train.sh in tmux: the\n17-stage ladder; the log\nfollowed every minute"],
-    ["Download", "tar over SSH, checked\nagainst bundle.json;\nnever over another run"], ["Delete", "the VM, on every exit\n(kept with --keep-vm, or\nif the run is only there)"]];
+    ["Download", "tar over SSH, checked\nagainst bundle.json; a failed\nrun too (--resume later)"], ["Delete", "the VM, on every exit\n(kept with --keep-vm, or\nif the run is only there)"]];
   a.forEach(([t, dt], i) => {
     const x = 0.65 + i * 2.05;
     d.card(s, x, 1.7, 1.8, 1.05, t, dt, { color: C.local, fill: C.localFill, fs: 10, dfs: 8 });
     if (i < a.length - 1) d.arrow(s, [[x + 1.8, 2.22], [x + 2.05, 2.22]], { color: C.train });
   });
-  d.text(s, "This machine must stay on and awake: it follows the run and deletes the VM. Logs: hs.py logs (live), hs.py ssh, hs.py check.",
+  d.text(s, "This machine should stay awake: it follows the run and deletes the VM. If it sleeps, check warns and the AWS reaper deletes the VM once the run is in S3 (never --keep-vm).",
     0.65, 2.95, 12.2, 0.3, { fontSize: 9, color: C.muted, italic: true });
   // lane B
   d.group(s, 0.4, 3.8, 12.55, 2.45, "B. From AWS: the console's Launch page (Train on Hyperstack), or the monthly / quarterly schedule", { color: "ED7100", icon: "aws-cloud-plain", fs: 10 });
-  const b = [["Start", "retrain Lambda: run name,\none VM at a time;\nwrites retrain/<run>/env"], ["Create", "Hyperstack API: VM\nargus-train-<run> with\ncloud-init (no SSH)"],
+  const b = [["Start", "retrain Lambda: profile,\nsize, overrides, resume;\none VM at a time"], ["Create", "Hyperstack API: VM\nargus-train-<run> with\ncloud-init (no SSH)"],
     ["Boot", "presigned S3 URLs (6 h):\ncode tarball and .env;\nsetup_vm.sh"], ["Train", "train.sh: the ladder;\nprogress to S3 live/\nevery minute"],
-    ["Upload", "upload-only key:\nhandover/<run>/,\nbundle.json last"], ["Reaper", "every 30 min: deletes the\nVM when done, FAILED,\nin ERROR or > 30 h"]];
+    ["Upload", "upload-only key: bundle,\nbundle.json last; failed:\npartial.tar to resume"], ["Reaper", "every 30 min: done, FAILED,\nERROR or > 30 h; laptop VMs\nonce their run is in S3"]];
   b.forEach(([t, dt], i) => {
     const x = 0.65 + i * 2.05;
     d.card(s, x, 4.3, 1.8, 1.05, t, dt, { color: "ED7100", fill: "FEF5E7", fs: 10, dfs: 8 });
     if (i < b.length - 1) d.arrow(s, [[x + 1.8, 4.82], [x + 2.05, 4.82]], { color: C.train });
   });
-  d.text(s, "Nothing on the laptop: the console only starts it. Watch it live in the console (Runs); a failure arrives by e-mail with the last 100 log lines.",
+  d.text(s, "Nothing on the laptop: the console starts it (or ops.py retrain start). Watch it live (Runs); a failure e-mails the last 100 log lines; Resume continues it.",
     0.65, 5.55, 12.2, 0.3, { fontSize: 9, color: C.muted, italic: true });
   // the VM's sources
   [["supabase", "Supabase: the dataset\n(storage bucket, tables)"], ["hugging-face", "Hugging Face: Qwen2.5,\nMistral (ungated)"],
@@ -276,4 +334,4 @@ function training(pres, d, n) {
   d.footer(s, n, "deploy/hyperstack/hs.py, deploy/terraform/lambda/retrain.py");
 }
 
-module.exports = { scenarios, network, request, gpuhost, stream, training, facts };
+module.exports = { scenarios, network, request, gpuhost, stream, streamPage, training, facts };

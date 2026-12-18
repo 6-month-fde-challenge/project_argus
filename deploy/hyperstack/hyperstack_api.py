@@ -114,6 +114,20 @@ class Hyperstack:
         self.call("POST", "/core/keypairs", {"name": name, "environment_name": environment,
                                              "public_key": public_key.strip()})
 
+    def flavors(self, region: str) -> list[dict]:
+        """The GPU machine sizes of a region (GET /core/flavors: data[] = {gpu, region_name, flavors[]}) ->
+        [{name, gpu, gpu_count, cpu, ram, stock_available}], GPU flavors only, by GPU model and count."""
+        body = self.call("GET", f"/core/flavors?region={region}")
+        out = []
+        for group in body.get("data") or []:
+            for f in group.get("flavors") or []:
+                if not f.get("gpu_count"):
+                    continue
+                if f.get("region_name") and f["region_name"] != region:
+                    continue
+                out.append({k: f.get(k) for k in ("name", "gpu", "gpu_count", "cpu", "ram", "stock_available")})
+        return sorted(out, key=lambda f: (str(f["gpu"]), f["gpu_count"] or 0, str(f["name"])))
+
     def image_names(self, region: str) -> list[str]:
         """Every image name offered in a region (the response nests images per region)."""
         body = self.call("GET", f"/core/images?region={region}")
