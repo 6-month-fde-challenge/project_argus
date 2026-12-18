@@ -18,7 +18,7 @@
     .\argus.ps1 hyperstack <command>   train on Hyperstack (API-created VM): pipeline | create | status | push | setup |
                                        check | train | logs | upload | download | handover | ssh | delete
     .\argus.ps1 aws <command>          AWS: check | up | deploy | serve <run> | retrain | user | status | down | audit ...
-    .\argus.ps1 aws-local [up|verify|down]  rehearse the AWS stack on Floci on this PC (no account; deploy/README.md)
+    .\argus.ps1 aws-local [up [--keep]|verify|destroy|down]  rehearse the AWS stack on Floci, then destroy it (deploy/README.md)
     .\argus.ps1 logs [service]         follow logs (platform, frontend, mlflow, scoring, explainer, stream, or a job id)
     .\argus.ps1 status                 containers, images and the latest platform jobs
     .\argus.ps1 test                   every suite in containers, AWS on a throwaway Floci; leaves nothing behind
