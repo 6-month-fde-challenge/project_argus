@@ -502,3 +502,107 @@ def test_the_rehearsal_creates_the_compose_network_as_compose_would_and_removes_
     state.update(attached=False, label=False)
     rehearse.down()                                                   # compose's own network: not ours
     assert not state["removed"]
+
+
+def _flow(monkeypatch, verify_code=0, destroy_code=0):
+    steps = []
+    for name in ("preflight", "start_emulator", "apply_stack"):
+        monkeypatch.setattr(rehearse, name, lambda n=name: steps.append(n))
+    monkeypatch.setattr(rehearse, "run_stream", lambda: steps.append("run_stream") or {})
+    monkeypatch.setattr(rehearse, "traffic", lambda *a: steps.append("traffic"))
+    monkeypatch.setattr(rehearse, "verify", lambda: steps.append("verify") or verify_code)
+    monkeypatch.setattr(rehearse, "destroy", lambda: steps.append("destroy") or destroy_code)
+    return steps
+
+
+def test_a_rehearsal_ends_with_terraform_destroy_and_fails_when_the_destroy_leaves_something(monkeypatch):
+    """terraform destroy was never exercised: `down` only threw the emulator and its state away."""
+    steps = _flow(monkeypatch)
+    with pytest.raises(SystemExit) as e:
+        rehearse.main(["up"])
+    assert steps[-2:] == ["verify", "destroy"] and e.value.code == 0
+    for verify_code, destroy_code in ((0, 1), (1, 0)):
+        _flow(monkeypatch, verify_code, destroy_code)
+        with pytest.raises(SystemExit) as e:
+            rehearse.main(["up"])
+        assert e.value.code == 1
+    steps = _flow(monkeypatch)
+    with pytest.raises(SystemExit):
+        rehearse.main(["up", "--keep"])                                  # kept for inspection: no destroy
+    assert "destroy" not in steps
+
+
+def test_destroy_runs_as_ops_down_does_and_stops_when_the_audit_bucket_cannot_be_emptied(monkeypatch):
+    calls = []
+    monkeypatch.setattr(rehearse, "docker", lambda *a, **k: calls.append(("docker", *a)) or "")
+    monkeypatch.setattr(rehearse, "terraform", lambda *a, **k: calls.append(("terraform", *a)) or "")
+    codes = {"predestroy": 0, "gone": 0}
+
+    class Done:
+        def __init__(self, cmd):
+            calls.append(("inside", cmd[-1]))
+            self.returncode = codes[cmd[-1]]
+    monkeypatch.setattr(rehearse.subprocess, "run", lambda cmd, **k: Done(cmd))
+    assert rehearse.destroy() == 0
+    order = [c[0] if c[0] != "inside" else c[1] for c in calls if c[0] in ("inside", "terraform")]
+    assert order == ["predestroy", "terraform", "gone"]
+    tf = next(c for c in calls if c[0] == "terraform")
+    assert tf[1:4] == ("destroy", "-auto-approve", "-input=false") and "environment=local" in tf
+
+    calls.clear()
+    codes["predestroy"] = 1
+    assert rehearse.destroy() == 1 and not any(c[0] == "terraform" for c in calls)
+    codes.update(predestroy=0, gone=1)
+    assert rehearse.destroy() == 1
+
+
+def test_predestroy_empties_the_locked_audit_bucket_as_ops_down_does():
+    src = (DEPLOY / "local" / "inside.py").read_text(encoding="utf-8")
+    ops = (DEPLOY / "ops.py").read_text(encoding="utf-8")
+    assert "--bypass-governance-retention" in ops and "BypassGovernanceRetention=True" in src
+    assert "DeleteMarkers" in src and "DeleteMarkers" in ops
+
+
+def test_the_ui_offers_every_rehearsal_command():
+    import json
+    action = json.loads((DEPLOY / "ops_actions.json").read_text(encoding="utf-8"))["actions"]["aws_local"]
+    src = (DEPLOY / "local" / "rehearse.py").read_text(encoding="utf-8")
+    choices = re.search(r'choices=\[([^\]]+)\]', src).group(1)
+    assert action["params"]["command"]["options"] == [c.strip(' "') for c in choices.split(",")]
+
+
+def test_destroy_leaves_no_log_group_terraform_does_not_own():
+    """The destroy check excuses Floci's RDS ".../error" log group because AWS creates none: the database exports no
+    logs. Exporting them would make AWS create log groups outside Terraform's state, left billing after `down`."""
+    tf = "\n".join(p.read_text(encoding="utf-8") for p in (DEPLOY / "terraform").glob("*.tf"))
+    assert "enabled_cloudwatch_logs_exports" not in tf
+    src = (DEPLOY / "local" / "inside.py").read_text(encoding="utf-8")
+    quirk = src[src.index("EMULATOR_LEFTOVERS"):].split("\n", 1)[0]
+    ns: dict = {}
+    exec(f"PREFIX = 'argus-local'\n{quirk}", ns)
+    excused = ns["EMULATOR_LEFTOVERS"][0]
+    assert excused("/aws/rds/instance/argus-local-mlflow/error")
+    assert not excused("/aws/rds/instance/argus-local-mlflow/postgresql")       # a real export: never excused
+    assert not excused("/ecs/argus-local/stream") and not excused("/aws/rds/instance/other-db/error")
+
+
+def test_the_api_check_counts_answers_over_the_run_not_the_last_call():
+    """The check failed with 206 decisions scored because the last call (in the attack wave's burst) timed out."""
+    tree = ast.parse((DEPLOY / "local" / "inside.py").read_text(encoding="utf-8"))
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "api_reached")
+    ns: dict = {}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), "inside.py", "exec"), ns)
+    ok, detail = ns["api_reached"]({"scored": 206, "errors": 8, "status": "error (ReadTimeout)", "active_run": "smoke"}, "u")
+    assert ok and "206 scored" in detail and "ReadTimeout" in detail
+    assert ns["api_reached"]({"scored": 0, "errors": 5, "status": "error (ConnectError)"}, "u")[0] is False
+    assert ns["api_reached"]({}, "u")[0] is None
+
+
+def test_the_rehearsal_gives_the_stream_task_the_local_apis_budget_and_aws_keeps_300_ms():
+    """With production's 300 ms against a laptop GPU, one slow call opened the breaker and a run scored 1 of 189
+    payments with the model (the rest failed open), so the rehearsal barely exercised the API path."""
+    smoke = (ROOT / "training" / "configs" / "smoke.yaml").read_text(encoding="utf-8")
+    max_deadline_s = int(re.search(r"max_deadline_ms:\s*(\d+)", smoke).group(1)) / 1000
+    assert float(rehearse.TF_VARS["scoring_timeout_s"]) > max_deadline_s
+    variables = (DEPLOY / "terraform" / "variables.tf").read_text(encoding="utf-8")
+    assert re.search(r'variable "scoring_timeout_s" \{[^}]*default\s*=\s*0\.3', variables, re.S)

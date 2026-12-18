@@ -229,13 +229,20 @@ About 10 minutes. It creates every resource of the AWS stack on the emulator, th
 definition with real traffic against your served API. It ends with a table of checks and
 `21 of 21 checks passed` / `Rehearsal PASSED`. The checks include: all resources created, a second plan changes
 nothing, Kinesis, Firehose, secrets, the Fraud Model API reached, decisions published, the BLOCK alert on SNS, CloudWatch
-metrics and alarms, the schedules and a Lambda run. What an emulator cannot show (IAM enforcement, the load balancer,
+metrics and alarms, the schedules and a Lambda run.
+
+It then **destroys** the stack the way `python deploy/ops.py down` destroys the real one: it empties the Object Lock
+audit bucket with the GOVERNANCE bypass (one archived decision is written first), runs `terraform destroy`, and checks
+that the state is empty and no service lists anything of the stack. You should see
+`Destroy complete! Resources: 190 destroyed.`, then `20 of 20 checks passed` and `Rehearsal PASSED`. To keep the
+stack for inspection instead, use `.\argus.ps1 aws-local up --keep`, and later `.\argus.ps1 aws-local destroy`.
+What an emulator cannot show (IAM enforcement, the load balancer,
 Cognito, the GPU host, quotas) is listed in [deploy/README.md, sections 8 and 9](deploy/README.md#8-rehearse-the-aws-stack-locally-no-account).
 
-Some payments in the attack wave are approved by the fail-open rule on a small laptop GPU: the burst exceeds the
-stream's 300 ms budget. That is the CRD rule (FR-API-01) working, not a failure.
+The stream task gets the local API's time budget (the test profile allows a laptop GPU up to 6 s; on AWS the task
+keeps production's 300 ms). The "Fraud Model API reached" line shows how many payments the model scored.
 
-Remove it, with every container, volume and network it started:
+Then remove the emulator, with every container, volume and network it started:
 
 ```powershell
 .\argus.ps1 aws-local down

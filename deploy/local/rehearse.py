@@ -1,10 +1,12 @@
 """Rehearse the AWS deployment on this machine, without an AWS account (guide: deploy/README.md, section 8).
 
 USAGE
-    python deploy/local/rehearse.py up       # build the rehearsal and run every check (about 5 minutes)
-    python deploy/local/rehearse.py verify   # run the checks again; the rehearsal keeps running until `down`
-    python deploy/local/rehearse.py down     # remove everything the rehearsal created
-    Same as: .\\argus.ps1 aws-local up|verify|down, or the UI: Operations -> Rehearse the AWS stack locally.
+    python deploy/local/rehearse.py up       # apply, run every check, then terraform destroy (about 10 minutes)
+    python deploy/local/rehearse.py up --keep  # the same without the destroy: the stack stays for inspection
+    python deploy/local/rehearse.py verify   # run the checks again (after `up --keep`)
+    python deploy/local/rehearse.py destroy  # terraform destroy, then check that nothing of the stack is left
+    python deploy/local/rehearse.py down     # remove everything the rehearsal created (the emulator, its containers)
+    Same as: .\\argus.ps1 aws-local up|verify|destroy|down, or the UI: Operations -> Rehearse the AWS stack locally.
     On Linux (the GPU VM): python3 instead of python.
 
 BEFORE `up`
@@ -20,7 +22,11 @@ WHAT `up` DOES
     3. Runs the stream image (argus-stream:latest, the same Dockerfile as the ECR image) with the environment of the
        ECS task definition Terraform created and the secrets resolved from SSM, as ECS would inject them.
     4. Sends traffic: holdout replay from S3, synthetic payments, an attack wave, one payment from a blocklisted device.
-    5. Prints PASS / FAIL per check and exits 1 on any FAIL.
+    5. Prints PASS / FAIL per check.
+    6. Destroys the stack as `ops.py down` does: the stream task stops, the Object Lock audit bucket is emptied with
+       the GOVERNANCE bypass (one decision is archived first: Firehose does not deliver on the emulator), then
+       `terraform destroy`. Then the state must be empty and no service may list anything named argus-local.
+       Exits 1 when a check or the destroy fails.
 
     Every resource of the stack is applied (nothing skipped), a second `terraform plan` must change nothing, the
     alarms, dashboard, schedules and the S3 -> registrar trigger must exist, and the weekly-report Lambda is invoked.
@@ -39,6 +45,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -78,8 +85,14 @@ EMULATOR_QUIRKS = (
     ("aws_cloudwatch_metric_alarm", "threshold_metric_id", lambda got, want: got in (None, "")),
 )
 # the stack with the local Fraud Model API (compose service `scoring`) instead of the GPU host, no login
+# the local API serves the test profile, whose deadline fits a laptop GPU (configs/smoke.yaml api.max_deadline_ms), not
+# production's 300 ms: the task gets that budget, so it is scored by the model instead of failing open after the first
+# slow call (on AWS the default, 0.3 s, stays)
+LOCAL_API_DEADLINE_MS = int(re.search(r"max_deadline_ms:\s*(\d+)", (ROOT / "training" / "configs" / "smoke.yaml")
+                                      .read_text(encoding="utf-8")).group(1))
 TF_VARS = {"environment": "local", "allowed_cidrs": '["127.0.0.1/32"]', "image_tag": "local", "gpu_host_enabled": "false",
-           "scoring_url_override": "http://scoring:8080", "enable_login": "false"}
+           "scoring_url_override": "http://scoring:8080", "enable_login": "false",
+           "scoring_timeout_s": str(LOCAL_API_DEADLINE_MS / 1000 + 1)}
 # the emulator: our region, its own host name in the URLs it returns (queue URLs), containers it starts on our network
 # and names for the containers it starts, so `down` removes exactly the rehearsal's (and Lambda containers are thrown
 # away after each call)
@@ -201,6 +214,10 @@ def start_emulator() -> None:
     wait_http(f"http://127.0.0.1:{EMULATOR_PORT}/_localstack/health", 60, "the emulator")
 
 
+def tf_var_args() -> list[str]:
+    return [x for k, v in TF_VARS.items() for x in ("-var", f"{k}={v}")]
+
+
 def apply_stack() -> None:
     log("Terraform: a copy of deploy/terraform, applied to the emulator")
     docker("volume", "create", VOLUME, capture=True, quiet=True)
@@ -211,7 +228,7 @@ def apply_stack() -> None:
            "cp -r /src/terraform/templates /src/terraform/lambda /work/stack/ && "
            "cp /src/hyperstack/hyperstack_api.py /work/hyperstack/ && cp /src/local/floci_override.tf /work/stack/")
     terraform("init", "-input=false", "-no-color")
-    var_args = [x for k, v in TF_VARS.items() for x in ("-var", f"{k}={v}")]
+    var_args = tf_var_args()
     terraform("plan", "-input=false", "-no-color", "-out=/work/plan.out", *var_args)
     plan = json.loads(terraform("show", "-json", "/work/plan.out", capture=True))
     print(f"{sum(c['mode'] == 'managed' for c in plan['resource_changes'])} resources planned: all applied")
@@ -267,11 +284,31 @@ def traffic(env: dict, seconds: int) -> None:
 
 def verify() -> int:
     log("Checks")
-    return subprocess.run(["docker", "run", "--rm", "--network", NETWORK, "-v", f"{VOLUME}:/work:ro", "-v",
-                           f"{ROOT / 'deploy' / 'local' / 'inside.py'}:/inside.py:ro",
-                           *[x for k, v in {**EMULATOR_ENV, "AWS_REGION": "ap-south-1",
-                                            "REHEARSAL_STREAM_URL": f"http://{STREAM}:8003"}.items() for x in ("-e", f"{k}={v}")],
-                           "--entrypoint", "python", STREAM_IMAGE, "/inside.py", "verify"]).returncode
+    return subprocess.run(inside_cmd("verify")).returncode
+
+
+def destroy() -> int:
+    """`terraform destroy` on the emulator, the way `ops.py down` destroys the real stack: the stream task stops (on
+    AWS the ECS service goes with the stack), the Object Lock audit bucket is emptied, Terraform destroys everything in
+    its state, then nothing of the stack may be left. -> 0 when everything is gone."""
+    from dockerclean import remove_containers
+    log("Destroy: as `ops.py down` does it (empty the audit bucket, then terraform destroy)")
+    remove_containers([STREAM], lambda *a: docker(*a, check=False, capture=True, quiet=True))
+    if subprocess.run(inside_cmd("predestroy")).returncode != 0:
+        print("the audit bucket could not be emptied: terraform destroy would fail on it")
+        return 1
+    terraform("destroy", "-auto-approve", "-input=false", "-no-color", *tf_var_args())
+    log("Destroy checks")
+    return subprocess.run(inside_cmd("gone")).returncode
+
+
+def inside_cmd(*args: str) -> list[str]:
+    """`docker run` of inside.py on the emulator's network with Terraform's state (read-only), for its exit code."""
+    return ["docker", "run", "--rm", "--network", NETWORK, "-v", f"{VOLUME}:/work:ro", "-v",
+            f"{ROOT / 'deploy' / 'local' / 'inside.py'}:/inside.py:ro",
+            *[x for k, v in {**EMULATOR_ENV, "AWS_REGION": "ap-south-1", "REHEARSAL_PREFIX": STACK_PREFIX,
+                             "REHEARSAL_STREAM_URL": f"http://{STREAM}:8003"}.items() for x in ("-e", f"{k}={v}")],
+            "--entrypoint", "python", STREAM_IMAGE, "/inside.py", *args]
 
 
 def down() -> None:
@@ -299,27 +336,38 @@ def down() -> None:
 
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", nargs="?", default="up", choices=["up", "verify", "down"])
+    ap.add_argument("command", nargs="?", default="up", choices=["up", "verify", "destroy", "down"])
     ap.add_argument("--traffic-seconds", type=int, default=75, help="CloudWatch metrics flush every 60 s")
+    ap.add_argument("--keep", action="store_true", help="up: keep the stack for inspection (no terraform destroy)")
     a = ap.parse_args(argv)
     if a.command == "down":
         down()
         return
     if a.command == "verify":
         sys.exit(verify())
+    if a.command == "destroy":
+        sys.exit(destroy())
     preflight()
     start_emulator()
     apply_stack()
     env = run_stream()
     traffic(env, a.traffic_seconds)
     code = verify()
-    print(f"\nRehearsal {'PASSED' if code == 0 else 'FAILED (see deploy/README.md, section 10)'}.\n"
-          f"Still running, for inspection:\n"
-          f"  stream task API   http://127.0.0.1:{STREAM_PORT}/live/docs\n"
-          f"  AWS emulator      http://127.0.0.1:{EMULATOR_PORT}/_localstack/health\n"
-          f"  checks again      python deploy/local/rehearse.py verify\n"
-          f"  remove it         python deploy/local/rehearse.py down")
-    sys.exit(code)
+    if a.keep:
+        print(f"\nRehearsal {'PASSED' if code == 0 else 'FAILED (see deploy/README.md, section 10)'} (destroy not run: "
+              f"--keep).\nStill running, for inspection:\n"
+              f"  stream task API   http://127.0.0.1:{STREAM_PORT}/live/docs\n"
+              f"  AWS emulator      http://127.0.0.1:{EMULATOR_PORT}/_localstack/health\n"
+              f"  checks again      python deploy/local/rehearse.py verify\n"
+              f"  then destroy      python deploy/local/rehearse.py destroy\n"
+              f"  remove it         python deploy/local/rehearse.py down")
+        sys.exit(code)
+    gone = destroy()
+    ok = code == 0 and gone == 0
+    print(f"\nRehearsal {'PASSED' if ok else 'FAILED (see deploy/README.md, section 10)'}: checks "
+          f"{'passed' if code == 0 else 'FAILED'}, terraform destroy {'left nothing' if gone == 0 else 'left resources'}."
+          f"\nThe emulator is still up (empty): `python deploy/local/rehearse.py down` removes it.")
+    sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":

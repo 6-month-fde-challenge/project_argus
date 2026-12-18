@@ -7,6 +7,10 @@
     python inside.py subscribe           -> an SQS queue on the actions topic, to catch BLOCK alerts
     python inside.py block <rules.json>  -> one payment from a blocklisted device into the transactions stream
     python inside.py verify              -> PASS / FAIL for every check (exit 1 on any FAIL)
+    python inside.py predestroy          -> what `ops.py down` does before `terraform destroy`: empty the Object Lock
+                                            audit bucket (one archived decision written first, as Firehose would) and
+                                            remove what the rehearsal itself added (the SQS queue)
+    python inside.py gone                -> PASS / FAIL: after `terraform destroy`, nothing of the stack is left
 AWS_ENDPOINT_URL points every boto3 client at the emulator; /work holds Terraform's plan (plan.json) and state.
 """
 from __future__ import annotations
@@ -126,6 +130,16 @@ class Report:
         return 1 if failed else 0
 
 
+def api_reached(sc: dict, url: str | None) -> tuple[bool | None, str]:
+    """Did the task get answers from the Fraud Model API? Counted over the whole run (`scored`: valid replies), not
+    the last call: on a small GPU the attack wave's burst passes the 300 ms budget and the last call may be a timeout
+    (the fail-open rule decides it, FR-API-01) although the API answered everything before."""
+    if not sc:
+        return None, "the stream reports no scoring client"
+    scored, errors = sc.get("scored") or 0, sc.get("errors") or 0
+    return scored > 0, f"{url} -> {scored} scored, {errors} timeouts/errors, last: {sc.get('status')} ({sc.get('active_run')})"
+
+
 def verify() -> int:
     r = Report()
     d = describe()
@@ -193,8 +207,7 @@ def verify() -> int:
     r.check("Stream errors / dead letters", st["errors"] == 0 and st.get("dead_letters", 0) == 0,
             f"{st['errors']} errors, {st.get('dead_letters', 0)} dead letters")
     sc = st.get("scoring") or {}
-    r.check("Fraud Model API reached from the task", sc.get("status") == "ok" if sc.get("status") else None,
-            f"{env.get('SCORING_URL')} -> {sc.get('status')} ({sc.get('active_run')})")
+    r.check("Fraud Model API reached from the task", *api_reached(sc, env.get("SCORING_URL")))
 
     summ = http.get("/live/api/summary", params={"minutes": 60}).json()
     sources = {g["key"] for g in summ.get("by_source", [])}
@@ -252,6 +265,95 @@ def verify() -> int:
     return r.print()
 
 
+# ------------------------------------------------------------------ destroy
+PREFIX = os.environ.get("REHEARSAL_PREFIX", "argus-local")      # the names Terraform gives this stack (STACK_PREFIX)
+ARCHIVED = "decisions/rehearsal/archived.json"
+# what Floci leaves that AWS would not create: the emulated RDS writes a MySQL-style ".../error" log group although the
+# stack exports no database logs (rds.tf has no enabled_cloudwatch_logs_exports; a test keeps it that way)
+EMULATOR_LEFTOVERS = (lambda name: name.startswith(f"/aws/rds/instance/{PREFIX}-") and name.endswith("/error"),)
+
+
+def empty_versions(bucket: str) -> list:
+    """Every object version and delete marker, bypassing GOVERNANCE retention: `ops.py empty_bucket`, in boto3.
+    -> the errors (a COMPLIANCE lock cannot be bypassed)."""
+    s3, errors = client("s3"), []
+    while True:
+        page = s3.list_object_versions(Bucket=bucket, MaxKeys=1000)
+        objs = [{"Key": o["Key"], "VersionId": o["VersionId"]}
+                for o in (page.get("Versions") or []) + (page.get("DeleteMarkers") or [])]
+        if not objs:
+            return errors
+        errors = s3.delete_objects(Bucket=bucket, BypassGovernanceRetention=True,
+                                   Delete={"Objects": objs, "Quiet": True}).get("Errors") or []
+        if errors:
+            return errors
+
+
+def predestroy() -> int:
+    """Before `terraform destroy`, as `ops.py down`: the audit bucket is emptied (force_destroy cannot remove locked
+    objects). Firehose does not deliver on the emulator, so one decision file is archived first, under the bucket's
+    default retention. Training VMs (ops.py stop_training_vms) cannot exist here: the retrain Lambda is never run."""
+    audit = next(b["bucket"] for b in resources("aws_s3_bucket") if "-audit-" in b["bucket"])
+    s3 = client("s3")
+    version = s3.put_object(Bucket=audit, Key=ARCHIVED, Body=b'{"decision": "BLOCK"}').get("VersionId")
+    try:
+        s3.delete_object(Bucket=audit, Key=ARCHIVED, VersionId=version)
+        locked = "not enforced by the emulator (AWS refuses this delete)"
+    except Exception as e:  # noqa: BLE001 - AccessDenied: the lock holds
+        locked = f"held ({type(e).__name__})"
+    print(f"archived s3://{audit}/{ARCHIVED}; Object Lock without the bypass: {locked}")
+    errors = empty_versions(audit)
+    left = s3.list_object_versions(Bucket=audit).get("Versions") or []
+    print(f"audit bucket emptied with the GOVERNANCE bypass: {len(left)} version(s) left"
+          + (f"; errors {errors[:1]}" if errors else ""))
+    sqs = client("sqs")
+    for url in sqs.list_queues(QueueNamePrefix=QUEUE).get("QueueUrls") or []:
+        sqs.delete_queue(QueueUrl=url)
+        print("removed the rehearsal's queue", QUEUE)
+    return 1 if left or errors else 0
+
+
+def gone() -> int:
+    """After `terraform destroy`: the state is empty and no service lists anything named after this stack."""
+    r = Report()
+    left = [f"{x['type']}.{x['name']}" for x in state()["resources"] if x["mode"] == "managed"]
+    r.check("Terraform state is empty", not left, "0 resources" if not left else f"LEFT {left[:8]}")
+
+    def none_left(name: str, listing) -> None:
+        try:
+            found = sorted({x for x in listing() if PREFIX in x or QUEUE in x})
+        except Exception as e:  # noqa: BLE001 - a listing the emulator does not offer is reported, never passed
+            r.check(f"{name}: none left", None, f"not listable on the emulator ({type(e).__name__})")
+            return
+        emulator = [x for x in found if any(f(x) for f in EMULATOR_LEFTOVERS)]
+        found = [x for x in found if x not in emulator]
+        r.check(f"{name}: none left", not found, ("none" if not found else f"LEFT {found[:5]}")
+                + (f" (emulator only, not created on AWS: {emulator})" if emulator else ""))
+
+    c = client
+    none_left("S3 buckets", lambda: [b["Name"] for b in c("s3").list_buckets()["Buckets"]])
+    none_left("Kinesis streams", lambda: c("kinesis").list_streams()["StreamNames"])
+    none_left("Firehose", lambda: c("firehose").list_delivery_streams()["DeliveryStreamNames"])
+    none_left("Lambda functions", lambda: [f["FunctionName"] for f in c("lambda").list_functions()["Functions"]])
+    none_left("SNS topics", lambda: [t["TopicArn"] for t in c("sns").list_topics()["Topics"]])
+    none_left("SQS queues", lambda: c("sqs").list_queues().get("QueueUrls") or [])
+    none_left("Secrets", lambda: [x["Name"] for x in c("secretsmanager").list_secrets()["SecretList"]])
+    none_left("ECS clusters", lambda: c("ecs").list_clusters()["clusterArns"])
+    none_left("ECR repositories", lambda: [x["repositoryName"] for x in c("ecr").describe_repositories()["repositories"]])
+    none_left("RDS databases", lambda: [x["DBInstanceIdentifier"] for x in c("rds").describe_db_instances()["DBInstances"]])
+    none_left("CloudWatch alarms", lambda: [a["AlarmName"] for a in c("cloudwatch").describe_alarms()["MetricAlarms"]])
+    none_left("CloudWatch dashboards", lambda: [d["DashboardName"] for d in c("cloudwatch").list_dashboards()["DashboardEntries"]])
+    none_left("Log groups", lambda: [g["logGroupName"] for g in c("logs").describe_log_groups()["logGroups"]])
+    none_left("Schedules", lambda: [x["Name"] for x in c("scheduler").list_schedules()["Schedules"]])
+    none_left("SSM parameters", lambda: [x["Name"] for x in c("ssm").describe_parameters()["Parameters"]])
+    none_left("IAM roles", lambda: [x["RoleName"] for x in c("iam").list_roles()["Roles"]])
+    none_left("Load balancers", lambda: [x["LoadBalancerName"] for x in c("elbv2").describe_load_balancers()["LoadBalancers"]])
+    none_left("KMS aliases", lambda: [x["AliasName"] for x in c("kms").list_aliases()["Aliases"]])
+    none_left("VPCs", lambda: [t["Value"] for v in c("ec2").describe_vpcs()["Vpcs"] for t in v.get("Tags") or []
+                               if t["Key"] in ("Name", "Project")])
+    return r.print()
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "verify"
     if cmd == "describe":
@@ -264,5 +366,9 @@ if __name__ == "__main__":
         subscribe()
     elif cmd == "block":
         block(sys.argv[2])
+    elif cmd == "predestroy":
+        sys.exit(predestroy())
+    elif cmd == "gone":
+        sys.exit(gone())
     else:
         sys.exit(verify())

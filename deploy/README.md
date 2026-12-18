@@ -276,13 +276,20 @@ What it checks (PASS / FAIL each, exit 1 on any FAIL):
   first: `.\argus.ps1 serve <run>`), replays the holdout from S3, publishes decisions, sends the BLOCK alert to SNS,
   publishes its CloudWatch metrics, and its task role allows every call it makes;
 - the CloudWatch alarms and dashboard, the schedules, the S3 -> registrar trigger;
-- a Lambda really runs: the weekly report (CloudWatch -> S3 -> SNS).
+- a Lambda really runs: the weekly report (CloudWatch -> S3 -> SNS);
+- **destroy**, as `ops.py down` does it: the Object Lock audit bucket is emptied with the GOVERNANCE bypass (one
+  decision is archived first; the lock must refuse a plain delete), then `terraform destroy`; the state must be empty
+  and no service (S3, Kinesis, Firehose, Lambda, SNS, SQS, secrets, ECS, ECR, RDS, alarms, dashboards, log groups,
+  schedules, SSM, IAM, load balancers, KMS aliases, VPCs) may list anything of the stack. `up --keep` skips it;
+  `destroy` runs it later.
 
 Floci runs RDS, ECR, the Lambda functions and EC2 instances as real containers; `down` removes them with their
 volumes, the Docker networks Floci made for EC2, the emulator, the stream task and the state (it fails if anything is
 left). The "no perpetual diff" check ignores only two known Floci differences (`EMULATOR_QUIRKS` in
 `deploy/local/rehearse.py`): a security group reference returned as `<account>/sg-...`, and an anomaly-band alarm
-returned without its `ThresholdMetricId`. AWS returns both as Terraform wrote them. Not shown on an emulator: IAM enforcement, real networking (load
+returned without its `ThresholdMetricId`. AWS returns both as Terraform wrote them. After destroy, Floci's RDS leaves a
+`/aws/rds/instance/<name>/error` log group that AWS does not create (the database exports no logs); the check names it
+and does not count it. Not shown on an emulator: IAM enforcement, real networking (load
 balancer, security groups), the Cognito sign-in page, Fargate capacity, the GPU host and account quotas (section 9).
 The ECS services stay at 0 tasks (their images are not pushed to the emulator).
 
@@ -295,6 +302,8 @@ The ECS services stay at 0 tasks (their images are not pushed to the emulator).
 - [ ] MLflow under `/mlflow` (`--static-prefix`): the UI and the REST API (registrar) both answer there.
 - [ ] ALB → Cognito sign-in with the self-signed certificate; the platform reads the groups.
 - [ ] The BLOCK-rate anomaly alarm on a metric-math expression (it needs about a day of traffic to learn).
+- [ ] The first real `ops.py down --all`: the audit bucket empties (GOVERNANCE only), `terraform destroy` completes,
+      `ops.py audit` lists nothing, the KMS key shows "pending deletion" (7 days, no cost) and no ARGUS VM is left.
 
 ## 10. Troubleshooting
 
