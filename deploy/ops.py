@@ -513,7 +513,8 @@ def seed_dataset(c: Ctx, force: bool = False) -> None:
 
 
 def ssh_public_key() -> str:
-    """The operator's SSH public key (HYPERSTACK_SSH_KEY or ~/.ssh/id_ed25519): scheduled training VMs accept it."""
+    """The operator's SSH public key (HYPERSTACK_SSH_KEY or ~/.ssh/id_ed25519), registered as the key pair of scheduled
+    training VMs. No SSH port is opened on them: a failure is reported to handover/<run>/FAILED instead."""
     keys = [os.environ["HYPERSTACK_SSH_KEY"]] if os.getenv("HYPERSTACK_SSH_KEY") else \
         [str(Path.home() / ".ssh" / n) for n in ("id_ed25519", "id_rsa")]
     for key in keys:

@@ -4,7 +4,8 @@
 #   console  :80    the admin console: frontend (nginx) + platform (FastAPI) in one task, behind the ALB + Cognito
 #   mlflow   :5000  tracking server + model registry (RDS PostgreSQL, artefacts in the model bucket), under /mlflow
 # The daily drift job (MLOPS-02) runs on the GPU host (gpu.tf, argus-drift.timer), next to the scoring audit log.
-# Services find each other by name: <service>.<name>.local (Cloud Map private DNS). The GPU host has a fixed private IP.
+# Services find each other by name: <service>.<name>.local (Cloud Map private DNS). The GPU host is reached by its private
+# IP, which Terraform passes to the tasks; a replaced instance gets a new IP and the tasks are updated with it.
 
 locals {
   ecr_repos    = toset(["stream", "platform", "frontend", "mlflow"])
@@ -89,9 +90,11 @@ locals {
   "ssmmessages:CreateControlChannel", "ssmmessages:CreateDataChannel", "ssmmessages:OpenControlChannel", "ssmmessages:OpenDataChannel"] }
   put_metrics = { Effect = "Allow", Action = ["cloudwatch:PutMetricData"], Resource = "*",
   Condition = { StringEquals = { "cloudwatch:namespace" = local.cw_namespace } } }
+  # the console syncs models/; the GPU host also reads code/ and data/. Never the whole bucket: retrain/<run>/env holds
+  # a training VM's secrets, and handover/ is unverified until the registrar checked it
   models_read = [
     { Effect = "Allow", Action = ["s3:ListBucket"], Resource = aws_s3_bucket.this["models"].arn },
-    { Effect = "Allow", Action = ["s3:GetObject"], Resource = "${aws_s3_bucket.this["models"].arn}/*" },
+    { Effect = "Allow", Action = ["s3:GetObject"], Resource = [for p in ["models", "code", "data"] : "${aws_s3_bucket.this["models"].arn}/${p}/*"] },
     { Effect = "Allow", Action = ["kms:Decrypt"], Resource = aws_kms_key.this.arn },
   ]
   task_policies = {
@@ -107,6 +110,8 @@ locals {
       local.put_metrics, local.ecs_exec,
     ]
     console = concat(local.models_read, [
+      # the progress of runs still training (live_upload.sh on the VM): the live/ folders only, never a hand-over
+      { Effect = "Allow", Action = ["s3:GetObject"], Resource = "${aws_s3_bucket.this["models"].arn}/handover/*/live/*" },
       { Effect = "Allow", Action = ["ssm:GetParameter", "ssm:PutParameter"], Resource = aws_ssm_parameter.active_run.arn },
       { Effect = "Allow", Action = ["lambda:InvokeFunction"], Resource = aws_lambda_function.retrain.arn },
       { Effect = "Allow", Action = ["cloudwatch:GetMetricData", "cloudwatch:DescribeAlarms"], Resource = "*" },
@@ -326,11 +331,9 @@ resource "aws_ecs_task_definition" "console" {
       image      = var.aws_cli_image
       essential  = false
       entryPoint = ["sh", "-c"]
-      command = [join(" ", [
-        "while true; do aws s3 sync s3://${aws_s3_bucket.this["models"].bucket}/models/ /workspace/outputs/",
-        "--exclude '*' --include '*.json' --include '*.md' --include '*.jsonl' --delete --only-show-errors --no-progress;",
-      "sleep 60; done"])]
-      environment      = [{ name = "AWS_REGION", value = var.region }]
+      # registered runs (models/) and runs still training on Hyperstack (handover/<run>/live/), every 60 s
+      command          = [templatefile("${path.module}/templates/outputs_sync.sh", {})]
+      environment      = [{ name = "AWS_REGION", value = var.region }, { name = "BUCKET", value = aws_s3_bucket.this["models"].bucket }]
       mountPoints      = [{ sourceVolume = "outputs", containerPath = "/workspace/outputs" }]
       logConfiguration = local.logs["console"]
     },

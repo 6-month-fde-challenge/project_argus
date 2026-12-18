@@ -25,6 +25,7 @@ DOCKER = r"""#!/usr/bin/env bash
 echo "docker $*" >> "$STUB_LOG"
 case "$*" in
   info*) exit 0 ;;
+  *"compose run"*trainer*) exit "${TRAIN_EXIT:-0}" ;;
   *"ps --services --status running"*) printf '%s\n' $RUNNING ; exit 0 ;;
   *"up -d"*explainer*) [ "${EXPLAINER_FAILS:-0}" = "1" ] && exit 1 ; exit 0 ;;
 esac
@@ -244,6 +245,109 @@ def test_train_refuses_to_replace_a_running_session_unless_forced(host):
     _, run = host
     r, _ = run("hyperstack/train.sh", env={"PROFILE": "smoke", "TMUX_SESSION": "0"})
     assert r.returncode != 0 and "in progress" in r.stderr
+
+
+def test_a_failed_training_reports_failed_to_the_handover_and_a_good_one_does_not(host, floci):
+    """The runner tmux executes: training exits 3 and leaves no report -> handover/<run>/FAILED holds the exit code
+    and the log's last lines (the retrain Lambda's reaper deletes the VM on it). Exit 0 -> nothing is reported."""
+    repo, run = host
+    bucket = floci.bucket("argus-models")
+    (repo / ".env").write_text(f"ARGUS_MODEL_BUCKET={bucket}\nARGUS_HANDOVER_KEY_ID=AKIAHANDOVER\n"
+                               "ARGUS_HANDOVER_KEY_SECRET=s3cret\nAWS_REGION=ap-south-1\n")
+    r, _ = run("hyperstack/train.sh", env={"PROFILE": "prod", "RUN_NAME": "argus_202612"})
+    assert r.returncode == 0, r.stderr
+    assert "report_failure.sh" in runner(repo)
+    for exit_code, expect in (("0", False), ("3", True)):
+        r, calls = run("../training/outputs/_logs/.train_runner.sh", env={"TRAIN_EXIT": exit_code})
+        log = (repo / "training" / "outputs" / "_logs" / "train.log").read_text()
+        assert f"finished with exit code {exit_code}" in log
+        assert ("handover/argus_202612/FAILED" in floci.keys(bucket, "handover/")) is expect
+    body = floci.body(bucket, "handover/argus_202612/FAILED").decode()
+    assert "run: argus_202612" in body and "exit code: 3" in body and "compose run" in body   # the log's lines
+    assert "key=AKIAHANDOVER" in calls and not (repo / "training" / "outputs" / "_logs" / "failure").exists()
+
+
+def test_a_run_reports_its_progress_live_and_keeps_its_training_log(host, floci):
+    """While training, live_upload.sh sends events.jsonl, report.json and the log to handover/<run>/live/ (the AWS
+    console shows them); at the end the log is also put into the run folder, so it travels with the bundle."""
+    repo, run = host
+    bucket = floci.bucket("argus-models")
+    (repo / ".env").write_text(f"ARGUS_MODEL_BUCKET={bucket}\nARGUS_HANDOVER_KEY_ID=AKIAHANDOVER\n"
+                               "ARGUS_HANDOVER_KEY_SECRET=s3cret\nAWS_REGION=ap-south-1\n")
+    r, _ = run("hyperstack/train.sh", env={"PROFILE": "prod", "RUN_NAME": "argus_202612"})
+    assert r.returncode == 0, r.stderr
+    text = runner(repo)
+    assert "live_upload.sh argus_202612 --loop" in text and text.index("--loop") < text.index("compose")
+    assert text.index('kill "$live"') < text.index("upload.sh argus_202612 2>&1")       # final progress, then bundle
+    d = repo / "training" / "outputs" / "argus_202612"
+    d.mkdir(parents=True)
+    (d / "events.jsonl").write_text('{"type": "train_step", "data": {"loss": 0.5}}\n')
+    run("../training/outputs/_logs/.train_runner.sh", env={"TRAIN_EXIT": "0"})
+    live = {k.rsplit("/", 1)[1]: floci.body(bucket, k) for k in floci.keys(bucket, "handover/argus_202612/live/")}
+    assert set(live) == {"events.jsonl", "train.log"} and b'"loss": 0.5' in live["events.jsonl"]
+    assert (d / "train.log").exists() and "compose run" in (d / "train.log").read_text()
+    assert [p.name for p in (repo / "training" / "outputs" / "_logs").iterdir() if p.name.startswith("live_")] == []
+
+
+def test_live_upload_refuses_a_bad_name_and_needs_the_handover(host):
+    _, run = host
+    r, calls = run("hyperstack/live_upload.sh", "Bad Name")
+    assert r.returncode != 0 and "run" in r.stderr and "aws " not in calls
+    r, calls = run("hyperstack/live_upload.sh", "argus_x")
+    assert r.returncode != 0 and "ARGUS_HANDOVER_KEY_ID" in r.stderr and "aws " not in calls
+
+
+def test_the_console_sync_shows_live_runs_and_keeps_them_until_registered(floci, tmp_path):
+    """templates/outputs_sync.sh (the console's outputs-sync container) with the real AWS CLI on Floci: a run still
+    training (handover/<run>/live/) appears in the outputs folder and survives the models/ sync's --delete; once
+    registered (models/<run>/bundle.json) the models/ copy takes over."""
+    bucket = floci.bucket("argus-models")
+    floci.put(bucket, "models/argus_old/report.json", b'{"stages": {}}')
+    floci.put(bucket, "models/argus_old/bundle.json", b"{}")
+    floci.put(bucket, "handover/argus_new/live/events.jsonl", b'{"type": "run_start"}\n')
+    floci.put(bucket, "handover/argus_new/live/train.log", b"=== [5/17] pilot\n")
+    floci.put(bucket, "handover/argus_new/model.bin", b"never synced to the console")
+    script = (DEPLOY / "terraform" / "templates" / "outputs_sync.sh").read_text().replace("$${", "${")
+    out, live = tmp_path / "outputs", tmp_path / "live"
+    env = {**os.environ, "BUCKET": bucket, "OUT": str(out), "LIVE": str(live), "ONCE": "1"}
+
+    def sync():
+        r = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0, r.stderr
+
+    sync()
+    assert (out / "argus_old" / "report.json").exists()
+    assert (out / "argus_new" / "events.jsonl").read_text() == '{"type": "run_start"}\n'
+    assert (out / "argus_new" / "train.log").exists() and not (out / "argus_new" / "model.bin").exists()
+    sync()                                                         # a second round: the live run is still there
+    assert (out / "argus_new" / "events.jsonl").exists()
+    assert not [p for p in (out / "argus_new").iterdir() if p.name.startswith(".")]   # no half-written copies
+    # registered: the registrar copied the bundle to models/ and removed the hand-over copy
+    floci.put(bucket, "models/argus_new/events.jsonl", b'{"type": "run_end"}\n')
+    floci.put(bucket, "models/argus_new/bundle.json", b"{}")
+    s3 = floci.client("s3")
+    for k in floci.keys(bucket, "handover/"):
+        s3.delete_object(Bucket=bucket, Key=k)
+    sync()
+    assert (out / "argus_new" / "events.jsonl").read_text() == '{"type": "run_end"}\n'
+
+
+def test_the_console_reads_live_folders_only_never_a_hand_over():
+    ecs = (DEPLOY / "terraform" / "ecs.tf").read_text(encoding="utf-8")
+    assert 'arn}/handover/*/live/*" }' in ecs and 'templatefile("${path.module}/templates/outputs_sync.sh", {})' in ecs
+    assert ecs.count("/handover/") == 1
+
+
+def test_report_failure_refuses_success_and_bad_names_and_needs_the_handover(host):
+    repo, run = host
+    (repo / ".env").write_text("ARGUS_MODEL_BUCKET=b\nARGUS_HANDOVER_KEY_ID=k\nARGUS_HANDOVER_KEY_SECRET=s\n")
+    for args, msg in ((("argus_x", "0"), "exit code"), (("Bad Name", "2"), "run"), (("argus_x", "x"), "exit code")):
+        r, calls = run("hyperstack/report_failure.sh", *args)
+        assert r.returncode != 0 and msg in r.stderr and "aws " not in calls
+    (repo / ".env").write_text("SUPABASE_URL=https://x.supabase.co\n")
+    r, _ = run("hyperstack/report_failure.sh", "argus_x", "2")
+    assert r.returncode != 0 and "ARGUS_HANDOVER_KEY_ID" in r.stderr
+    assert not (repo / "training" / "outputs" / "_logs" / "failure").exists()      # nothing left behind
 
 
 # ------------------------------------------------------------------ upload: files first, bundle.json last

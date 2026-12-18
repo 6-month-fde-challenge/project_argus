@@ -6,6 +6,7 @@
 #   PROFILE=prod  bash deploy/hyperstack/pipeline.sh            # the production run (prod_a100, A100 80GB)
 #   PROFILE=smoke bash deploy/hyperstack/pipeline.sh            # the test profile: is everything healthy? (~30 min)
 #   KEEP_VM=1 PROFILE=smoke bash deploy/hyperstack/pipeline.sh  # keep the VM afterwards (delete: vm.sh delete -y)
+#   REPLACE=1 PROFILE=smoke bash deploy/hyperstack/pipeline.sh  # replace a local training/outputs/<run> of the same name
 #   PROFILE=prod bash deploy/hyperstack/pipeline.sh --set pilot.max_steps=30   # extra pipeline arguments
 # Same as: python deploy/hyperstack/hs.py pipeline --profile prod   (Windows PowerShell: python instead of python3)
 set -euo pipefail
@@ -15,6 +16,7 @@ PROFILE="${PROFILE:-$(grep -E '^ARGUS_PROFILE=' .env 2>/dev/null | tail -1 | cut
 [ -n "$PROFILE" ] || { echo "Choose a profile: PROFILE=prod|smoke bash $0" >&2; exit 1; }
 ARGS=(pipeline --profile "$PROFILE")
 [ "${KEEP_VM:-0}" = "1" ] && ARGS+=(--keep-vm)
+[ "${REPLACE:-0}" = "1" ] && ARGS+=(--replace)
 [ -n "${RUN_NAME:-}" ] && ARGS+=(--run-name "$RUN_NAME")
 [ $# -gt 0 ] && ARGS+=(-- "$@")
 exec "$PY" deploy/hyperstack/hs.py "${ARGS[@]}"

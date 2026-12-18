@@ -8,6 +8,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,7 +16,8 @@ from pathlib import Path
 import pytest
 
 LAMBDA = Path(__file__).resolve().parents[1] / "terraform" / "lambda"
-HYPERSTACK = Path(__file__).resolve().parents[1] / "hyperstack"
+DEPLOY = Path(__file__).resolve().parents[1]
+HYPERSTACK = DEPLOY / "hyperstack"
 
 
 def load(name):
@@ -207,6 +209,88 @@ def test_reaper_deletes_finished_and_overrun_vms_only(retrain, aws):
     out = retrain.handler({"action": "reap"}, None)
     assert sorted(d["name"] for d in out["deleted"]) == ["argus-train-argus-a", "argus-train-argus-b"]
     assert [v["id"] for v in FakeHyperstack.vms_now] == [3]
+
+
+def test_a_prod_retrain_starts_without_hf_token(retrain, aws):
+    """The production pilots are ungated (Qwen 2.5, Mistral): HF_TOKEN is optional, also for the retrain Lambda."""
+    sm = aws.client("secretsmanager")
+    sec = json.loads(sm.get_secret_value(SecretId=os.environ["TRAINING_SECRET"])["SecretString"])
+    sec.pop("HF_TOKEN")
+    sm.put_secret_value(SecretId=os.environ["TRAINING_SECRET"], SecretString=json.dumps(sec))
+    out = retrain.handler(dict(START), None)
+    assert out["ok"], out
+    assert "HF_TOKEN" not in aws.body(aws.models, "retrain/argus_202612/env").decode()
+
+
+def test_a_setup_error_on_the_vm_is_reported_as_failed_by_its_user_data(retrain):
+    retrain.handler(dict(START), None)
+    ud = FakeHyperstack.created[0]["user_data"]
+    trap = next(line for line in ud.splitlines() if line.startswith("trap "))
+    assert trap.endswith("ERR") and "sudo -u ubuntu bash deploy/hyperstack/report_failure.sh argus_202612 $c" in trap
+    assert ud.index("trap ") < ud.index("setup_vm.sh")
+
+
+def _ago(hours):
+    return (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def test_reaper_deletes_a_vm_that_reported_a_failure_and_mails_its_log_lines(retrain, aws):
+    FakeHyperstack.vms_now = [{"id": 4, "name": "argus-train-argus-d", "status": "ACTIVE", "created_at": _ago(2)},
+                              {"id": 5, "name": "argus-train-argus-e", "status": "ACTIVE", "created_at": _ago(2)}]
+    aws.put(aws.models, "handover/argus_d/FAILED", b"run: argus_d\nexit code: 3\n----\nCUDA out of memory\n")
+    out = retrain.handler({"action": "reap"}, None)
+    assert out["deleted"] == [{"name": "argus-train-argus-d", "why": "training failed (exit code 3)"}]
+    assert [v["id"] for v in FakeHyperstack.vms_now] == [5]                    # the healthy run keeps training
+    mail = aws.messages(aws.queue)[-1]
+    assert "argus-train-argus-d" in mail["Subject"] and "CUDA out of memory" in mail["Message"]
+    assert "handover/argus_d/FAILED" in aws.keys(aws.models, "handover/")       # the record stays
+
+
+def test_reaper_ignores_a_failure_report_older_than_the_vm(retrain, aws):
+    """A FAILED left by an earlier run of the same name must not delete the new VM."""
+    aws.put(aws.models, "handover/argus_f/FAILED", b"run: argus_f\nexit code: 1\n")
+    FakeHyperstack.vms_now = [{"id": 6, "name": "argus-train-argus-f", "status": "ACTIVE",
+                               "created_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S")}]
+    assert retrain.handler({"action": "reap"}, None)["deleted"] == []
+    assert [v["id"] for v in FakeHyperstack.vms_now] == [6]
+
+
+def test_the_reaper_never_touches_a_vm_an_operator_machine_drives(retrain, aws):
+    """hs.py names its VMs argus-laptop-<run> and deletes them itself (after its download). Before, they were
+    argus-train-* too, and the reaper deleted them once bundle.json landed (mid-download), with --keep-vm, or at 30 h."""
+    FakeHyperstack.vms_now = [{"id": 8, "name": "argus-laptop-argus-g", "status": "ACTIVE", "created_at": "2000-01-01T00:00:00"}]
+    aws.put(aws.models, "handover/argus_g/bundle.json", b"{}")
+    assert retrain.handler({"action": "reap"}, None)["deleted"] == []
+    assert [v["id"] for v in FakeHyperstack.vms_now] == [8]
+    assert retrain.handler({"action": "status"}, None)["vms"] == []            # the console lists its own VMs only
+    assert "one at a time" in retrain.handler(dict(START), None)["error"]      # but it still counts as a running VM
+
+
+def test_stop_and_the_reaper_delete_every_version_of_the_vm_env_copy(retrain, aws):
+    """retrain/<run>/env holds the VM's Supabase key and upload key. `stop` left it behind, and in the versioned bucket a
+    plain delete only hides it."""
+    aws.client("s3").put_bucket_versioning(Bucket=aws.models, VersioningConfiguration={"Status": "Enabled"})
+    assert retrain.handler(dict(START), None)["ok"]
+    aws.put(aws.models, "retrain/argus_202612/env", b"SUPABASE_KEY=second-version\n")
+    FakeHyperstack.vms_now = [{"id": 7, "name": "argus-train-argus-202612", "status": "ACTIVE", "created_at": _ago(1)}]
+    assert retrain.handler({"action": "stop", "vm_id": 7, "requested_by": "test-requester"}, None)["ok"]
+    listed = aws.client("s3").list_object_versions(Bucket=aws.models, Prefix="retrain/")
+    assert listed.get("Versions", []) == [] and listed.get("DeleteMarkers", []) == []
+
+
+def test_s3_reads_never_cover_the_whole_models_bucket_and_retrain_env_expires():
+    ecs = (DEPLOY / "terraform" / "ecs.tf").read_text(encoding="utf-8")
+    block = ecs[ecs.index("  models_read = ["):ecs.index("  task_policies = {")]
+    assert 'arn}/*"' not in block and '["models", "code", "data"]' in block
+    storage = (DEPLOY / "terraform" / "storage.tf").read_text(encoding="utf-8")
+    rule = storage[storage.index('id     = "retrain-env"'):]
+    assert 'prefix = "retrain/"' in rule[:300] and "expiration { days = 1 }" in rule[:300]
+
+
+def test_the_registrar_is_triggered_by_bundle_json_only_never_by_failed():
+    tf = (DEPLOY / "terraform" / "lambda.tf").read_text(encoding="utf-8")
+    block = tf[tf.index('resource "aws_s3_bucket_notification"'):]
+    assert 'filter_prefix       = "handover/"' in block and 'filter_suffix       = "/bundle.json"' in block
 
 
 def test_unknown_action(retrain):

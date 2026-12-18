@@ -14,6 +14,7 @@ only trains. It is created through the Hyperstack API for a run and deleted when
     python deploy/hyperstack/hs.py logs                      # the VM's training log (follows it)
     python deploy/hyperstack/hs.py upload <run>              # on the VM: the run's bundle -> S3 hand-over (upload-only)
     python deploy/hyperstack/hs.py download <run>            # the run's bundle -> training/outputs/<run> on this machine
+                                  (--replace: replace a local copy of the same name; never mixed)
     python deploy/hyperstack/hs.py handover <run>            # this machine's copy -> S3 hand-over (no VM needed)
     python deploy/hyperstack/hs.py ssh [command]             # a shell on the VM (or one command)
     python deploy/hyperstack/hs.py delete [-y]               # delete the VM (billing stops)
@@ -61,6 +62,8 @@ VM_ENV_KEYS = ("SUPABASE_URL", "SUPABASE_KEY", "HF_TOKEN", "ARGUS_MODEL_BUCKET",
 PUSH = ("docker-compose.yml", "training", "deploy/common.sh", "deploy/hyperstack")
 MAX_HOURS = {"prod": 30, "smoke": 3}
 PROFILES = ("prod", "smoke")             # prod = configs/prod_a100.yaml, smoke = the test profile
+PROFILE_CONFIG = {"prod": "prod_a100", "smoke": "smoke"}   # as deploy/common.sh config_for_profile
+LAPTOP_PREFIX = "argus-laptop"           # VM names: argus-laptop-<run> (AWS retrain VMs are argus-train-<run>)
 DONE = re.compile(r"\[train\.sh\] finished with exit code (\d+)")
 
 
@@ -164,7 +167,8 @@ def create(profile: str = "prod", run: str = "") -> dict:
     images = hs.image_names(region)
     if images and image not in images:
         sys.exit(f"image '{image}' is not offered in {region}. Set HYPERSTACK_IMAGE to one of:\n  " + "\n  ".join(images))
-    name = vm_name("argus-train", run or f"{profile}_{time.strftime('%Y%m%d%H%M')}")
+    # argus-laptop-*: the AWS reaper acts on its own argus-train-* VMs only, never on one this machine drives
+    name = vm_name(LAPTOP_PREFIX, run or f"{profile}_{time.strftime('%Y%m%d%H%M')}")
     log(f"Create VM {name}: {flavor}, {image}")
     vm = hs.create_vm(name, env, flavor, image, keypair, labels=["argus", f"profile-{profile}"])
     state = {"id": vm["id"], "name": name, "ip": "", "profile": profile, "created": time.time()}
@@ -199,7 +203,7 @@ def list_vms(images: bool = False) -> None:
     if images:
         print("\n".join(hs.image_names(setting("HYPERSTACK_REGION", "CANADA-1"))))
         return
-    vms = hs.vms("argus-train")
+    vms = hs.vms(LAPTOP_PREFIX) + hs.vms("argus-train")     # this machine's kind, and the AWS retrain Lambda's
     print("\n".join(f"{v.get('id')}  {v.get('name')}  {v.get('status')}  {v.get('floating_ip')}" for v in vms)
           or "no ARGUS training VM")
 
@@ -262,28 +266,70 @@ def upload(run: str) -> None:
     rsh(f"cd ~/{REMOTE_DIR} && UPLOAD_ONLY=1 bash deploy/hyperstack/train.sh {shlex.quote(run)}")
 
 
-def download(run: str) -> Path:
-    """The run's bundle (checkpoints and optimizer states left behind) -> training/outputs/<run> on this machine."""
+def local_run_name(profile: str, run: str = "") -> str:
+    """The run name a profile trains under (its config's run_name, following `extends:`), or the given one."""
+    if run:
+        return run
+    cfg, seen = ROOT / "training" / "configs" / f"{PROFILE_CONFIG[profile]}.yaml", set()
+    while cfg.exists() and cfg not in seen:
+        seen.add(cfg)
+        text = cfg.read_text(encoding="utf-8")
+        m = re.search(r"^run_name:\s*([A-Za-z0-9_-]+)", text, re.M)
+        if m:
+            return m.group(1)
+        ext = re.search(r"^extends:\s*(\S+)", text, re.M)
+        if not ext:
+            break
+        cfg = cfg.parent / ext.group(1)
+    return ""
+
+
+def local_clash(run: str) -> str | None:
+    """Why training/outputs/<run> on this machine must not be written into, or None. Unpacking a run over another
+    of the same name would mix their files (a scorer of the old run next to the report of the new one)."""
+    if run and (ROOT / "training" / "outputs" / run).exists():
+        return (f"training/outputs/{run} already exists on this machine (an earlier run of the same name). It is not "
+                "overwritten, because the files of the two runs would mix. Rename or delete that folder, train under "
+                "another name (--run-name), or pass --replace (the local copy is replaced as a whole).")
+    return None
+
+
+def download(run: str, replace: bool = False) -> Path:
+    """The run's bundle (checkpoints and optimizer states left behind) -> training/outputs/<run> on this machine.
+    It is unpacked into training/outputs/_download_<run>, checked against bundle.json and only then moved into place:
+    an interrupted or bad download never touches the folder, and --replace swaps the old folder out as a whole."""
     if not RUN_RE.match(run):
         sys.exit(f"not a run name: {run}")
+    outputs = ROOT / "training" / "outputs"
+    final, tmp, old = outputs / run, outputs / f"_download_{run}", outputs / f"_replaced_{run}"
+    if not replace and (why := local_clash(run)):
+        sys.exit(why)
     log(f"VM -> this machine: training/outputs/{run}")
     excludes = " ".join(f"--exclude={shlex.quote(p)}" for p in EXCLUDE if p != "bundle.json")
     cmd = (f"cd ~/{REMOTE_DIR}/training/outputs && test -f {run}/report.json && "
            f"(python3 ~/{REMOTE_DIR}/deploy/hyperstack/bundle.py {run} >&2) && tar czf - {excludes} {run}")
-    dest = ROOT / "training" / "outputs"
-    dest.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.Popen(ssh_base(current()["ip"]) + [cmd], stdout=subprocess.PIPE)
-    with tarfile.open(fileobj=proc.stdout, mode="r|gz") as tar:
-        tar.extractall(dest, filter="data")
-    if proc.wait() != 0:
-        sys.exit(f"download of {run} failed (does training/outputs/{run}/report.json exist on the VM?)")
-    sys.path.insert(0, str(HERE))
-    from bundle import verify
-    bad = verify(dest / run)
-    if bad:
-        sys.exit(f"the laptop copy does not match its bundle.json: {bad[:5]}")
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    try:
+        proc = subprocess.Popen(ssh_base(current()["ip"]) + [cmd], stdout=subprocess.PIPE)
+        with tarfile.open(fileobj=proc.stdout, mode="r|gz") as tar:
+            tar.extractall(tmp, filter="data")
+        if proc.wait() != 0:
+            sys.exit(f"download of {run} failed (does training/outputs/{run}/report.json exist on the VM?)")
+        sys.path.insert(0, str(HERE))
+        from bundle import verify
+        bad = verify(tmp / run)
+        if bad:
+            sys.exit(f"the downloaded copy does not match its bundle.json: {bad[:5]}")
+        if final.exists():                       # --replace: the old folder goes as a whole, nothing of it survives
+            shutil.rmtree(old, ignore_errors=True)
+            final.rename(old)
+        (tmp / run).rename(final)
+        shutil.rmtree(old, ignore_errors=True)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     print(f"  training/outputs/{run}: every file matches bundle.json (sha256)")
-    return dest / run
+    return final
 
 
 def aws_cli() -> list[str]:
@@ -337,12 +383,17 @@ def delete(yes: bool = False) -> None:
     print(f"VM {s['name']} {'deleted' if gone else 'was already gone'}: billing stopped")
 
 
-def pipeline(profile: str, args: list[str], run: str = "", keep_vm: bool = False, skip_download: bool = False) -> int:
+def pipeline(profile: str, args: list[str], run: str = "", keep_vm: bool = False, skip_download: bool = False,
+             replace: bool = False) -> int:
     """create -> push -> setup -> train (wait) -> upload (train.sh, when the hand-over is set) -> download -> delete.
     The VM is deleted on every exit unless --keep-vm / KEEP_VM=1 - except when a finished run exists ONLY on the VM
     (neither uploaded nor downloaded): deleting would destroy it, so the VM is kept and you are told."""
     t0 = time.time()
     run = run or ""
+    # checked before a VM exists (it costs nothing yet): the laptop copy at the end must not land on another run
+    if not skip_download and not replace and (why := local_clash(local_run_name(profile, run))):
+        print(f"PIPELINE NOT STARTED: {why}")
+        return 1
     stage, trained, safe, code = "create", False, False, 1
     try:
         state = create(profile, run)
@@ -360,7 +411,7 @@ def pipeline(profile: str, args: list[str], run: str = "", keep_vm: bool = False
         safe = trained and handover_set and code == 0       # train.sh uploaded it (exit code includes the upload)
         if trained and not skip_download:
             stage = "download"
-            download(out_run)
+            download(out_run, replace=replace)
             safe = True
         print(f"\nPIPELINE {'DONE' if code == 0 else 'FINISHED WITH ERRORS'} in {(time.time() - t0) / 3600:.1f} h: "
               f"run {out_run}" + (", uploaded to the AWS hand-over" if handover_set and code == 0 else "")
@@ -391,6 +442,7 @@ def main(argv=None) -> None:
     s.add_argument("--run-name", default="")
     s.add_argument("--keep-vm", action="store_true")
     s.add_argument("--no-download", action="store_true", help="the AWS hand-over only (no laptop copy)")
+    s.add_argument("--replace", action="store_true", help="replace a local training/outputs/<run> of the same name")
     s.add_argument("args", nargs=argparse.REMAINDER)
     s = sub.add_parser("create")
     s.add_argument("--profile", default="prod", choices=PROFILES)
@@ -412,6 +464,8 @@ def main(argv=None) -> None:
     for name in ("upload", "download", "handover"):
         s = sub.add_parser(name)
         s.add_argument("run")
+        if name == "download":
+            s.add_argument("--replace", action="store_true", help="replace a local copy of the same name as a whole")
     s = sub.add_parser("ssh")
     s.add_argument("command", nargs=argparse.REMAINDER)
     s = sub.add_parser("delete")
@@ -426,7 +480,7 @@ def main(argv=None) -> None:
     extra = [x for x in getattr(a, "args", []) or [] if x != "--"]
     try:
         if a.cmd == "pipeline":
-            sys.exit(pipeline(a.profile, extra, a.run_name, a.keep_vm, a.no_download))
+            sys.exit(pipeline(a.profile, extra, a.run_name, a.keep_vm, a.no_download, a.replace))
         elif a.cmd == "create":
             create(a.profile)
         elif a.cmd == "status":
@@ -446,7 +500,7 @@ def main(argv=None) -> None:
         elif a.cmd == "upload":
             upload(a.run)
         elif a.cmd == "download":
-            download(a.run)
+            download(a.run, replace=a.replace)
         elif a.cmd == "handover":
             handover(a.run)
         elif a.cmd == "ssh":

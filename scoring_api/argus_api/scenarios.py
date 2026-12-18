@@ -110,6 +110,20 @@ class Checks:
         return [r["scenario"] for r in self.results if not r["pass"]]
 
 
+# Re-scoring a transaction is not a repeat of the first call: every scored payment updates the customer's velocity
+# features (FR-FE-03), so the second call sees one more recent payment and can score lower. With the smoke model the
+# riskiest gaming transaction scored 0.0129 and then anywhere down to 0.0017. The scenario checks the thresholds
+# mechanism, not the model, so the strict block threshold sits well below any such move.
+RESCORE_SPREAD = 100.0
+
+
+def strict_thresholds(p: float) -> dict[str, float]:
+    """Gaming thresholds (FR-RE-04) that BLOCK a transaction first scored `p` when it is scored again, even
+    RESCORE_SPREAD times lower; ordered 0 < medium < review < block < 1, as the rules engine requires (CRD 10.5)."""
+    block = min(max(p / RESCORE_SPREAD, 1e-12), 0.5)  # never 0: the engine refuses a zero threshold
+    return {k: float(f"{block * f:.3g}") for k, f in (("medium", 0.25), ("review", 0.5), ("block", 1.0))}
+
+
 def decision_of(status: int, body: dict) -> str | None:
     return body.get("decision") if status == 200 and isinstance(body, dict) else None
 
@@ -155,7 +169,7 @@ def run(api: Client, cfg) -> Checks:
     restore = (current.get("mcc_thresholds") or {}).get("gaming") or current.get("thresholds")
     c.record("gaming_default", "riskiest gaming transaction under the current thresholds", 200, before,
              "a fraud probability above 0", p > 0)
-    strict = {"medium": round(p * 0.25, 6), "review": round(p * 0.5, 6), "block": round(p * 0.9, 6), "mcc": "gaming"}
+    strict = {**strict_thresholds(p), "mcc": "gaming"}
     status, body = api.send("POST", "/admin/v1/thresholds",
                             {**strict, "requested_by": REQUESTER, "approved_by": REQUESTER, "reason": "scenario check"})
     c.record("self_approval_refused", "the requester cannot approve their own change (two-person rule)", status, body,

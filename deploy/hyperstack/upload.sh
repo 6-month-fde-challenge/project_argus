@@ -13,25 +13,11 @@ source "$(dirname "$0")/../common.sh"
 RUN="${1:?usage: bash deploy/hyperstack/upload.sh <run>}"
 DIR="training/outputs/$RUN"
 [ -f "$DIR/report.json" ] || die "no finished run $DIR (report.json missing)"
-BUCKET="$(env_get ARGUS_MODEL_BUCKET)"; KEY_ID="$(env_get ARGUS_HANDOVER_KEY_ID)"; KEY_SECRET="$(env_get ARGUS_HANDOVER_KEY_SECRET)"
-REGION="$(env_get AWS_REGION)"; REGION="${REGION:-ap-south-1}"
-[ -n "$BUCKET" ] && [ -n "$KEY_ID" ] && [ -n "$KEY_SECRET" ] \
-  || die "ARGUS_MODEL_BUCKET, ARGUS_HANDOVER_KEY_ID and ARGUS_HANDOVER_KEY_SECRET must be set in .env (python deploy/ops.py handover-env)"
+source "$(dirname "$0")/handover_cli.sh"
+handover_cli "$DIR"
 
 step "bundle.json for $RUN"
 python3 deploy/hyperstack/bundle.py "$DIR"
-
-# the AWS CLI when installed, else its official image (nothing to install on the VM)
-if command -v aws >/dev/null 2>&1; then
-  awscli() { AWS_ACCESS_KEY_ID="$KEY_ID" AWS_SECRET_ACCESS_KEY="$KEY_SECRET" AWS_SESSION_TOKEN="" AWS_REGION="$REGION" aws "$@"; }
-  SRC="$DIR"
-else
-  # AWS_ENDPOINT_URL only when set (an emulator such as Floci; never on AWS)
-  ENDPOINT=(); [ -z "${AWS_ENDPOINT_URL:-}" ] || ENDPOINT=(-e "AWS_ENDPOINT_URL=$AWS_ENDPOINT_URL")
-  awscli() { $DOCKER run --rm -e AWS_ACCESS_KEY_ID="$KEY_ID" -e AWS_SECRET_ACCESS_KEY="$KEY_SECRET" -e AWS_REGION="$REGION" \
-               "${ENDPOINT[@]}" -v "$ROOT/$DIR:/bundle:ro" amazon/aws-cli:2.27.50 "$@"; }
-  SRC="/bundle"
-fi
 DEST="s3://$BUCKET/handover/$RUN"
 step "upload $DIR -> $DEST/"
 # the same exclusions as bundle.py (EXCLUDE): checkpoints and optimizer / scheduler / RNG states stay behind

@@ -649,6 +649,7 @@ Every `argus.ps1` action prints the command it runs. `.\argus.ps1` with no argum
 | `aws-local [up\|verify\|down]` | `python deploy/local/rehearse.py <command>` (the AWS stack on Floci, no account) |
 | `clean` | `python deploy/local/test_floci.py clean` (everything local AWS testing left, the cached emulator images too) |
 | `logs [service or job id]` | `docker compose logs -f <service>` / `docker logs -f argus-job-<id>` |
+| `check [--full]` | `python deploy/check.py [--full]`: health check of this machine (Linux: `bash deploy/compose/check.sh`) |
 | `status` | containers, training jobs, images |
 | `test` | every test suite in containers (section 19) |
 | `down` | `docker compose --profile serve --profile stream --profile job down` (files on disk are kept) |
@@ -839,7 +840,11 @@ page shows the latest. On AWS a systemd timer runs it daily with `--publish` (Cl
 | Every scoring decision | `training/outputs/_scoring/audit.jsonl` (UI → Scoring → *Recent decisions*) |
 | Drift reports | `training/outputs/_scoring/drift/` (UI → Live stream) |
 | The stream | `.\argus.ps1 logs stream`; on AWS: CloudWatch `/ecs/<name>/stream` |
-| Hyperstack training | `python deploy/hyperstack/hs.py logs` (follows the VM's training log) |
+| Hyperstack training | `python deploy/hyperstack/hs.py logs` (follows the training log of the VM this machine created; more: SETUP.md D7a) |
+| An AWS retrain, live | the AWS console → **Runs** → the run (from `s3://<bucket>/handover/<run>/live/`, every minute) |
+| A failed AWS retrain | `s3://<bucket>/handover/<run>/FAILED` (exit code, last 100 log lines) and the alert e-mail |
+| A run's whole training log | `training/outputs/<run>/train.log` (Hyperstack runs; on AWS `models/<run>/train.log`) |
+| Health of this machine | `.\argus.ps1 check [--full]` |
 | The AWS GPU host | CloudWatch `/ec2/<name>/gpu-host`; `journalctl` through SSM ([deploy/README.md](deploy/README.md)) |
 | Rule / threshold / deployment changes | `training/outputs/_scoring/changelog.jsonl` (UI → Rules & policy) |
 | Experiments and model versions | MLflow http://localhost:5000 (UI → Registry) |
@@ -1001,26 +1006,74 @@ There is one production code path. The only other profile is the **test** profil
 
 ## 26. Folder layout
 
+Five parts, one folder each, plus the operations tooling in `deploy/`. Each part builds one image and has its own
+tests; nothing imports across parts except the feature library (`training/argus_features`, shared by training and
+serving) and the run-status rule (`training/argus_ft/run_status.py`, copied into the platform, checked by a test).
+
 ```
 argus_solution/
-  README.md  SETUP.md  CLAUDE.md
-  argus.ps1             the command wrapper (Windows; CRLF)
-  docker-compose.yml    every local service; profiles: default | serve | stream | job
-  .env.example          template for .env (secrets; .env itself is git-ignored)
-  training/             argus_ft (the ladder, stages/, events, data, bundle, run_status) + argus_features (the
-                        feature library shared with serving) + configs/  -> image argus-training
-    data/  outputs/  .hf_cache/     runtime state, bind-mounted (not in the image)
-  scoring_api/          argus_api (CRD 10 / LLD 2-6: features, scorer, vLLM client, rules, explainer, audit, drift)
-                        + tests/  -> image argus-scoring (built on argus-training)
-  platform/             FastAPI control plane: app/core, app/infra, app/features/<area> + tests/  -> argus-platform
-  frontend/             React 19 + Vite + TypeScript: src/app, src/shared, src/features/<page>  -> argus-frontend
-  stream/               argus_stream: Kinesis producer + scorer + /live API + tests  -> image argus-stream
-  deploy/               README.md (runbook), common.sh, compose/ (Linux Docker host scripts), hyperstack/ (training
-                        VM: hs.py, *.sh), terraform/ (AWS stack, lambda/, templates/, bootstrap/), ops.py, agent.py,
-                        ops_actions.json, local/ (AWS rehearsal), images/ (MLflow image), tests/
-  .github/workflows/    ci.yml (every suite), deploy.yml (main -> AWS via OIDC), destroy.yml
-
-outside this repo, in the parent folder 01_argus/ (the separate `argus` repo):
-  client_docs/          client documents, mounted read-only into the platform (Docs page)
-  day_wise/             write-ups; day_wise/part_03/diagrams is mounted for the Docs page
+|-- README.md                 what is built, why, and how it fits together (this file)
+|-- SETUP.md                  from an empty machine to each scenario, step by step; command reference (part H)
+|-- CLAUDE.md                 the rules for working on this repository
+|-- ARGUS_Architecture.pptx   the architecture deck (local, Hyperstack, AWS; every component and connection)
+|-- argus.ps1                 THE command on Windows (CRLF): .\argus.ps1 with no arguments lists the actions
+|-- docker-compose.yml        every local service; profiles: default | serve | stream | job
+|-- .env.example              template of .env (secrets; .env itself is git-ignored and never committed)
+|
+|-- training/                 the model training ladder (17 stages)                  -> image argus-training
+|   |-- argus_ft/             pipeline.py (the ladder), stages/, data + Supabase sync, bundle, run_status, events
+|   |-- argus_features/       the feature library: the same code computes features in training and in serving
+|   |-- configs/              base.yaml, prod_a100.yaml (production), smoke.yaml (the test profile)
+|   |-- tests/
+|   |-- data/                 the dataset, downloaded by `sync`                       (git-ignored)
+|   `-- outputs/              one folder per run: training/outputs/<run>/ (models, report.json, bundle.json)
+|       |-- _logs/            train.log and the UI's job logs                         (git-ignored)
+|       `-- _deploy/          hs.py state: the Hyperstack VM of this machine, its SSH host key (git-ignored)
+|
+|-- scoring_api/              Fraud Model API :8080 (CRD 10, LLD 2-6): features, scorer, rules, explainer, audit,
+|                             drift; talks to the vLLM scorer and explainer and to Redis -> image argus-scoring
+|-- platform/                 control plane API :8090: app/core, app/infra, app/features/<area> -> argus-platform
+|-- frontend/                 the UI (React + Vite), served by nginx :3000; src/features/<page> -> argus-frontend
+|-- stream/                   real-time stream: Kinesis producer + consumer, calls the scoring API, /live API
+|                                                                                     -> image argus-stream
+|
+|-- deploy/                   operating it: on this machine, on Hyperstack, on AWS
+|   |-- README.md             the operations runbook
+|   |-- check.py              health check of this machine (.\argus.ps1 check, compose/check.sh, UI Health check)
+|   |-- agent.py              the operations agent: runs the UI's Operations / Settings actions on this machine
+|   |-- ops_actions.json      every UI action and the exact command it runs (Windows and Linux)
+|   |-- ops_catalog.py        validates and renders those actions (shared by the agent and the platform)
+|   |-- ops.py                AWS: check, up, deploy, images, secrets, serve, retrain, users, status, down, audit
+|   |-- common.sh             shared by the shell scripts: profiles, ports, .env helpers
+|   |-- compose/              Linux Docker host: serve.sh, apply.sh, check.sh (wrapper of check.py)
+|   |-- hyperstack/           training VMs: hs.py (API + SSH, from any OS), hyperstack_api.py, and the scripts
+|   |                         that run ON the VM: setup_vm.sh, train.sh, upload.sh, report_failure.sh, check.sh
+|   |-- terraform/            the AWS stack (*.tf), lambda/ (registrar, retrain + reaper, weekly report),
+|   |                         templates/ (the GPU host's compose file and scripts), bootstrap/ (state bucket, CI role)
+|   |-- local/                AWS without an account: rehearse.py (the real Terraform on Floci), test_floci.py
+|   |                         (the tests' throwaway emulator), dockerclean.py, floci_override.tf
+|   |-- images/mlflow/        the MLflow image used on AWS
+|   `-- tests/                the deploy suite (scripts, agent, ops, Lambdas, Terraform rehearsal, check)
+|
+|-- docs/                     README.md (where the design write-ups live); architecture/ (the deck's icons and
+|                             its build script)
+`-- .github/workflows/        ci.yml (every suite on every push), deploy.yml (main -> AWS via OIDC), destroy.yml
 ```
+
+Outside this repository, in the parent folder `01_argus/` (the separate `argus` repository):
+
+```
+client_docs/                  the five client documents, mounted read-only into the platform (Docs page)
+day_wise/                     write-ups; day_wise/part_03/diagrams is mounted for the Docs page
+```
+
+**Which command touches which folder**
+
+| You run | It uses | Where it runs |
+|---|---|---|
+| `.\argus.ps1 build / up / serve / stream / test / check` | `docker-compose.yml`, the five parts, `deploy/check.py` | this machine |
+| `.\argus.ps1 train smoke` | `training/` | this machine's GPU |
+| `python deploy/hyperstack/hs.py pipeline ...` | `deploy/hyperstack/` (+ `training/` copied to the VM) | Hyperstack (driven from here) |
+| `.\argus.ps1 aws-local up` | `deploy/local/`, `deploy/terraform/` | Floci on this machine |
+| `python deploy/ops.py up / deploy / ...` | `deploy/ops.py`, `deploy/terraform/` | AWS ap-south-1 |
+| the UI's Operations page | `deploy/agent.py` -> `deploy/ops_actions.json` -> the same commands | this machine |

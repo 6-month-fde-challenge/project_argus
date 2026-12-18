@@ -197,8 +197,9 @@ copy goes through the same registrar.
 
 **Scheduled retraining** (`TF_VAR_retrain_enabled=true`, then `python deploy/ops.py secrets`): EventBridge starts the
 retrain Lambda monthly (`argus_<yyyymm>`) and quarterly (`argus_<yyyymm>_q`). It creates the VM with a cloud-init
-script that trains and uploads; the reaper (every 30 min) deletes the VM once `bundle.json` landed, or after
-`training_max_hours` (30). One training VM at a time. By hand: `python deploy/ops.py retrain start --profile prod`.
+script that trains and uploads; the reaper (every 30 min) deletes the VM once `bundle.json` landed, once the VM
+reported a failure (`handover/<run>/FAILED`: exit code + the last 100 log lines, e-mailed with the alert), or after
+`training_max_hours` (30). These VMs accept no SSH: the `FAILED` file and the e-mail show why a run failed. One training VM at a time. By hand: `python deploy/ops.py retrain start --profile prod`.
 
 ## 6. Script reference
 
@@ -206,16 +207,19 @@ script that trains and uploads; the reaper (every 30 min) deletes the VM once `b
 
 | Command | Does |
 |---|---|
-| `hs.py pipeline --profile prod\|smoke [--keep-vm] [--run-name R]` | the whole run (create → push → setup → train → upload → download → delete) |
+| `hs.py pipeline --profile prod\|smoke [--keep-vm] [--run-name R] [--replace]` | the whole run (create → push → setup → train → upload → download → delete); refuses a local run of the same name unless `--replace` |
 | `hs.py create --profile P` / `status` / `list [--images]` / `delete [-y]` | the VM (state in `training/outputs/_deploy/hyperstack_vm.json`) |
 | `hs.py push` / `setup --profile P` / `check [--full]` | code + training settings to the VM / `setup_vm.sh` / `check.sh` on it |
 | `hs.py train --profile P [--wait] [--no-upload] [--run-name R]` / `logs` | start training in tmux / follow it |
-| `hs.py upload R` / `download R` / `handover R` / `ssh` | VM → S3 hand-over / VM → laptop / laptop → S3 hand-over / a shell |
-| `pipeline.sh`, `vm.sh <cmd>`, `bundle.sh download\|upload\|handover R` | the same, as bash wrappers (`PROFILE`, `KEEP_VM`, `RUN_NAME`) |
+| `hs.py upload R` / `download R [--replace]` / `handover R` / `ssh` | VM → S3 hand-over / VM → laptop (checked, never mixed with a local run) / laptop → S3 hand-over / a shell |
+| `pipeline.sh`, `vm.sh <cmd>`, `bundle.sh download\|upload\|handover R` | the same, as bash wrappers (`PROFILE`, `KEEP_VM`, `RUN_NAME`, `REPLACE`) |
 
 **On the training VM:** `setup_vm.sh` (Docker + NVIDIA toolkit, `.env`, trainer image, data + model prefetch),
 `train.sh` (tmux `train`; `UPLOAD_ONLY=1 bash train.sh <run>` uploads an existing run), `upload.sh <run>`,
-`check.sh [--full]`, `bundle.py <run dir> [--verify]`.
+`live_upload.sh <run> [--loop]` (the run's progress every minute -> `handover/<run>/live/`, which the AWS console
+shows live; started by `train.sh` when the hand-over is set), `report_failure.sh <run> <code>` (a failed run -> `handover/<run>/FAILED`; called by `train.sh` and the retrain
+Lambda's cloud-init), `handover_cli.sh` (the upload-only key's AWS CLI, shared), `check.sh [--full]`,
+`bundle.py <run dir> [--verify]`.
 
 **Laptop / CI → AWS: `deploy/ops.py`**
 
@@ -230,7 +234,7 @@ script that trains and uploads; the reaper (every 30 min) deletes the VM once `b
 
 **Linux Docker host (no AWS, a workstation running the compose stack):** `deploy/compose/serve.sh <run>|stop` (start
 the stack and serve a run / stop serving), `apply.sh <services>` (recreate services after a `.env` change),
-`check.sh [--full]` (health check). Windows: `argus.ps1 serve`, `apply`, `status`.
+`check.sh [--full]` (health check: runs `deploy/check.py`). Windows: `argus.ps1 serve`, `apply`, `check`, `status`.
 
 **Terraform: `deploy/terraform/`** network · alb (ALB, certificate, Cognito) · ecs (ECR, SSM, IAM, ECS services) ·
 gpu (+ `templates/`) · rds · storage (S3, KMS, hand-over key) · secrets · kinesis (+ Firehose) · lambda (+ `lambda/`) ·
@@ -282,6 +286,10 @@ What it checks (PASS / FAIL each, exit 1 on any FAIL):
   and no service (S3, Kinesis, Firehose, Lambda, SNS, SQS, secrets, ECS, ECR, RDS, alarms, dashboards, log groups,
   schedules, SSM, IAM, load balancers, KMS aliases, VPCs) may list anything of the stack. `up --keep` skips it;
   `destroy` runs it later.
+- **web console (opt-in)**: `up --ui` also enables Floci's console (`FLOCI_UI_ENV` in `rehearse.py`: image
+  `floci/floci-ui:0.11.0` pinned, container `floci-aws-argus-aws-local-ui`, published on 127.0.0.1:4500 only, stopped
+  with the emulator). Open http://127.0.0.1:4566/_floci/ui; it starts on the first visit. `down` removes it; `clean`
+  removes its image. Without `--ui` it stays off.
 
 Floci runs RDS, ECR, the Lambda functions and EC2 instances as real containers; `down` removes them with their
 volumes, the Docker networks Floci made for EC2, the emulator, the stream task and the state (it fails if anything is

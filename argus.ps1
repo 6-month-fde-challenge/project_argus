@@ -18,9 +18,10 @@
     .\argus.ps1 hyperstack <command>   train on Hyperstack (API-created VM): pipeline | create | status | push | setup |
                                        check | train | logs | upload | download | handover | ssh | delete
     .\argus.ps1 aws <command>          AWS: check | up | deploy | serve <run> | retrain | user | status | down | audit ...
-    .\argus.ps1 aws-local [up [--keep]|verify|destroy|down]  rehearse the AWS stack on Floci, then destroy it (deploy/README.md)
+    .\argus.ps1 aws-local [up [--keep] [--ui]|verify|destroy|down]  rehearse the AWS stack on Floci, then destroy it; --ui: Floci's web console (deploy/README.md)
     .\argus.ps1 logs [service]         follow logs (platform, frontend, mlflow, scoring, explainer, stream, or a job id)
     .\argus.ps1 status                 containers, images and the latest platform jobs
+    .\argus.ps1 check [--full]         health check: GPU, Docker, .env keys, data, images, runs, services (deploy/check.py)
     .\argus.ps1 test                   every suite in containers, AWS on a throwaway Floci; leaves nothing behind
     .\argus.ps1 clean                  remove everything local AWS testing left, the cached emulator images too
     .\argus.ps1 down                   stop everything (outputs, data and models stay on disk)
@@ -239,6 +240,7 @@ switch ($Action) {
     elseif ($Arg1 -match "^[0-9a-f]{10}$") { Run "docker logs -f argus-job-$Arg1" }
     else { Run "docker compose --profile serve --profile stream logs -f --tail 200 $Arg1" }
   }
+  "check" { Run ("python deploy/check.py " + $(if ($Arg1) { $Arg1 } else { "" })) }
   "status" {
     Run "docker compose --profile serve --profile stream ps -a"
     # training jobs: read the labels from JSON (a quoted Go template does not survive Windows argument quoting)
@@ -260,7 +262,8 @@ switch ($Action) {
       # plain docker run (compose run would leave its project network behind); the code read-only, no .env
       $code = ("argus_ft", "argus_features", "configs", "tests", "pytest.ini" | ForEach-Object { "-v `"${PWD}/training/${_}:/workspace/${_}:ro`"" }) -join " "
       Run "docker run --rm -e CUDA_VISIBLE_DEVICES= -e PYTHONDONTWRITEBYTECODE=1 $code argus-training:latest sh -c `"pip install -q pytest==9.2.0 && python -m pytest -q -p no:cacheprovider tests`""
-      Run "docker run --rm $aws -v `"${PWD}/scoring_api/tests:/workspace/tests:ro`" -v `"${PWD}/training/argus_ft:/workspace/argus_ft:ro`" -v `"${PWD}/training/argus_features:/workspace/argus_features:ro`" -e CUDA_VISIBLE_DEVICES= -e PYTHONDONTWRITEBYTECODE=1 argus-scoring:latest sh -c `"pip install -q pytest==9.2.0 && python -m pytest -q -p no:cacheprovider tests`""
+      # the checkout's scoring code over the image's copy, so the tests never run stale code
+      Run "docker run --rm $aws -v `"${PWD}/scoring_api/argus_api:/workspace/argus_api:ro`" -v `"${PWD}/scoring_api/tests:/workspace/tests:ro`" -v `"${PWD}/training/argus_ft:/workspace/argus_ft:ro`" -v `"${PWD}/training/argus_features:/workspace/argus_features:ro`" -e CUDA_VISIBLE_DEVICES= -e PYTHONDONTWRITEBYTECODE=1 argus-scoring:latest sh -c `"pip install -q pytest==9.2.0 && python -m pytest -q -p no:cacheprovider tests`""
       Run "docker build -q --build-arg WITH_TESTS=true --build-arg PIP_INDEX_URL=$index -t argus-stream:test ./stream"
       Run "docker run --rm $aws argus-stream:test python -m pytest -q"
       # the whole checkout, read-only, as CI runs it: the deploy tests also read training/, stream/ and docker-compose.yml

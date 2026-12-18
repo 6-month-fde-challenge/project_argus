@@ -33,11 +33,13 @@
     },
     "pipeline": {
       "label": "Train on Hyperstack (whole run)", "group": "Hyperstack", "approval": null, "timeout_min": null,
-      "description": "Creates the training VM (Hyperstack API), copies the code and the training settings, sets it up, trains the profile, uploads the bundle to the AWS hand-over (when set), downloads a laptop copy and deletes the VM (deploy/hyperstack/hs.py pipeline).",
+      "description": "Creates the training VM (Hyperstack API), copies the code and the training settings, sets it up, trains the profile, uploads the bundle to the AWS hand-over (when set), downloads a laptop copy and deletes the VM (deploy/hyperstack/hs.py pipeline). It does not start when training/outputs/<run> already exists here, unless replace is ticked. The training log appears here while it runs.",
       "params": {"profile": {"type": "vm_profile", "required": true, "label": "profile"},
-                 "keep_vm": {"type": "bool", "label": "keep the VM afterwards"}},
-      "linux": ["python3", "deploy/hyperstack/hs.py", "pipeline", "--profile", "{profile}", "{keep_vm?--keep-vm}"],
-      "windows": ["python", "deploy/hyperstack/hs.py", "pipeline", "--profile", "{profile}", "{keep_vm?--keep-vm}"]
+                 "run_name": {"type": "run_name", "label": "run name (empty: the profile's)"},
+                 "keep_vm": {"type": "bool", "label": "keep the VM afterwards"},
+                 "replace": {"type": "bool", "label": "replace a local copy of the same name"}},
+      "linux": ["python3", "deploy/hyperstack/hs.py", "pipeline", "--profile", "{profile}", "--run-name={run_name}", "{keep_vm?--keep-vm}", "{replace?--replace}"],
+      "windows": ["python", "deploy/hyperstack/hs.py", "pipeline", "--profile", "{profile}", "--run-name={run_name}", "{keep_vm?--keep-vm}", "{replace?--replace}"]
     },
     "hs_status": {
       "label": "Training VM status", "group": "Hyperstack", "approval": null, "timeout_min": 5,
@@ -56,9 +58,10 @@
     "hs_download": {
       "label": "Download a run from the VM", "group": "Hyperstack", "approval": null, "timeout_min": 120,
       "description": "The run's bundle (models, calibrators, reports; no checkpoints) from the training VM to training/outputs/<run> here, every file checked against bundle.json.",
-      "params": {"run": {"type": "run_name", "required": true, "label": "run on the VM"}},
-      "linux": ["python3", "deploy/hyperstack/hs.py", "download", "{run}"],
-      "windows": ["python", "deploy/hyperstack/hs.py", "download", "{run}"]
+      "params": {"run": {"type": "run_name", "required": true, "label": "run on the VM"},
+                 "replace": {"type": "bool", "label": "replace a local copy of the same name"}},
+      "linux": ["python3", "deploy/hyperstack/hs.py", "download", "{run}", "{replace?--replace}"],
+      "windows": ["python", "deploy/hyperstack/hs.py", "download", "{run}", "{replace?--replace}"]
     },
     "hs_upload": {
       "label": "Upload a run from the VM to AWS", "group": "Hyperstack", "approval": null, "timeout_min": 120,
@@ -83,10 +86,10 @@
     },
     "check": {
       "label": "Health check", "group": "Health", "approval": null, "timeout_min": 45,
-      "description": "This machine: GPU, disk, Docker, .env, data, images, runs and services (Linux full: also CUDA in the image, model access and the test suites).",
+      "description": "This machine: GPU, disk, Docker, .env keys (presence only), data, images, runs and services (deploy/check.py). Full: also CUDA in the training image, model access and the platform and stream tests; their test images are removed afterwards.",
       "params": {"full": {"type": "bool", "label": "full check"}},
-      "linux": ["bash", "deploy/compose/check.sh", "{full?--full}"],
-      "windows": ["argus.ps1", "status"]
+      "linux": ["python3", "deploy/check.py", "{full?--full}"],
+      "windows": ["argus.ps1", "check", "{full?--full}"]
     },
     "scenarios": {
       "label": "API scenarios (CRD 10 / LLD 6)", "group": "Health", "approval": null, "timeout_min": 20,
@@ -124,10 +127,12 @@
     },
     "aws_local": {
       "label": "Rehearse the AWS stack locally", "group": "Stream", "approval": null, "timeout_min": 30,
-      "description": "Applies the real Terraform stack to an AWS emulator (Floci, no account), runs the stream task from its task definition, pushes traffic, checks the result, then runs terraform destroy and checks nothing is left (deploy/local/rehearse.py). 'down' removes the emulator.",
-      "params": {"command": {"type": "choice", "required": true, "label": "command", "options": ["up", "verify", "destroy", "down"], "default": "up"}},
-      "linux": ["python3", "deploy/local/rehearse.py", "{command}"],
-      "windows": ["argus.ps1", "aws-local", "{command}"]
+      "description": "Applies the real Terraform stack to an AWS emulator (Floci, no account), runs the stream task from its task definition, pushes traffic, checks the result, then runs terraform destroy and checks nothing is left (deploy/local/rehearse.py). 'down' removes the emulator. Tick 'keep' to leave the stack up for inspection; tick 'Floci web console' to browse the emulated AWS at http://127.0.0.1:4566/_floci/ui ('down' removes its container too).",
+      "params": {"command": {"type": "choice", "required": true, "label": "command", "options": ["up", "verify", "destroy", "down"], "default": "up"},
+                 "keep": {"type": "bool", "label": "keep the stack (no destroy), for inspection"},
+                 "ui": {"type": "bool", "label": "Floci web console (http://127.0.0.1:4566/_floci/ui)"}},
+      "linux": ["python3", "deploy/local/rehearse.py", "{command}", "{keep?--keep}", "{ui?--ui}"],
+      "windows": ["argus.ps1", "aws-local", "{command}", "{keep?--keep}", "{ui?--ui}"]
     },
     "local_clean": {
       "label": "Clean up local AWS testing", "group": "Stream", "approval": null, "timeout_min": 15,

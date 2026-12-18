@@ -5,13 +5,15 @@ Payloads (the console invokes it synchronously; the EventBridge schedules and th
    "reason": ".."}                         -> {"ok": true, "vm_id", "vm_name", "status"} | {"ok": false, "error"}
   {"action": "status"}                      -> {"vms": [{"id", "name", "status", "created_at", "run_name", "profile"}]}
   {"action": "stop", "vm_id": <id>}         -> {"ok": true} | {"ok": false, "error"}
-  {"action": "reap"}                        -> deletes VMs whose bundle reached S3, or that ran past the time limit
+  {"action": "reap"}                        -> deletes VMs whose bundle reached S3, that reported a failure
+                                               (handover/<run>/FAILED), or that ran past the time limit
 
 A started VM gets a cloud-init script that downloads the training code (presigned S3 URL) and its .env (presigned,
 written by this function from the <name>/training secret, deleted by the reaper), sets up the VM, trains the profile
 and uploads the bundle to the hand-over prefix with the upload-only key. The VM never holds the Hyperstack key: the
 reaper (every 30 min) deletes it once the bundle is in S3 (handover/<run>/bundle.json or models/<run>/bundle.json),
-or once it has run longer than TRAINING_MAX_HOURS (overrun guard). One training VM at a time.
+once the VM reported a failure (handover/<run>/FAILED: exit code + last log lines, e-mailed with the alert), or once
+it has run longer than TRAINING_MAX_HOURS (overrun guard). One training VM at a time. HF_TOKEN is optional.
 """
 from __future__ import annotations
 
@@ -25,7 +27,9 @@ import boto3
 
 from hyperstack_api import Hyperstack, HyperstackError, run_of, vm_name
 
-PREFIX = "argus-train"
+PREFIX = "argus-train"            # VMs this Lambda creates: the reaper and the console's status act on these only
+LAPTOP_PREFIX = "argus-laptop"    # VMs hs.py creates from an operator's machine: never reaped from here (hs.py
+                                  # deletes them itself); they only count for "one training VM at a time"
 RUN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,62}$")
 PROFILES = ("prod", "smoke")
 BUCKET = os.environ["MODEL_BUCKET"]
@@ -68,6 +72,34 @@ def _exists(key: str) -> bool:
         return False
 
 
+def _failure(run_names: set[str], since: datetime | None) -> str | None:
+    """handover/<run>/FAILED written by this VM (report_failure.sh: the exit code and the last log lines), or None.
+    A report older than the VM belongs to an earlier run of the same name and is ignored."""
+    for n in run_names:
+        try:
+            obj = s3.get_object(Bucket=BUCKET, Key=f"handover/{n}/FAILED")
+        except s3.exceptions.ClientError:
+            continue
+        if since is None or obj["LastModified"] >= since:
+            return obj["Body"].read(64 * 1024).decode(errors="replace")
+    return None
+
+
+def _forget_env(run_names: set[str]) -> None:
+    """Delete retrain/<run>/env (the VM's .env: Supabase key, upload key) with every version: the bucket is versioned,
+    and a plain delete would only hide it. The VM downloaded it at boot; nothing needs it afterwards."""
+    for n in run_names:
+        key = f"retrain/{n}/env"
+        try:
+            listed = s3.list_object_versions(Bucket=BUCKET, Prefix=key)
+        except s3.exceptions.ClientError:          # versions not listable: a plain delete is all that is possible
+            s3.delete_object(Bucket=BUCKET, Key=key)
+            continue
+        for v in listed.get("Versions", []) + listed.get("DeleteMarkers", []):
+            if v["Key"] == key:                    # nothing there: nothing is written (no stray delete marker)
+                s3.delete_object(Bucket=BUCKET, Key=key, VersionId=v["VersionId"])
+
+
 def _created(vm: dict) -> datetime | None:
     raw = vm.get("created_at") or ""
     for fmt in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
@@ -101,6 +133,9 @@ def _user_data(code_url: str, env_url: str, profile: str, run: str) -> str:
 exec > >(tee -a /var/log/argus-train.log) 2>&1
 set -eux
 mkdir -p /home/ubuntu/argus && cd /home/ubuntu/argus
+# a setup error is reported to s3://<bucket>/handover/<run>/FAILED (as ubuntu: no root-owned files); the reaper then
+# deletes this VM within 30 minutes. Training itself reports its own failures (train.sh).
+trap 'c=$?; [ -f deploy/hyperstack/report_failure.sh ] && sudo -u ubuntu bash deploy/hyperstack/report_failure.sh {run} $c /var/log/argus-train.log' ERR
 for i in 1 2 3 4 5; do curl -fsSL '{code_url}' | tar xz && break || sleep 20; done
 curl -fsSL '{env_url}' -o .env && chmod 600 .env
 chown -R ubuntu:ubuntu /home/ubuntu/argus
@@ -119,14 +154,14 @@ def start(event: dict) -> dict:
         return {"ok": False, "error": f"run {run} is already registered: choose another run name"}
     sec = _secret()
     api = _api(sec)
-    running = api.vms(PREFIX)
+    running = api.vms(PREFIX) + api.vms(LAPTOP_PREFIX)
     if running:
         return {"ok": False, "error": f"a training VM is already running ({running[0].get('name')}): one at a time"}
     code_key = ssm.get_parameter(Name=CODE_PARAM)["Parameter"]["Value"]
     if code_key in ("", "none") or not _exists(code_key):
         return {"ok": False, "error": "no code tarball in S3 yet: run python deploy/ops.py deploy"}
     missing = [k for k in ("SUPABASE_URL", "SUPABASE_KEY", "ARGUS_HANDOVER_KEY_ID", "ARGUS_HANDOVER_KEY_SECRET")
-               if not sec.get(k)] + (["HF_TOKEN"] if profile == "prod" and not sec.get("HF_TOKEN") else [])
+               if not sec.get(k)]   # HF_TOKEN is optional: the shipped profiles train ungated models only
     if missing:
         return {"ok": False, "error": f"the training secret lacks {', '.join(missing)}: run python deploy/ops.py secrets"}
 
@@ -162,6 +197,8 @@ def stop(event: dict) -> dict:
     if str(vm_id) not in names:
         return {"ok": False, "error": f"no training VM {vm_id}"}
     api.delete_vm(vm_id)
+    run = run_of(PREFIX, names[str(vm_id)])
+    _forget_env({run, run.replace("_", "-")})
     _notify(f"ARGUS training VM deleted: {names[str(vm_id)]}", f"Stopped by {event.get('requested_by', 'the console')}.")
     return {"ok": True}
 
@@ -179,13 +216,21 @@ def reap(_event: dict) -> dict:
         landed = any(_exists(f"handover/{n}/bundle.json") or _exists(f"models/{n}/bundle.json") for n in names)
         hours = (now - created).total_seconds() / 3600 if created else 0.0
         failed = (vm.get("status") or "").upper() == "ERROR"
-        if landed or failed or hours > MAX_HOURS:
+        report = None if landed else _failure(names, created)
+        if landed or failed or report is not None or hours > MAX_HOURS:
             api.delete_vm(vm["id"])
-            for n in names:
-                s3.delete_object(Bucket=BUCKET, Key=f"retrain/{n}/env")
-            why = "bundle uploaded" if landed else ("VM in ERROR" if failed else f"over {MAX_HOURS:.0f} h (overrun guard)")
+            _forget_env(names)
+            if landed:
+                why = "bundle uploaded"
+            elif report is not None:
+                code = re.search(r"^exit code: (\d+)", report, re.M)
+                why = f"training failed (exit code {code.group(1) if code else '?'})"
+            else:
+                why = "VM in ERROR" if failed else f"over {MAX_HOURS:.0f} h (overrun guard)"
             deleted.append({"name": d["name"], "why": why})
-            _notify(f"ARGUS training VM deleted: {d['name']}", f"Run {run}: {why}.")
+            detail = (f"\n\nThe VM's report (s3://{BUCKET}/handover/{run}/FAILED, kept 14 days):\n\n{report}"
+                      if report is not None else "")
+            _notify(f"ARGUS training VM deleted: {d['name']}", f"Run {run}: {why}.{detail}")
     return {"ok": True, "deleted": deleted}
 
 

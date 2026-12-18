@@ -69,7 +69,8 @@ def test_validation_rejects_anything_the_catalogue_does_not_allow(repo):
     for bad in ("nope", "prod_a100", "smoke; id"):       # Hyperstack trains prod or smoke, nothing else
         with pytest.raises(cat.ActionError):
             cat.validate(actions, "pipeline", {"profile": bad}, repo)
-    assert cat.validate(actions, "pipeline", {"profile": "prod"}, repo) == {"profile": "prod", "keep_vm": False}
+    assert cat.validate(actions, "pipeline", {"profile": "prod"}, repo) == {"profile": "prod", "run_name": None,
+                                                                       "keep_vm": False, "replace": False}
     # a run that exists only on the training VM / in S3: a valid name is enough, never a path or a reserved name
     assert cat.validate(actions, "hs_download", {"run": "argus_202612"}, repo)["run"] == "argus_202612"
     assert cat.validate(actions, "aws_serve", {"run": "argus_202612"}, repo)["run"] == "argus_202612"
@@ -97,7 +98,7 @@ def test_commands_are_rendered_the_same_way_the_ui_shows_them(repo):
     assert cat.preview(argv, {}, "windows") == ".\\argus.ps1 apply scoring platform"
 
     p = cat.validate(actions, "check", {}, repo)
-    assert cat.render(actions, "check", p, "linux")[0] == ["bash", "deploy/compose/check.sh"]  # no --full
+    assert cat.render(actions, "check", p, "linux")[0] == ["python3", "deploy/check.py"]  # no --full
     p = cat.validate(actions, "hs_check", {"full": True}, repo)
     assert cat.render(actions, "hs_check", p, "linux")[0] == ["python3", "deploy/hyperstack/hs.py", "check", "--full"]
     p = cat.validate(actions, "scenarios", {"config": "configs/prod_a100.yaml"}, repo)
@@ -105,6 +106,18 @@ def test_commands_are_rendered_the_same_way_the_ui_shows_them(repo):
     assert argv[-4:] == ["--config", "configs/prod_a100.yaml", "--url", "http://localhost:8080"] and "--run" not in argv
     p = cat.validate(actions, "prefetch", {"profile": "prod_a100"}, repo)
     assert "configs/prod_a100.yaml" in cat.render(actions, "prefetch", p, "linux")[0]
+
+
+def test_the_rehearsal_action_opens_the_floci_web_console_only_when_asked(repo):
+    """Floci's web console is opt-in: the UI's Rehearse action passes --ui (and --keep) only when ticked, the same
+    flags as `.\\argus.ps1 aws-local up --keep --ui`."""
+    actions = real_actions()
+    p = cat.validate(actions, "aws_local", {"command": "up"}, repo)
+    assert cat.render(actions, "aws_local", p, "linux")[0] == ["python3", "deploy/local/rehearse.py", "up"]
+    p = cat.validate(actions, "aws_local", {"command": "up", "keep": True, "ui": True}, repo)
+    assert cat.render(actions, "aws_local", p, "linux")[0] == ["python3", "deploy/local/rehearse.py", "up", "--keep", "--ui"]
+    argv, _ = cat.render(actions, "aws_local", p, "windows")
+    assert argv == cat.POWERSHELL + ["aws-local", "up", "--keep", "--ui"]
 
 
 def test_a_zero_is_a_value_not_an_empty_one():

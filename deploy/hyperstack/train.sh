@@ -49,12 +49,20 @@ RUNNER="$ROOT/$LOGS/.train_runner.sh"  # what tmux runs: exact argv, any quoting
 {
   echo "#!/usr/bin/env bash"
   printf 'cd %q\n' "$ROOT"
+  # with the hand-over set: the run's progress to S3 every minute while it trains (the AWS console shows it live)
+  [ "$UPLOAD" = "1" ] && printf 'bash deploy/hyperstack/live_upload.sh %q --loop >/dev/null 2>&1 & live=$!\n' "$RUN"
   printf '{ echo %q; %s; } 2>&1 | tee -a %q\n' "> ${CMD[*]}" "$(printf '%q ' "${CMD[@]}")" "$LOG"
   echo 'code=${PIPESTATUS[0]}'
+  # the training log goes with the run (bundle, laptop copy, models/<run>/train.log on AWS)
+  printf '[ -d %q ] && cp %q %q\n' "training/outputs/$RUN" "$LOG" "training/outputs/$RUN/train.log"
   if [ "$UPLOAD" = "1" ]; then
+    printf 'kill "$live" 2>/dev/null; wait "$live" 2>/dev/null; bash deploy/hyperstack/live_upload.sh %q >/dev/null 2>&1\n' "$RUN"
     # a finished run is handed over even when acceptance said NO-GO: the registrar records it as rejected
     printf 'if [ -f %q ]; then bash deploy/hyperstack/upload.sh %q 2>&1 | tee -a %q; up=${PIPESTATUS[0]}; [ "$code" = 0 ] && code=$up; fi\n' \
       "training/outputs/$RUN/report.json" "$RUN" "$LOG"
+    # a failed run (no report, a failed stage, a failed upload) is reported to s3://.../handover/<run>/FAILED: the
+    # retrain Lambda's reaper deletes the VM within 30 minutes and e-mails the log lines
+    printf '[ "$code" = 0 ] || bash deploy/hyperstack/report_failure.sh %q "$code" %q 2>&1 | tee -a %q\n' "$RUN" "$LOG" "$LOG"
   fi
   printf 'echo "[train.sh] finished with exit code $code" | tee -a %q\n' "$LOG"
 } > "$RUNNER"

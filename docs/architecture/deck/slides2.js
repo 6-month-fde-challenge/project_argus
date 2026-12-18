@@ -1,0 +1,279 @@
+// Slides 3-8: scenarios, network, a scoring request, the GPU host, the stream, training.
+const { C } = require("./lib");
+
+// a panel of short facts on the right (title + bullet lines)
+function facts(d, s, x, y, w, h, title, lines, o = {}) {
+  s.addShape(d.S.RECTANGLE, { x, y, w, h, fill: { color: o.fill || C.paper }, line: { color: o.fill || C.paper } });
+  d.text(s, title, x + 0.15, y + 0.1, w - 0.3, 0.3, { fontSize: 11, bold: true, color: o.color || C.ink });
+  s.addText(lines.map((t, i) => ({ text: t, options: { bullet: { indent: 10 }, breakLine: i < lines.length - 1 } })),
+    { x: x + 0.12, y: y + 0.42, w: w - 0.25, h: h - 0.5, fontFace: "Calibri", fontSize: o.fs || 9.5, color: C.text,
+      valign: "top", margin: 0, paraSpaceAfter: 3, isTextBox: true });
+}
+
+// ------------------------------------------------------------------ 3. where each part runs
+function scenarios(pres, d, n) {
+  const s = pres.addSlide();
+  d.title(s, "Four ways to run it", "The same code everywhere; only where training and serving happen changes");
+  const cols = [
+    { id: "S1", name: "Laptop only", color: C.local, icons: ["laptop", "docker", "nvidia"],
+      rows: [["Trains", "laptop GPU, smoke profile (~1 h)"], ["Serves", "laptop: Fraud Model API, vLLM, Redis"],
+        ["AWS", "none"], ["Stream", "Kinesis on Floci"], ["Cost", "₹0"]],
+      cmd: ".\\argus.ps1 train smoke\n.\\argus.ps1 serve smoke" },
+    { id: "S2", name: "Laptop + AWS rehearsal", color: "00A4A6", icons: ["laptop", "floci-mark", "terraform"],
+      rows: [["Trains", "laptop (or reuse S1)"], ["Serves", "laptop, as in S1"], ["AWS", "the real Terraform applied to Floci, checked, destroyed"],
+        ["Stream", "the AWS stream task, on Floci"], ["Cost", "₹0"]],
+      cmd: ".\\argus.ps1 aws-local up" },
+    { id: "S3", name: "Hyperstack training,\nlocal serving", color: C.hs, icons: ["laptop", "hyperstack-mark", "floci-mark"],
+      rows: [["Trains", "Hyperstack A100, prod profile (~7.5-10 h)"], ["Serves", "laptop (the distilled students, ~2 GB)"],
+        ["AWS", "Floci rehearsal, optional"], ["Stream", "Floci"], ["Cost", "≈ ₹1,000-1,500 (Hyperstack only)"]],
+      cmd: "python deploy/hyperstack/hs.py\n  pipeline --profile prod" },
+    { id: "S4", name: "Hyperstack + real AWS", color: "ED7100", icons: ["hyperstack-mark", "aws-cloud-plain", "users"],
+      rows: [["Trains", "Hyperstack, from the console or a schedule"], ["Serves", "AWS GPU host (g6.xlarge, L4)"],
+        ["AWS", "the whole stack, ap-south-1"], ["Stream", "Kinesis, Firehose, S3 audit"], ["Cost", "≈ $1.2/h (≈ ₹105/h) + training"]],
+      cmd: "python deploy/ops.py up\npython deploy/ops.py serve <run>" },
+  ];
+  const w = 2.95, gap = 0.2, x0 = 0.4, y0 = 1.25;
+  cols.forEach((c, i) => {
+    const x = x0 + i * (w + gap);
+    s.addShape(d.S.RECTANGLE, { x, y: y0, w, h: 5.6, fill: { color: C.white }, line: { color: c.color, width: 1.25 } });
+    s.addShape(d.S.RECTANGLE, { x, y: y0, w, h: 0.75, fill: { color: c.color }, line: { color: c.color } });
+    d.text(s, c.id, x + 0.15, y0 + 0.1, 0.6, 0.55, { fontSize: 22, bold: true, color: C.white, valign: "middle" });
+    d.text(s, c.name, x + 0.8, y0 + 0.08, w - 0.9, 0.6, { fontSize: 12.5, bold: true, color: C.white, valign: "middle" });
+    c.icons.forEach((ic, k) => d.icon(s, ic, x + 0.3 + k * 0.85, y0 + 0.95, 0.55));
+    c.rows.forEach(([k, v], r) => {
+      const ry = y0 + 1.75 + r * 0.6;
+      d.text(s, k.toUpperCase(), x + 0.15, ry, w - 0.3, 0.2, { fontSize: 8, bold: true, color: c.color, charSpacing: 1 });
+      d.text(s, v, x + 0.15, ry + 0.2, w - 0.3, 0.4, { fontSize: 10 });
+    });
+    s.addShape(d.S.RECTANGLE, { x: x + 0.12, y: y0 + 4.85, w: w - 0.24, h: 0.62, fill: { color: "F2F3F4" }, line: { color: "F2F3F4" } });
+    d.text(s, c.cmd, x + 0.2, y0 + 4.88, w - 0.4, 0.58, { fontSize: 9, fontFace: "Consolas", color: C.ink, valign: "middle" });
+  });
+  d.footer(s, n, "SETUP.md, \"The four scenarios\"");
+}
+
+// ------------------------------------------------------------------ 4. network and security
+function network(pres, d, n) {
+  const s = pres.addSlide();
+  d.title(s, "AWS network and security", "One VPC of its own; the internet reaches only the load balancer, and only from allowed addresses");
+  const inet = d.icon(s, "internet", 0.55, 2.3, 0.5, "Internet\n(allowed_cidrs only)", { fs: 8.5, lw: 1.3 });
+  d.icon(s, "users", 0.55, 3.75, 0.5, "Console users\n(browser, MFA)", { fs: 8.5 });
+  d.group(s, 1.85, 1.15, 7.4, 5.85, "Region ap-south-1", { color: C.region, icon: "aws-region", dash: "dash" });
+  d.group(s, 2.0, 1.5, 7.1, 4.25, "VPC 10.50.0.0/16", { color: C.vpc, icon: "vpc" });
+  ["Availability Zone a", "Availability Zone b"].forEach((az, i) => {
+    const x = 2.15 + i * 3.5;
+    d.group(s, x, 1.85, 3.35, 3.8, az, { color: C.az, dash: "dash", fs: 8.5 });
+    d.group(s, x + 0.1, 2.15, 3.15, 1.95, "Public subnet 10.50." + i + ".0/24", { color: C.pub, icon: "public-subnet", fill: C.pubFill, fs: 8 });
+    d.group(s, x + 0.1, 4.2, 3.15, 1.35, "Private subnet 10.50." + (10 + i) + ".0/24", { color: C.priv, icon: "private-subnet", fill: C.privFill, fs: 8 });
+  });
+  // the load balancer spans both public subnets
+  s.addShape(d.S.ROUNDED_RECTANGLE, { x: 2.4, y: 2.52, w: 6.45, h: 0.44, rectRadius: 0.05, fill: { color: C.white }, line: { color: C.vpc, width: 1 } });
+  d.icon(s, "alb", 2.48, 2.56, 0.36);
+  d.text(s, "Application Load Balancer, in both public subnets: 443 (TLS 1.3), 80 → 443; Cognito sign-in on every rule",
+    2.92, 2.52, 5.9, 0.44, { fontSize: 8.5, valign: "middle", bold: true, color: C.ink });
+  const igw = d.icon(s, "internet-gateway", 1.78, 2.55, 0.4);
+  d.arrow(s, [[inet.r, inet.cy], [igw.x, igw.cy]], { color: C.req, label: "HTTPS", lw: 0.5, dy: -0.13 });
+  d.arrow(s, [[igw.r, igw.cy - 0.01], [2.4, igw.cy - 0.01]], { color: C.req });
+  // app tiers (default nat_mode = none): public subnets, public IP, no inbound rule from the internet
+  d.icon(s, "fargate", 2.5, 3.1, 0.4, "Fargate: console,\nMLflow, stream", { fs: 7.5, lw: 1.1 });
+  d.icon(s, "ec2-instance", 3.75, 3.1, 0.4, "GPU host\ng6.xlarge", { fs: 7.5, lw: 0.9 });
+  d.icon(s, "nat-gateway", 4.75, 3.1, 0.4, "NAT (optional:\ninstance, gateway)", { fs: 7.5, lw: 1.1 });
+  d.icon(s, "fargate", 6.0, 3.1, 0.4, "Fargate tasks\n(second AZ)", { fs: 7.5, lw: 1.1 });
+  d.icon(s, "rds-instance", 2.5, 4.55, 0.4, "RDS PostgreSQL 17\n(single-AZ)", { fs: 7.5, lw: 1.1 });
+  d.icon(s, "lambda-function", 3.75, 4.55, 0.4, "Registrar\nLambda", { fs: 7.5, lw: 0.9 });
+  d.icon(s, "vpc-endpoints", 4.75, 4.55, 0.4, "SNS interface\nendpoint", { fs: 7.5, lw: 1.0 });
+  d.text(s, "RDS subnet group and the registrar Lambda span both private subnets", 5.85, 4.6, 3.1, 0.6, { fontSize: 8, color: C.muted, italic: true });
+  d.text(s, "Shown for the default nat_mode = none: the app tiers run in the public subnets with a public IP and no inbound rule " +
+    "from the internet. With a NAT they move to the private subnets.", 2.1, 5.8, 6.9, 0.45, { fontSize: 8.5, color: C.muted, italic: true });
+  // regional, outside the VPC
+  d.icon(s, "s3", 2.3, 6.3, 0.4, "S3 (gateway\nendpoint, free)", { fs: 7.5, lw: 1.1 });
+  [["kinesis-data-streams", "Kinesis"], ["lambda", "Retrain, reaper,\nweekly (no VPC)"], ["secrets-manager", "Secrets Manager"],
+    ["ssm-session-manager", "SSM"], ["cloudwatch", "CloudWatch"], ["cognito", "Cognito"]].forEach(([ic, l], i) =>
+    d.icon(s, ic, 3.55 + i * 0.95, 6.3, 0.36, l, { fs: 7, lw: 0.95 }));
+  // security groups (from the Terraform)
+  const sx = 9.5;
+  d.text(s, "Security groups: who may talk to whom", sx, 1.2, 3.6, 0.3, { fontSize: 12, bold: true, color: C.ink });
+  const rows = [["From", "To", "Port"], ["allowed_cidrs", "load balancer", "443 (80→443)"], ["load balancer", "console", "80"],
+    ["load balancer", "MLflow  /mlflow/*", "5000"], ["load balancer", "stream  /live/*", "8003"], ["console", "MLflow, stream", "5000, 8003"],
+    ["console", "GPU host: API, explainer", "8080, 8000"], ["stream", "GPU host: API", "8080"], ["registrar", "MLflow", "5000"],
+    ["MLflow", "RDS", "5432"], ["VPC", "SNS endpoint", "443"], ["internet", "GPU host, tasks, RDS", "nothing"]];
+  s.addTable(rows.map((r, i) => r.map(t => ({ text: t, options: { bold: i === 0, color: i === 0 ? C.white : (i === rows.length - 1 ? "C0392B" : C.text),
+    fill: { color: i === 0 ? C.ink : (i % 2 ? C.white : C.paper) } } }))),
+    { x: sx, y: 1.55, w: 3.55, colW: [1.1, 1.65, 0.8], fontFace: "Calibri", fontSize: 8.5, rowH: 0.27,
+      border: { type: "solid", pt: 0.5, color: "D5D8DC" }, margin: [2, 4, 2, 4] });
+  facts(d, s, sx, 5.0, 3.55, 1.95, "Access without SSH", [
+    "No SSH anywhere on AWS: the GPU host is reached through SSM Session Manager.",
+    "ECS Exec for the Fargate tasks (debugging).",
+    "Outbound only: AWS APIs, ECR, Hugging Face (GPU host), through the internet gateway or the NAT.",
+  ], { fs: 9 });
+  d.footer(s, n, "deploy/terraform/network.tf");
+}
+
+// ------------------------------------------------------------------ 5. one scoring request
+function request(pres, d, n) {
+  const s = pres.addSlide();
+  d.title(s, "One scoring request, step by step", "POST /v1/fraud/score: 250 ms deadline in production (alarm at p99 > 250 ms)");
+  // callers
+  const brw = d.icon(s, "browser", 0.45, 1.45, 0.45, "Console user\n(Scoring page)", { fs: 8.5 });
+  const str = d.icon(s, "fargate", 0.45, 2.85, 0.45, "Stream service\n(every transaction)", { fs: 8.5 });
+  const alb = d.icon(s, "alb", 1.9, 1.45, 0.45, "Load balancer\n+ Cognito", { fs: 8.5 });
+  const con = d.icon(s, "fargate", 3.2, 1.45, 0.45, "Console: nginx →\nplatform :8090", { fs: 8.5, lw: 1.3 });
+  d.arrow(s, [[brw.r, brw.cy], [alb.x, alb.cy]], { color: C.req });
+  d.arrow(s, [[alb.r, alb.cy], [con.x, con.cy]], { color: C.req });
+  // the API box
+  d.group(s, 4.4, 1.2, 8.55, 2.4, "Fraud Model API :8080 on the GPU host (FastAPI)", { color: "ED7100", icon: "fastapi", fs: 10 });
+  const steps = [["Token", "bearer: 401\nbefore anything"], ["Validate", "schema, ±15 min\ntime window"], ["Hard rules", "blocked device\n→ BLOCK, no model"],
+    ["Features", "Redis, one round\ntrip, 15 ms"], ["Scorer", "vLLM FP8 logit\nor XGBoost;\n200 ms"], ["Calibrate", "the run's\ncalibrator"],
+    ["Policy", "thresholds per\nMCC, allowlist"], ["Explain", "REVIEW/BLOCK:\nup to 220 ms"]];
+  steps.forEach(([t, dt], i) => {
+    const x = 4.55 + i * 1.04;
+    d.card(s, x, 1.62, 0.95, 1.0, t, dt, { color: "F5B041", fill: "FEF5E7", fs: 9, dfs: 7.5 });
+    if (i < steps.length - 1) d.arrow(s, [[x + 0.95, 2.12], [x + 1.04, 2.12]], { color: "ED7100", width: 1 });
+  });
+  d.text(s, "→ response: ALLOW / REVIEW / BLOCK, probability, up to 3 reason codes, explanation, feature_source",
+    4.55, 2.75, 3.4, 0.4, { fontSize: 9, bold: true, color: C.ink });
+  d.text(s, "after the response: the attempt joins the customer's history in Redis; the audit record is written",
+    4.55, 3.17, 3.4, 0.4, { fontSize: 9, color: C.muted });
+  d.arrow(s, [[con.r, con.cy], [4.4, con.cy]], { color: C.req, label: ":8080", lw: 0.45, dy: -0.13 });
+  d.arrow(s, [[str.r, str.cy], [4.0, str.cy], [4.0, 2.4], [4.4, 2.4]], { color: C.stream, label: "0.3 s timeout", lw: 0.85, seg: 0, dy: -0.13 });
+  // dependencies under the API
+  const red = d.icon(s, "redis", 6.95, 4.15, 0.5, "Redis: live features\n(90-day history, failures,\ncustomers per device)", { fs: 8.5, lw: 1.8, lh: 0.6 });
+  const vs = d.icon(s, "vllm", 8.95, 4.15, 0.5, "vLLM scorer\nQwen2.5-0.5B student, FP8\nmicro-batch 10 ms / 64", { fs: 8.5, lw: 1.8, lh: 0.6 });
+  const ve = d.icon(s, "vllm", 11.0, 4.15, 0.5, "vLLM explainer\nQwen2.5-1.5B student, AWQ\nJSON, grounded, checked", { fs: 8.5, lw: 1.8, lh: 0.6 });
+  d.arrow(s, [[4.55 + 3 * 1.04 + 0.47, 2.62], [4.55 + 3 * 1.04 + 0.47, 3.85], [red.cx, 3.85], [red.cx, red.y]], { color: "ED7100", width: 1 });
+  d.arrow(s, [[4.55 + 4 * 1.04 + 0.47, 2.62], [4.55 + 4 * 1.04 + 0.47, 3.85], [vs.cx, 3.85], [vs.cx, vs.y]], { color: "ED7100", width: 1 });
+  d.arrow(s, [[4.55 + 7 * 1.04 + 0.47, 2.62], [4.55 + 7 * 1.04 + 0.47, 3.85], [ve.cx, 3.85], [ve.cx, ve.y]], { color: "ED7100", width: 1 });
+  // what goes wrong and what happens
+  facts(d, s, 0.4, 3.85, 5.95, 3.15, "When something fails", [
+    "Redis slow or down: features from the request alone, feature_source = FEATURES_DEGRADED.",
+    "Scorer error: HTTP 503; the stream fails open (ALLOW, counted, alarm scoring-unreachable).",
+    "Explainer slow or invalid: the reason-code template is returned; ALLOW explanations are written later to the audit log.",
+    "Guard on every explanation: valid JSON, every number found in the input, codes agree with the scorer.",
+    "Only a run with status candidate is served in production; bundle.json and the feature version are checked first.",
+  ], { fs: 9.5 });
+  facts(d, s, 6.55, 5.6, 6.4, 1.4, "Tokens and audit", [
+    "Service token (stream, console) and admin token (thresholds, lists, activation): Secrets Manager argus-prod/app.",
+    "Every decision: audit.jsonl on the GPU host; the stream's decisions also go to the S3 audit bucket (Object Lock).",
+  ], { fs: 9.5 });
+  d.footer(s, n, "scoring_api/argus_api, README section 6");
+}
+
+// ------------------------------------------------------------------ 6. the GPU host
+function gpuhost(pres, d, n) {
+  const s = pres.addSlide();
+  d.title(s, "The GPU serving host, opened up", "EC2 g6.xlarge (NVIDIA L4, 24 GB), Deep Learning AMI; no SSH; it keeps itself up to date from S3 and SSM");
+  d.group(s, 3.3, 1.2, 6.6, 5.0, "EC2 g6.xlarge: Docker Compose at /opt/argus (written by Terraform user data)", { color: "ED7100", icon: "ec2-instance", fs: 9.5 });
+  const api = d.icon(s, "fastapi", 3.65, 1.75, 0.5, "scoring\nFraud Model API :8080", { fs: 8.5, lw: 1.5 });
+  const vs = d.icon(s, "vllm", 5.35, 1.75, 0.5, "vllm-scorer (FP8)\ninternal only", { fs: 8.5, lw: 1.4 });
+  const ve = d.icon(s, "vllm", 6.95, 1.75, 0.5, "explainer (AWQ)\n:8000", { fs: 8.5, lw: 1.3 });
+  const rd = d.icon(s, "redis", 8.55, 1.75, 0.5, "redis 7.4.2\nAOF, password", { fs: 8.5, lw: 1.2 });
+  d.arrow(s, [[api.r, api.cy], [vs.x, vs.cy]], { color: C.req, width: 1 });
+  d.arrow(s, [[api.cx, api.y], [api.cx, 1.62], [ve.cx, 1.62], [ve.cx, ve.y]], { color: C.req, width: 1 });
+  d.arrow(s, [[api.cx + 0.1, api.y], [api.cx + 0.1, 1.55], [rd.cx, 1.55], [rd.cx, rd.y]], { color: C.req, width: 1 });
+  d.text(s, "systemd units", 3.5, 2.95, 3, 0.25, { fontSize: 10, bold: true, color: C.ink });
+  [["argus-serving.service", "at every boot: refresh.sh boot"], ["argus-models.timer", "every 5 min: refresh.sh models"],
+    ["argus-drift.timer", "daily 00:30 UTC: drift --publish (PSI)"]].forEach(([t, dt], i) =>
+    d.card(s, 3.5 + i * 2.1, 3.25, 1.95, 0.6, t, dt, { color: C.line, fs: 8.5, dfs: 7.5 }));
+  d.text(s, "refresh.sh, in order", 3.5, 4.0, 3, 0.25, { fontSize: 10, bold: true, color: C.ink });
+  d.steps(s, [
+    [1, "ED7100", "New code version in SSM /<name>/code? Download the tarball from S3, docker build argus-training, then argus-scoring."],
+    [2, "ED7100", "aws s3 sync models/data/ → data/ and models/models/ → outputs/ (registered runs only)."],
+    [3, "ED7100", "Read SSM /<name>/active-run; write .env from Secrets Manager (tokens, Redis password)."],
+    [4, "ED7100", "docker compose up: the scorer and explainer profiles only if the run's bundle has them."],
+    [5, "ED7100", "Publish the CloudWatch metric LiveModel (alarm no-live-model when it drops)."],
+  ], 3.5, 4.3, 6.3, 0.36, 8.5);
+  // outside
+  const s3 = d.icon(s, "s3-bucket-with-objects", 0.6, 1.5, 0.5, "S3 models bucket:\ncode/  models/  data/", { fs: 8.5, lw: 1.6 });
+  const ssm = d.icon(s, "ssm-parameter-store", 0.6, 2.85, 0.5, "SSM parameters:\nactive-run, code", { fs: 8.5, lw: 1.5 });
+  const sm = d.icon(s, "secrets-manager", 0.6, 4.2, 0.5, "Secrets Manager\nargus-prod/app", { fs: 8.5, lw: 1.5 });
+  const sess = d.icon(s, "ssm-session-manager", 0.6, 5.5, 0.5, "Session Manager\n(operator shell)", { fs: 8.5, lw: 1.5 });
+  [[s3, "every 5 min"], [ssm, "boot, 5 min"], [sm, "boot, 5 min"], [sess, "on demand"]].forEach(([ic, l]) =>
+    d.arrow(s, [[ic.r + 0.05, ic.cy], [3.3, ic.cy]], { color: C.model, label: l, lw: 0.8, dy: -0.13 }));
+  const cwl = d.icon(s, "cloudwatch-logs", 10.55, 1.5, 0.5, "CloudWatch Logs\n/ec2/<name>/gpu-host\n(awslogs driver)", { fs: 8.5, lw: 1.6, lh: 0.6 });
+  const cwm = d.icon(s, "cloudwatch-alarm", 10.55, 2.95, 0.5, "Metrics: LiveModel,\nDriftPSI*; alarms", { fs: 8.5, lw: 1.6 });
+  const con = d.icon(s, "fargate", 10.55, 4.25, 0.5, "Console: activate a run\n(SSM + SendCommand)", { fs: 8.5, lw: 1.7 });
+  const st = d.icon(s, "fargate", 10.55, 5.45, 0.5, "Stream service\nscores :8080", { fs: 8.5, lw: 1.5 });
+  d.arrow(s, [[9.9, cwl.cy], [cwl.x, cwl.cy]], { color: C.ops, label: "container logs", lw: 0.9, dy: -0.13 });
+  d.arrow(s, [[9.9, cwm.cy], [cwm.x, cwm.cy]], { color: C.ops });
+  d.arrow(s, [[con.x, con.cy], [9.9, con.cy]], { color: C.req, label: "refresh.sh models now", lw: 1.2, dy: -0.13 });
+  d.arrow(s, [[st.x, st.cy], [9.9, st.cy]], { color: C.stream });
+  d.text(s, "A new model goes live only when its run is registered (models/<run>/bundle.json) and set as the active run; " +
+    "the host picks it up within 5 minutes, or at once when the console sends the command.", 3.3, 6.35, 6.6, 0.55,
+    { fontSize: 9, color: C.muted, italic: true });
+  d.footer(s, n, "deploy/terraform/gpu.tf, templates/gpu_*.tftpl");
+}
+
+// ------------------------------------------------------------------ 7. real-time stream
+function stream(pres, d, n) {
+  const s = pres.addSlide();
+  d.title(s, "Real-time stream", "Every transaction scored and kept: Kinesis in, the Fraud Model API, Kinesis out, Firehose to a locked audit bucket");
+  d.group(s, 2.25, 1.45, 4.2, 2.6, "Stream service (ECS Fargate, 0.5 vCPU / 1 GB)", { color: C.stream, icon: "fargate", fs: 9.5 });
+  const inj = d.icon(s, "browser", 0.55, 1.85, 0.5, "Console: start, stop,\ninject a transaction", { fs: 8.5, lw: 1.6 });
+  const src = d.icon(s, "s3-bucket", 0.55, 3.1, 0.5, "S3 data: holdout/\n(replayed)", { fs: 8.5, lw: 1.3 });
+  d.card(s, 2.45, 1.85, 3.8, 0.7, "/live API :8003 (behind /live/* on the load balancer)", "producer control (X-Control-Key); analytics rebuilt " +
+    "from the decisions stream after a restart", { color: C.stream, fill: C.white });
+  d.card(s, 2.45, 2.95, 1.6, 0.8, "Producer", "holdout, synthetic or mix;\nstamped with the time now", { color: C.stream, fill: "F4ECFF" });
+  d.card(s, 4.6, 2.95, 1.65, 0.8, "Processor", "reads, scores in batches,\nwrites decisions", { color: C.stream, fill: "F4ECFF" });
+  d.arrow(s, [[inj.r, inj.cy], [2.45, inj.cy]], { color: C.req });
+  d.arrow(s, [[src.r, src.cy], [2.45, src.cy]], { color: C.stream });
+  d.arrow(s, [[3.25, 2.55], [3.25, 2.95]], { color: C.ctl, width: 1 });
+  const kt = d.icon(s, "kinesis-data-streams", 2.98, 4.75, 0.55, "Kinesis transactions\n1 shard, 24 h, KMS", { fs: 8.5, lw: 1.5 });
+  const kd = d.icon(s, "kinesis-data-streams", 6.6, 4.75, 0.55, "Kinesis decisions\n1 shard, 24 h, KMS", { fs: 8.5, lw: 1.5 });
+  d.arrow(s, [[3.25, 3.75], [3.25, kt.y]], { color: C.stream, label: "PutRecords", lw: 0.75, dx: -0.45 });
+  d.arrow(s, [[kt.r, kt.cy], [4.95, kt.cy], [4.95, 3.75]], { color: C.stream, label: "GetRecords", lw: 0.75, seg: 1, dx: -0.45, dy: 0.15 });
+  d.arrow(s, [[5.85, 3.75], [5.85, kd.cy], [kd.x, kd.cy]], { color: C.stream, label: "every decision", lw: 0.95, seg: 0, dx: 0.5, dy: 0.25 });
+  const api = d.icon(s, "fastapi", 8.2, 2.95, 0.55, "Fraud Model API :8080\n(GPU host)", { fs: 8.5, lw: 1.4 });
+  d.arrow(s, [[6.25, 3.12], [api.x, 3.12]], { color: C.stream, label: "score, 0.3 s timeout", lw: 1.2, dy: -0.13 });
+  d.arrow(s, [[api.x, 3.4], [6.25, 3.4]], { color: C.stream, label: "decision; outcomes back", lw: 1.15, dy: 0.14 });
+  const fh = d.icon(s, "data-firehose", 9.0, 4.75, 0.55, "Firehose\n60 s or 5 MB, gzip", { fs: 8.5, lw: 1.4 });
+  const s3a = d.icon(s, "s3-bucket", 11.3, 4.75, 0.55, "S3 audit: decisions/\nkept 5 years, Object Lock\n(GOVERNANCE by default)", { fs: 8.5, lw: 1.8, lh: 0.6 });
+  d.arrow(s, [[kd.r, kd.cy], [fh.x, fh.cy]], { color: C.stream });
+  d.arrow(s, [[fh.r, fh.cy], [s3a.x, s3a.cy]], { color: C.stream });
+  const sns = d.icon(s, "sns", 9.4, 1.6, 0.5, "SNS fraud-actions\n(every BLOCK)", { fs: 8.5, lw: 1.4 });
+  const cw = d.icon(s, "cloudwatch", 11.4, 1.6, 0.5, "CloudWatch Argus/prod\nmetrics every 60 s", { fs: 8.5, lw: 1.6 });
+  d.arrow(s, [[6.0, 2.95], [6.0, 2.75], [6.7, 2.75], [6.7, 1.3], [cw.cx, 1.3], [cw.cx, cw.y]], { color: C.ops, label: "counts, latency", lw: 0.9, seg: 4, dx: 0.5 });
+  d.arrow(s, [[sns.cx, 1.3], [sns.cx, sns.y]], { color: C.ops, label: "BLOCK", lw: 0.5, dx: 0.35 });
+  facts(d, s, 9.45, 2.75, 3.5, 1.4, "Alarms on the stream", [
+    "kinesis-lag (iterator age > 60 s), scoring-unreachable (fail-open), scoring-auth, missed-fraud, block-rate anomaly.",
+  ], { fs: 9 });
+  facts(d, s, 0.4, 6.1, 7.0, 0.85, "On the laptop", [
+    "The same stream service on Kinesis in Floci (compose profile stream), scoring against the local API: .\\argus.ps1 stream.",
+  ], { fs: 9 });
+  d.footer(s, n, "stream/argus_stream, deploy/terraform/kinesis.tf");
+}
+
+// ------------------------------------------------------------------ 8. training on Hyperstack
+function training(pres, d, n) {
+  const s = pres.addSlide();
+  d.title(s, "Training on Hyperstack: two ways to start", "One A100 VM per run, created for it and deleted after; the same scripts run on the VM either way");
+  // lane A
+  d.group(s, 0.4, 1.2, 12.55, 2.45, "A. From the operator's machine: hs.py pipeline (local UI: Operations → Train on Hyperstack)", { color: C.local, icon: "laptop", fs: 10 });
+  const a = [["Create", "Hyperstack API: VM\nargus-laptop-<run>, key pair,\nSSH 22 from your /32 only"], ["Push", "code as a tar over SSH;\nSupabase/HF keys via\nstdin into .env (600)"],
+    ["Set up", "setup_vm.sh: Docker,\nNVIDIA toolkit, image,\ndata, model download"], ["Train", "train.sh in tmux: the\n17-stage ladder; the log\nfollowed every minute"],
+    ["Download", "tar over SSH, checked\nagainst bundle.json;\nnever over another run"], ["Delete", "the VM, on every exit\n(kept with --keep-vm, or\nif the run is only there)"]];
+  a.forEach(([t, dt], i) => {
+    const x = 0.65 + i * 2.05;
+    d.card(s, x, 1.7, 1.8, 1.05, t, dt, { color: C.local, fill: C.localFill, fs: 10, dfs: 8 });
+    if (i < a.length - 1) d.arrow(s, [[x + 1.8, 2.22], [x + 2.05, 2.22]], { color: C.train });
+  });
+  d.text(s, "This machine must stay on and awake: it follows the run and deletes the VM. Logs: hs.py logs (live), hs.py ssh, hs.py check.",
+    0.65, 2.95, 12.2, 0.3, { fontSize: 9, color: C.muted, italic: true });
+  // lane B
+  d.group(s, 0.4, 3.8, 12.55, 2.45, "B. From AWS: the console's Launch page (Train on Hyperstack), or the monthly / quarterly schedule", { color: "ED7100", icon: "aws-cloud-plain", fs: 10 });
+  const b = [["Start", "retrain Lambda: run name,\none VM at a time;\nwrites retrain/<run>/env"], ["Create", "Hyperstack API: VM\nargus-train-<run> with\ncloud-init (no SSH)"],
+    ["Boot", "presigned S3 URLs (6 h):\ncode tarball and .env;\nsetup_vm.sh"], ["Train", "train.sh: the ladder;\nprogress to S3 live/\nevery minute"],
+    ["Upload", "upload-only key:\nhandover/<run>/,\nbundle.json last"], ["Reaper", "every 30 min: deletes the\nVM when done, FAILED,\nin ERROR or > 30 h"]];
+  b.forEach(([t, dt], i) => {
+    const x = 0.65 + i * 2.05;
+    d.card(s, x, 4.3, 1.8, 1.05, t, dt, { color: "ED7100", fill: "FEF5E7", fs: 10, dfs: 8 });
+    if (i < b.length - 1) d.arrow(s, [[x + 1.8, 4.82], [x + 2.05, 4.82]], { color: C.train });
+  });
+  d.text(s, "Nothing on the laptop: the console only starts it. Watch it live in the console (Runs); a failure arrives by e-mail with the last 100 log lines.",
+    0.65, 5.55, 12.2, 0.3, { fontSize: 9, color: C.muted, italic: true });
+  // the VM's sources
+  [["supabase", "Supabase: the dataset\n(storage bucket, tables)"], ["hugging-face", "Hugging Face: Qwen2.5,\nMistral (ungated)"],
+    ["docker", "Docker Hub, PyPI:\nthe training image"], ["hyperstack-mark", "A100 80 GB, CANADA-1,\nUbuntu 22.04 + CUDA"]].forEach(([ic, l], i) =>
+    d.icon(s, ic, 0.75 + i * 3.1, 6.35, 0.42, "", {}) && d.text(s, l, 1.25 + i * 3.1, 6.38, 2.5, 0.42, { fontSize: 8.5 }));
+  d.footer(s, n, "deploy/hyperstack/hs.py, deploy/terraform/lambda/retrain.py");
+}
+
+module.exports = { scenarios, network, request, gpuhost, stream, training, facts };

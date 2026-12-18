@@ -170,7 +170,8 @@ def test_operations_action_accepts_only_the_rehearsal_commands(value, ok):
     import ops_catalog
     actions = ops_catalog.load(ROOT)
     if ok:
-        assert ops_catalog.validate(actions, "aws_local", {"command": value}, ROOT) == {"command": value}
+        assert ops_catalog.validate(actions, "aws_local", {"command": value}, ROOT) == {"command": value,
+                                                                                 "keep": False, "ui": False}
     else:
         with pytest.raises(ops_catalog.ActionError):
             ops_catalog.validate(actions, "aws_local", {"command": value}, ROOT)
@@ -235,7 +236,7 @@ class FakeDocker:
 
 def test_a_test_run_removes_its_test_images_and_clean_removes_every_emulator_image(monkeypatch):
     fake = FakeDocker({*test_floci.TEST_IMAGES, *test_floci.EMULATOR_IMAGES, rehearse.TF_IMAGE, rehearse.AWS_CLI_IMAGE,
-                       "argus-training:latest", "postgres:16"})
+                       rehearse.FLOCI_UI_IMAGE, "argus-training:latest", "postgres:16"})
     monkeypatch.setattr(test_floci, "docker", fake)
     monkeypatch.setattr(test_floci, "leftovers", lambda: [])
     test_floci.down(test_images=True)
@@ -323,6 +324,33 @@ def test_rehearsal_down_removes_the_emulator_its_containers_their_volumes_and_th
     monkeypatch.setattr(rehearse, "leftovers", lambda: ["argus-aws-local-ecr", "floci-aws-rds-db-1"])
     rehearse.down()
     assert not d.containers and d.volumes == {"argus-tf-plugins"}           # the provider cache: kept until `clean`
+
+
+def test_the_floci_web_console_is_opt_in_pinned_and_reachable_from_this_machine_only():
+    assert rehearse.emulator_env()["FLOCI_SERVICES_UI_ENABLED"] == "false"          # off unless asked for
+    env = rehearse.emulator_env(ui=True)
+    assert env["FLOCI_SERVICES_UI_ENABLED"] == "true"
+    assert env["FLOCI_SERVICES_UI_IMAGE"] == rehearse.FLOCI_UI_IMAGE and re.fullmatch(r"floci/floci-ui:\d+\.\d+\.\d+",
+                                                                                     rehearse.FLOCI_UI_IMAGE)  # pinned
+    assert env["FLOCI_SERVICES_UI_CONTAINER_NAME"].startswith(rehearse.EMULATOR)    # named after the rehearsal
+    assert env["FLOCI_SERVICES_UI_BIND_ADDRESS"] == "127.0.0.1"
+    assert env["FLOCI_SERVICES_UI_KEEP_RUNNING_ON_SHUTDOWN"] == "false"
+    assert {k: v for k, v in env.items() if not k.startswith("FLOCI_SERVICES_UI_")} == \
+        {k: v for k, v in rehearse.FLOCI_ENV.items() if not k.startswith("FLOCI_SERVICES_UI_")}   # nothing else changes
+    with pytest.raises(SystemExit, match="--ui goes with `up`"):
+        rehearse.main(["down", "--ui"])
+
+
+@pytest.mark.parametrize("ui_name", ["argus-aws-local-ui", "floci-aws-argus-aws-local-ui"])
+def test_rehearsal_down_removes_the_web_console_container_whatever_floci_labels_it(monkeypatch, ui_name):
+    """`up --ui` makes the emulator start one more container; `down` removes it even when Floci does not mark it as
+    one of its own (leftovers() would then not see it), and leaves other containers alone."""
+    d = DockerState({"argus-aws-local": [], ui_name: ["ui-data"], "users-own": []},
+                    volumes={"ui-data", "argus-aws-local", "argus-tf-plugins"})
+    monkeypatch.setattr(rehearse, "docker", lambda *a, **k: d(*a))
+    monkeypatch.setattr(rehearse, "leftovers", lambda: [])
+    rehearse.down()
+    assert set(d.containers) == {"users-own"} and d.volumes == {"argus-tf-plugins"}
 
 
 def test_argus_ps1_judges_a_command_by_its_exit_code_not_by_its_stderr():
@@ -507,29 +535,31 @@ def test_the_rehearsal_creates_the_compose_network_as_compose_would_and_removes_
 def _flow(monkeypatch, verify_code=0, destroy_code=0):
     steps = []
     for name in ("preflight", "start_emulator", "apply_stack"):
-        monkeypatch.setattr(rehearse, name, lambda n=name: steps.append(n))
+        monkeypatch.setattr(rehearse, name, lambda n=name, **k: steps.append(n))
     monkeypatch.setattr(rehearse, "run_stream", lambda: steps.append("run_stream") or {})
     monkeypatch.setattr(rehearse, "traffic", lambda *a: steps.append("traffic"))
     monkeypatch.setattr(rehearse, "verify", lambda: steps.append("verify") or verify_code)
     monkeypatch.setattr(rehearse, "destroy", lambda: steps.append("destroy") or destroy_code)
+    monkeypatch.setattr(rehearse, "down", lambda: steps.append("down"))
     return steps
 
 
 def test_a_rehearsal_ends_with_terraform_destroy_and_fails_when_the_destroy_leaves_something(monkeypatch):
-    """terraform destroy was never exercised: `down` only threw the emulator and its state away."""
+    """terraform destroy was never exercised: `down` only threw the emulator and its state away. And `up` left the
+    empty emulator running until someone ran `down`: a run removes what it started (CLAUDE.md)."""
     steps = _flow(monkeypatch)
     with pytest.raises(SystemExit) as e:
         rehearse.main(["up"])
-    assert steps[-2:] == ["verify", "destroy"] and e.value.code == 0
+    assert steps[-3:] == ["verify", "destroy", "down"] and e.value.code == 0
     for verify_code, destroy_code in ((0, 1), (1, 0)):
-        _flow(monkeypatch, verify_code, destroy_code)
+        steps = _flow(monkeypatch, verify_code, destroy_code)
         with pytest.raises(SystemExit) as e:
             rehearse.main(["up"])
-        assert e.value.code == 1
+        assert e.value.code == 1 and steps[-1] == "down"                # failed or not, the emulator goes
     steps = _flow(monkeypatch)
     with pytest.raises(SystemExit):
-        rehearse.main(["up", "--keep"])                                  # kept for inspection: no destroy
-    assert "destroy" not in steps
+        rehearse.main(["up", "--keep"])                                  # kept for inspection: no destroy, no down
+    assert "destroy" not in steps and "down" not in steps
 
 
 def test_destroy_runs_as_ops_down_does_and_stops_when_the_audit_bucket_cannot_be_emptied(monkeypatch):

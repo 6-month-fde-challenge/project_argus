@@ -139,7 +139,8 @@ def clean() -> None:
     remove_floci_networks(None, lambda *a: docker(*a, check=False))  # Floci VPC networks no container uses any more
     docker("builder", "prune", "-f", check=False)                   # build cache no image uses (rebuilds download again)
     helpers = docker("images", "-q", "--filter", f"label={HELPER_LABEL}", check=False).split()
-    kept = remove_images([*EMULATOR_IMAGES, *helpers, rehearse.TF_IMAGE, rehearse.AWS_CLI_IMAGE])  # + the rehearsal's
+    kept = remove_images([*EMULATOR_IMAGES, *helpers, rehearse.TF_IMAGE, rehearse.AWS_CLI_IMAGE,  # + the rehearsal's
+                         rehearse.FLOCI_UI_IMAGE])                                # and its opt-in web console
     docker("image", "prune", "-f", check=False)
     rest = [i for i in docker("images", "--format", "{{.Repository}}:{{.Tag}}", check=False).split()
             if "floci" in i or i in (*EMULATOR_IMAGES, *TEST_IMAGES)]

@@ -102,19 +102,20 @@ def test_hard_rule_and_allowlist_cap(rules):
 
 
 def test_mcc_override_applies_only_to_that_mcc(rules):
-    rules.set_thresholds({"medium": 0.1, "review": 0.2, "block": 0.4}, "gaming", "alice", "bob", "stricter gaming")
+    rules.set_thresholds({"medium": 0.1, "review": 0.2, "block": 0.4}, "gaming", "test-requester", "test-approver",
+                         "stricter gaming")
     assert rules.decide(0.5, "gaming", "c").decision == "BLOCK"
     assert rules.decide(0.5, "food", "c").decision == "ALLOW"
     assert rules.versions["threshold_version"] == 2
 
 
 @pytest.mark.parametrize("t,req,appr", [
-    ({"medium": 0.3, "review": 0.6, "block": 0.85}, "alice", "alice"),     # same person
-    ({"medium": 0.6, "review": 0.3, "block": 0.85}, "alice", "bob"),       # not increasing
-    ({"medium": 0.0, "review": 0.3, "block": 0.85}, "alice", "bob"),       # lower bound
-    ({"medium": 0.3, "review": 0.6, "block": 1.0}, "alice", "bob"),        # upper bound
-    ({"medium": 0.3, "review": 0.6, "block": 0.85}, "Alice ", " alice"),   # same person, other spelling
-    ({"medium": 0.3, "review": 0.6, "block": 0.85}, "alice", "  "),        # nobody approved
+    ({"medium": 0.3, "review": 0.6, "block": 0.85}, "test-requester", "test-requester"),     # same person
+    ({"medium": 0.6, "review": 0.3, "block": 0.85}, "test-requester", "test-approver"),       # not increasing
+    ({"medium": 0.0, "review": 0.3, "block": 0.85}, "test-requester", "test-approver"),       # lower bound
+    ({"medium": 0.3, "review": 0.6, "block": 1.0}, "test-requester", "test-approver"),        # upper bound
+    ({"medium": 0.3, "review": 0.6, "block": 0.85}, "Test-Requester ", " test-requester"),   # same person, other spelling
+    ({"medium": 0.3, "review": 0.6, "block": 0.85}, "test-requester", "  "),        # nobody approved
 ])
 def test_invalid_threshold_changes_are_refused(rules, t, req, appr):
     with pytest.raises(ValueError):
@@ -125,9 +126,9 @@ def test_invalid_threshold_changes_are_refused(rules, t, req, appr):
 def test_unknown_mcc_and_missing_reason_are_refused(rules):
     ok = {"medium": 0.3, "review": 0.6, "block": 0.85}
     with pytest.raises(ValueError):
-        rules.set_thresholds(ok, "gamng", "alice", "bob", "typo in the category")
+        rules.set_thresholds(ok, "gamng", "test-requester", "test-approver", "typo in the category")
     with pytest.raises(ValueError):
-        rules.set_thresholds(ok, None, "alice", "bob", "   ")
+        rules.set_thresholds(ok, None, "test-requester", "test-approver", "   ")
     assert rules.versions["threshold_version"] == 1
 
 
@@ -139,7 +140,7 @@ def test_a_failed_save_changes_nothing(rules, monkeypatch):
 
     monkeypatch.setattr("argus_api.rules.shutil.move", disk_full)
     with pytest.raises(OSError):
-        rules.set_thresholds({"medium": 0.1, "review": 0.2, "block": 0.4}, None, "alice", "bob", "x")
+        rules.set_thresholds({"medium": 0.1, "review": 0.2, "block": 0.4}, None, "test-requester", "test-approver", "x")
     with pytest.raises(OSError):
         rules.update_list("blocked_devices", "DEV_X", True, "ops", "x")
     assert rules.cfg == before and rules.hard_match("DEV_X") is None  # served config == the config on disk
@@ -492,3 +493,13 @@ def test_health_reports_the_setup_and_the_live_runs_status(tmp_path, monkeypatch
     models.active, models.scorer = None, None
     h = asyncio.run(app_mod.health())
     assert h["status"] == "down" and h["active_run_status"] is None
+
+
+@pytest.mark.parametrize("first, again", [(0.0129, 0.0017), (0.0037, 0.0037), (0.6, 0.01), (1e-9, 1e-9)])
+def test_the_gaming_scenario_blocks_the_same_transaction_even_when_it_rescores_lower(rules, first, again):
+    """FR-RE-04 scenario: the stricter gaming thresholds are set from one score of a transaction and checked on a
+    second score of it, which sees one more payment in the customer's velocity features. 0.0129 then 0.0017 was seen
+    with the smoke model; a block threshold just under the first score made the scenario fail at random."""
+    from argus_api.scenarios import strict_thresholds
+    rules.set_thresholds(strict_thresholds(first), "gaming", "test-requester", "test-approver", "scenario check")
+    assert rules.decide(again, "gaming", "c").decision == "BLOCK"

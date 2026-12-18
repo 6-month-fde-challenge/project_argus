@@ -3,6 +3,8 @@
 USAGE
     python deploy/local/rehearse.py up       # apply, run every check, then terraform destroy (about 10 minutes)
     python deploy/local/rehearse.py up --keep  # the same without the destroy: the stack stays for inspection
+    python deploy/local/rehearse.py up --keep --ui  # + Floci's web console, http://127.0.0.1:4566/_floci/ui (opt-in;
+                                             #   `down` removes its container too)
     python deploy/local/rehearse.py verify   # run the checks again (after `up --keep`)
     python deploy/local/rehearse.py destroy  # terraform destroy, then check that nothing of the stack is left
     python deploy/local/rehearse.py down     # remove everything the rehearsal created (the emulator, its containers)
@@ -102,6 +104,20 @@ FLOCI_ENV = {"FLOCI_DEFAULT_REGION": "ap-south-1", "FLOCI_HOSTNAME": "aws", "FLO
              "FLOCI_SERVICES_ECR_REGISTRY_CONTAINER_NAME": f"{EMULATOR}-ecr"}
 # what Floci puts in front of the container names it is given (the ECR registry runs as floci-aws-<name>)
 FLOCI_PREFIX = "floci-aws-"
+# Floci's web console, opt-in (`up --ui`): the emulator then starts one more container, the UI, named after the
+# rehearsal so `down` removes it; its image pinned (Floci 2.7.0's own default), reachable from this machine only, and
+# stopped with the emulator. Open http://127.0.0.1:4566/_floci/ui while the emulator runs: the console starts on the
+# first visit (the first time its image downloads, about 2 minutes) and the page moves on to it, http://127.0.0.1:4500.
+FLOCI_UI_IMAGE = "floci/floci-ui:0.11.0"
+UI_CONTAINER = f"{EMULATOR}-ui"
+FLOCI_UI_ENV = {"FLOCI_SERVICES_UI_ENABLED": "true", "FLOCI_SERVICES_UI_IMAGE": FLOCI_UI_IMAGE,
+                "FLOCI_SERVICES_UI_CONTAINER_NAME": UI_CONTAINER, "FLOCI_SERVICES_UI_BIND_ADDRESS": "127.0.0.1",
+                "FLOCI_SERVICES_UI_KEEP_RUNNING_ON_SHUTDOWN": "false"}
+
+
+def ui_containers() -> list[str]:
+    """The UI container under the name we give it, and with Floci's prefix in front (as it does for the ECR registry)."""
+    return [UI_CONTAINER, FLOCI_PREFIX + UI_CONTAINER]
 # the names Terraform gives this stack's resources (environment "local"): RDS containers carry them as resource id
 STACK_PREFIX = "argus-local"
 EMULATOR_ENV = {"AWS_ENDPOINT_URL": "http://aws:4566", "KINESIS_ENDPOINT": "http://aws:4566",
@@ -204,14 +220,22 @@ def preflight() -> None:
               "rule and the check 'Fraud Model API reached from the task' will fail")
 
 
-def start_emulator() -> None:
-    log(f"AWS emulator ({FLOCI_IMAGE}) as 'aws' on {NETWORK}")
+def emulator_env(ui: bool = False) -> dict:
+    """The emulator's settings; `ui` adds Floci's web console (off unless asked for)."""
+    return {**FLOCI_ENV, **(FLOCI_UI_ENV if ui else {})}
+
+
+def start_emulator(ui: bool = False) -> None:
+    log(f"AWS emulator ({FLOCI_IMAGE}) as 'aws' on {NETWORK}" + (", with its web console" if ui else ""))
     from dockerclean import remove_containers               # a previous rehearsal's emulator, with its volumes
-    remove_containers([EMULATOR, *leftovers()], lambda *a: docker(*a, check=False, capture=True, quiet=True))
+    remove_containers([EMULATOR, *ui_containers(), *leftovers()], lambda *a: docker(*a, check=False, capture=True, quiet=True))
     docker("run", "-d", "--name", EMULATOR, "--network", NETWORK, "--network-alias", "aws",
            "-p", f"127.0.0.1:{EMULATOR_PORT}:4566", "-v", "/var/run/docker.sock:/var/run/docker.sock",
-           *[x for k, v in FLOCI_ENV.items() for x in ("-e", f"{k}={v}")], FLOCI_IMAGE, capture=True)
+           *[x for k, v in emulator_env(ui).items() for x in ("-e", f"{k}={v}")], FLOCI_IMAGE, capture=True)
     wait_http(f"http://127.0.0.1:{EMULATOR_PORT}/_localstack/health", 60, "the emulator")
+    if ui:
+        print(f"Floci web console: http://127.0.0.1:{EMULATOR_PORT}/_floci/ui (it starts on the first visit and moves on to "
+              f"http://127.0.0.1:4500; `down` removes it)")
 
 
 def tf_var_args() -> list[str]:
@@ -312,14 +336,15 @@ def inside_cmd(*args: str) -> list[str]:
 
 
 def down() -> None:
-    """Everything `up` created: the stream task, the emulator, the containers it started (RDS, ECR, Lambda), every
-    volume they used (named and anonymous) and the Terraform state. Fails if anything is left."""
+    """Everything `up` created: the stream task, the emulator, the containers it started (RDS, ECR, Lambda, the web
+    console of `up --ui`), every volume they used (named and anonymous) and the Terraform state. Fails if anything is
+    left."""
     from dockerclean import exists, remove_containers, remove_floci_networks
     log("Removing the rehearsal (emulator, the containers it started, their volumes, stream task, Terraform state)")
     run = lambda *a: docker(*a, check=False, capture=True, quiet=True)  # noqa: E731
     started = leftovers()
     since = run("inspect", "--format", "{{.Created}}", EMULATOR).strip() or None
-    left = remove_containers([STREAM, EMULATOR, *started], run)
+    left = remove_containers([STREAM, *ui_containers(), EMULATOR, *started], run)
     if since:                                                       # the VPC networks of EC2 instances it ran
         left += remove_floci_networks(since, run)
     if exists(VOLUME, run):
@@ -339,7 +364,10 @@ def main(argv=None) -> None:
     ap.add_argument("command", nargs="?", default="up", choices=["up", "verify", "destroy", "down"])
     ap.add_argument("--traffic-seconds", type=int, default=75, help="CloudWatch metrics flush every 60 s")
     ap.add_argument("--keep", action="store_true", help="up: keep the stack for inspection (no terraform destroy)")
+    ap.add_argument("--ui", action="store_true", help="up: also start Floci's web console (http://127.0.0.1:4566/_floci/ui)")
     a = ap.parse_args(argv)
+    if a.ui and a.command != "up":                                   # refused before anything runs
+        sys.exit("--ui goes with `up` (the console starts with the emulator)")
     if a.command == "down":
         down()
         return
@@ -348,7 +376,7 @@ def main(argv=None) -> None:
     if a.command == "destroy":
         sys.exit(destroy())
     preflight()
-    start_emulator()
+    start_emulator(ui=a.ui)
     apply_stack()
     env = run_stream()
     traffic(env, a.traffic_seconds)
@@ -358,15 +386,17 @@ def main(argv=None) -> None:
               f"--keep).\nStill running, for inspection:\n"
               f"  stream task API   http://127.0.0.1:{STREAM_PORT}/live/docs\n"
               f"  AWS emulator      http://127.0.0.1:{EMULATOR_PORT}/_localstack/health\n"
+              + (f"  web console       http://127.0.0.1:{EMULATOR_PORT}/_floci/ui\n" if a.ui else "") +
               f"  checks again      python deploy/local/rehearse.py verify\n"
               f"  then destroy      python deploy/local/rehearse.py destroy\n"
               f"  remove it         python deploy/local/rehearse.py down")
         sys.exit(code)
     gone = destroy()
+    down()  # the emulator, empty now, with what it started: a run leaves nothing behind (CLAUDE.md)
     ok = code == 0 and gone == 0
     print(f"\nRehearsal {'PASSED' if ok else 'FAILED (see deploy/README.md, section 10)'}: checks "
-          f"{'passed' if code == 0 else 'FAILED'}, terraform destroy {'left nothing' if gone == 0 else 'left resources'}."
-          f"\nThe emulator is still up (empty): `python deploy/local/rehearse.py down` removes it.")
+          f"{'passed' if code == 0 else 'FAILED'}, terraform destroy {'left nothing' if gone == 0 else 'left resources'}"
+          f", emulator removed.")
     sys.exit(0 if ok else 1)
 
 

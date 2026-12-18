@@ -1,9 +1,13 @@
 # S3 (every bucket private, encrypted, removed with the stack: force_destroy):
 #   data    <name>-data-<account>    holdout/*.parquet the producer replays (ops.py dataset)
 #   audit   <name>-audit-<account>   decisions/... from Kinesis Firehose (NFR-11), Object Lock (audit_lock_mode / _days)
-#   models  <name>-models-<account>  handover/<run>/  what a training VM uploads (upload-only key, below)
+#   models  <name>-models-<account>  handover/<run>/  what a training VM uploads (upload-only key, below); live/ = its
+#                                                     progress while it trains (the console shows it)
 #                                    models/<run>/    bundles the registrar verified (the GPU host serves from here)
 #                                    mlflow/          MLflow artefacts;  code/  the serving code;  reports/  MLOPS-03
+#                                    data/            the serving dataset (ops.py dataset; the GPU host syncs it)
+#                                    retrain/<run>/env  a training VM's .env (secrets; read by the VM once through a
+#                                                     presigned URL, deleted with the VM, expires after 1 day)
 #   logs    <name>-logs-<account>    S3 server access logs of the model bucket (NFR-08: every model download logged)
 # KMS: one customer key for the model bucket and the secrets (deleted 7 days after `destroy`, the shortest AWS allows).
 
@@ -104,6 +108,13 @@ resource "aws_s3_bucket_lifecycle_configuration" "models" {
     filter { prefix = "handover/" }
     expiration { days = 14 }
     abort_incomplete_multipart_upload { days_after_initiation = 2 }
+  }
+  rule {
+    id     = "retrain-env" # a training VM's .env copy (secrets): the retrain Lambda deletes it with the VM; this is the backstop
+    status = "Enabled"
+    filter { prefix = "retrain/" }
+    expiration { days = 1 }
+    noncurrent_version_expiration { noncurrent_days = 1 }
   }
   rule {
     id     = "old-versions"

@@ -2,7 +2,7 @@
 #
 #   docker compose build trainer && docker compose build        # images (training first: scoring builds on it)
 #   docker compose up -d                                         # UI :3000, platform API :8090, MLflow :5000
-#   docker compose --profile serve up -d                         # + Fraud Model API :8080 and vLLM explainer :8000
+#   docker compose --profile serve up -d                         # + Fraud Model API :8080, vLLM scorer, Redis, vLLM explainer :8000
 #   docker compose --profile stream up -d                        # + Kinesis emulator and the stream scorer :8003
 #   docker compose run --rm trainer python -m argus_ft.pipeline --config configs/smoke.yaml   # a run from the CLI
 #

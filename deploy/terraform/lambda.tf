@@ -69,7 +69,8 @@ locals {
         { Effect = "Allow", Action = ["ssm:GetParameter"], Resource = aws_ssm_parameter.serving_code.arn },
         { Effect = "Allow", Action = ["s3:ListBucket"], Resource = aws_s3_bucket.this["models"].arn },
         { Effect = "Allow", Action = ["s3:GetObject"], Resource = "${aws_s3_bucket.this["models"].arn}/*" },
-        { Effect = "Allow", Action = ["s3:PutObject", "s3:DeleteObject"], Resource = "${aws_s3_bucket.this["models"].arn}/retrain/*" },
+        { Effect = "Allow", Action = ["s3:ListBucketVersions"], Resource = aws_s3_bucket.this["models"].arn },
+        { Effect = "Allow", Action = ["s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"], Resource = "${aws_s3_bucket.this["models"].arn}/retrain/*" },
         { Effect = "Allow", Action = ["kms:Decrypt", "kms:GenerateDataKey"], Resource = aws_kms_key.this.arn },
         { Effect = "Allow", Action = ["sns:Publish"], Resource = aws_sns_topic.alerts.arn },
       ]
