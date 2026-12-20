@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import time
 
+import httpx
 import pytest
 
 from app.core.errors import UpstreamError
@@ -87,6 +88,7 @@ def aws(client, container, tree, monkeypatch, floci, gpu_host):
 
     monkeypatch.setattr(scoring_router, "serving_mode", mode)
     monkeypatch.setattr(container.scoring, "admin_call", admin_call)
+    candidate(tree["outputs"], "new_run")   # a candidate the API already has (its report synced from S3)
     yield client, tree["outputs"], name, api
     try:
         floci_client("ssm").delete_parameter(Name=name)
@@ -161,3 +163,105 @@ def test_locally_nothing_is_recorded(aws, container):
     container.settings.deployment = "local"
     assert client.post("/api/v1/scoring/models/new_run/activate", json={"approval": APPROVAL}).status_code == 200
     assert parameter(name) is None
+
+
+# ------------------------------------------------------------------ MLflow approval: the Registry page's Promote
+class Registry:
+    """MLflow's REST registry as the registrar Lambda leaves it (a mock transport: MLflow is not an AWS service)."""
+
+    def __init__(self, versions: dict[str, dict]):
+        self.versions, self.alias, self.calls = versions, {}, []
+
+    def handle(self, req: httpx.Request) -> httpx.Response:
+        path = req.url.path.split("/api/2.0/mlflow/")[1]
+        self.calls.append((req.method, path))
+        if path == "model-versions/get":
+            v = self.versions.get(req.url.params["version"])
+            return httpx.Response(200, json={"model_version": v}) if v else httpx.Response(
+                404, json={"error_code": "RESOURCE_DOES_NOT_EXIST", "message": "no such version"})
+        if path == "model-versions/search":
+            return httpx.Response(200, json={"model_versions": list(self.versions.values())})
+        if path == "registered-models/alias" and req.method == "POST":
+            body = json.loads(req.content)
+            self.alias[body["alias"]] = body["version"]
+            return httpx.Response(200, json={})
+        return httpx.Response(404, json={"message": f"unexpected {path}"})
+
+
+def version(n: str, run: str, status: str) -> dict:
+    return {"name": "argus-fraud", "version": n, "source": f"s3://models/models/{run}",
+            "tags": [{"key": "run", "value": run}, {"key": "status", "value": status}]}
+
+
+@pytest.fixture
+def registry(aws, container, monkeypatch):
+    reg = Registry({"1": version("1", "sample_run", "unverified"), "2": version("2", "fresh", "candidate"),
+                    "3": version("3", "new_run", "candidate")})
+    monkeypatch.setattr(container.mlflow, "http", httpx.AsyncClient(
+        base_url="http://mlflow.test/mlflow", transport=httpx.MockTransport(reg.handle)))
+    return reg
+
+
+def test_promoting_a_candidate_version_installs_it_on_the_gpu_host_and_marks_it_production(aws, registry, gpu_host):
+    client, outputs, name, api = aws
+    api["status"] = 404
+    candidate(outputs, "fresh")
+    r = client.post("/api/v1/registry/models/argus-fraud/versions/2/promote", json={"approval": APPROVAL})
+    assert r.status_code == 202 and r.json()["status"] == "installing"
+    assert parameter(name) == "fresh"                                       # the host's run, in SSM
+    assert invocation(r.json()["refresh_command"], gpu_host)["InstanceId"] == gpu_host
+    assert registry.alias == {"production": "2"}
+    assert r.json()["registry"] == "MLflow: argus-fraud version 2 is now 'production'"
+
+
+def test_promotion_needs_two_people_and_a_candidate(aws, registry):
+    client, outputs, name, api = aws
+    assert client.post("/api/v1/registry/models/argus-fraud/versions/3/promote").status_code == 428
+    api["status"] = 404
+    r = client.post("/api/v1/registry/models/argus-fraud/versions/1/promote", json={"approval": APPROVAL})
+    assert r.status_code == 409 and "only a candidate" in r.text          # unverified on disk: never recorded
+    assert parameter(name) is None and registry.alias == {}
+
+
+def test_a_version_without_a_run_or_unknown_is_refused(aws, registry):
+    client, _, name, _ = aws
+    registry.versions["4"] = {"name": "argus-fraud", "version": "4", "source": "s3://x", "tags": []}
+    r = client.post("/api/v1/registry/models/argus-fraud/versions/4/promote", json={"approval": APPROVAL})
+    assert r.status_code == 400 and "names no run" in r.text
+    assert client.post("/api/v1/registry/models/argus-fraud/versions/9/promote",
+                       json={"approval": APPROVAL}).status_code == 502
+    assert parameter(name) is None and registry.alias == {}
+
+
+def test_activating_from_the_scoring_page_also_moves_the_production_alias(aws, registry):
+    client, _, name, _ = aws
+    r = client.post("/api/v1/scoring/models/new_run/activate", json={"approval": APPROVAL})
+    assert r.status_code == 200 and parameter(name) == "new_run"
+    assert registry.alias == {"production": "3"}                            # MLflow always shows what is live
+
+
+def test_an_unreachable_registry_never_fails_an_activation(aws):
+    client, _, name, _ = aws                                                # MLflow at 127.0.0.1:9: nothing listens
+    r = client.post("/api/v1/scoring/models/new_run/activate", json={"approval": APPROVAL})
+    assert r.status_code == 200 and parameter(name) == "new_run"
+    assert r.json()["registry"].startswith("MLflow not updated")
+
+
+
+def test_on_aws_a_test_run_is_refused_even_when_the_answering_api_would_serve_it(aws, container, monkeypatch):
+    """Bug: the console trusted any API that answered 200; an API running the test profile (the local rehearsal's)
+    would switch a smoke run on to decide payments, and SSM and MLflow would record it as production."""
+    client, outputs, name, _ = aws
+    candidate(outputs, "smoke_run")
+    report = json.loads((outputs / "smoke_run" / "report.json").read_text())
+    (outputs / "smoke_run" / "report.json").write_text(json.dumps({**report, "config": {"test_run": True}}))
+    called = []
+
+    async def admin_call(method, path, *a, **k):   # the API itself would accept it (it runs the test profile)
+        called.append(path)
+        return 200, {"active_run": "smoke_run"}
+
+    monkeypatch.setattr(container.scoring, "admin_call", admin_call)
+    r = client.post("/api/v1/scoring/models/smoke_run/activate", json={"approval": APPROVAL})
+    assert r.status_code == 409 and "test-profile run" in r.text
+    assert called == [] and parameter(name) is None

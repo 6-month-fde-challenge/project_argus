@@ -25,7 +25,7 @@ DATA = HERE / "data.js"
 CODE = ("*.py", "*.sh", "*.tf", "*.tftpl", "*.ts", "*.tsx", "*.ps1", "*.yml", "*.yaml", "Dockerfile", "*.json",
         "*.conf", "*.ini", "*.js", "*.html", "*.css")
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".pytest_cache", "outputs", "data", ".hf_cache", "dist",
-             ".venv", "venv", ".terraform", ".claude", "architecture", "explorer"}
+             ".venv", "venv", ".terraform", ".build", ".claude", "architecture", "explorer"}
 SKIP_FILES = {".terraform.lock.hcl"}
 
 

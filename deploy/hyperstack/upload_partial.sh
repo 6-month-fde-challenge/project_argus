@@ -30,6 +30,8 @@ if command -v aws >/dev/null 2>&1; then
     | awscli s3 cp - "$DEST" --expected-size "$EXPECTED" --only-show-errors --no-progress
 else
   ENDPOINT=(); [ -z "${AWS_ENDPOINT_URL:-}" ] || ENDPOINT=(-e "AWS_ENDPOINT_URL=$AWS_ENDPOINT_URL")
+  # the rehearsal's VM: the emulator is host "aws" on its Docker network only (as in handover_cli.sh)
+  [ -z "${AWS_ENDPOINT_URL:-}" ] || [ -z "${ARGUS_AWS_CLI_NETWORK:-}" ] || ENDPOINT+=(--network "$ARGUS_AWS_CLI_NETWORK")
   tar -C training/outputs -cf - "${EXCLUDES[@]}" "$RUN" \
     | $DOCKER run --rm -i -e AWS_ACCESS_KEY_ID="$KEY_ID" -e AWS_SECRET_ACCESS_KEY="$KEY_SECRET" -e AWS_REGION="$REGION" \
         "${ENDPOINT[@]}" amazon/aws-cli:2.27.50 s3 cp - "$DEST" --expected-size "$EXPECTED" --only-show-errors --no-progress

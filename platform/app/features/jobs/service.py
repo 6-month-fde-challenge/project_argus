@@ -25,7 +25,7 @@ class JobRequest(BaseModel):
     run_name: str | None = Field(None, description="defaults to the profile's run_name")
     overrides: list[str] = Field(default_factory=list, description="dotted key=value, e.g. dpo.max_pairs=200")
     stages: list[str] | None = Field(None, description="subset of stages to (re)run; default = the profile's")
-    skip_data_sync: bool = Field(True, description="use the cached Supabase data (sync downloads only changes)")
+    skip_data_sync: bool = Field(True, description="use the prepared dataset (preparing it again copies only changes)")
     allow_existing: bool = Field(False, description="continue in an existing run folder instead of refusing")
     resume: bool = Field(False, description="continue a run that stopped half way from its first unfinished stage "
                                             "(argus_ft.pipeline --resume: its finished stages are kept)")

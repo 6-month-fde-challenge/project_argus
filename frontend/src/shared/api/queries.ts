@@ -29,6 +29,7 @@ export const keys = {
   streamSummary: (minutes: number) => ["stream", "summary", minutes] as const,
   streamEvents: ["stream", "events"] as const,
   data: ["data"] as const,
+  dataDatabase: ["data", "database"] as const,
   documents: ["docs", "documents"] as const,
   document: (name: string) => ["docs", "documents", name] as const,
   diagrams: ["docs", "diagrams"] as const,

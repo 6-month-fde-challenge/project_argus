@@ -8,7 +8,6 @@
     {"id": "aws", "name": "AWS ap-south-1", "x": 1040, "y": 50, "w": 340, "h": 720}
   ],
   "externals": [
-    {"id": "supabase", "name": "Supabase", "sub": "dataset bucket + tables", "x": 45, "y": 100},
     {"id": "github", "name": "GitHub Actions", "sub": "ci.yml · deploy.yml", "x": 45, "y": 400},
     {"id": "payments", "name": "Payment systems", "sub": "bank / Payment API", "x": 45, "y": 660},
     {"id": "hsapi", "name": "Hyperstack API", "sub": "create / delete VMs", "x": 790, "y": 570}
@@ -16,16 +15,16 @@
   "edges": [
     ["frontend", "platform", "/api/v1 (HTTP)"],
     ["platform", "deploy", "queued actions → agent"],
-    ["root", "training", "train · sync · prefetch"],
+    ["root", "training", "dataset · train · prefetch"],
     ["deploy", "hsapi", "hs.py: create / delete VM"],
     ["deploy", "training", "push code · train in tmux"],
-    ["supabase", "training", "dataset"],
+    ["root", "deploy", "the dataset → S3 → RDS"],
     ["training", "scoring_api", "bundle → S3"],
     ["deploy", "scoring_api", "ops.py deploy / serve"],
-    ["github", "deploy", "deploy.yml → ops.py deploy"],
+    ["github", "deploy", "deploy.yml → plan → approve → apply"],
     ["payments", "stream", "transactions (Kinesis)"],
     ["stream", "scoring_api", "POST /v1/fraud/score"],
-    ["platform", "scoring_api", "HTTP, tokens server-side"],
+    ["platform", "scoring_api", "HTTP, tokens server-side; Promote / Activate"],
     ["platform", "stream", "Live stream page"]
   ],
   "parts": [
@@ -37,7 +36,7 @@
       "entries": [
         ["argus.ps1: the one switch every command goes through", "argus.ps1", "switch \\(\\$Action\\) \\{"],
         ["docker-compose.yml: the trainer service (profile job)", "docker-compose.yml", "^  trainer:"],
-        ["deploy.yml: push to main deploys", ".github/workflows/deploy.yml", "ops.py deploy --tag"]
+        ["deploy.yml: push to main → plan → approve → apply", ".github/workflows/deploy.yml", "ops.py plan --tag"]
       ],
       "groups": [
         {"name": "Commands & containers", "summary": "How you start anything on your machine.", "files": [
@@ -48,9 +47,18 @@
             ["trainer", "^  trainer:"], ["scoring", "^  scoring:"], ["stream", "^  stream:"], ["platform", "^  platform:"]]],
           [".env.example", "Every setting with an explanation; copy to .env (never committed)."]
         ]},
+        {"name": "The dataset (argus_sample_data)", "summary": "The data every run trains on, and how it is ingested: files checked → S3 → the RDS database argus_data.", "files": [
+          ["argus_sample_data/ingest.py", "The one ingest script. File steps: check, pack, upload, verify. Database steps (the SQL file): create, load, lockdown, checks, report, reset.", [
+            ["check", "def check\\(data"], ["upload", "def upload\\(bucket"], ["Source (folder or S3)", "class Source:"], ["load (COPY)", "def load\\(con"],
+            ["database (the whole ingest)", "def database\\(con"], ["report", "def report\\(con"]]],
+          ["argus_sample_data/sql/argus_dataset.sql", "Every SQL statement, in sections: create (14 tables, indexes, the model_features view, ingest_runs), lockdown, checks, balance, reset.", [
+            ["create", "^-- @section create"], ["lockdown", "^-- @section lockdown"], ["checks", "^-- @section checks"], ["reset", "^-- @section reset"]]],
+          ["argus_sample_data/requirements.txt", "The pinned PostgreSQL driver (pg8000) the dataset Lambda carries."],
+          ["argus_sample_data/README.md", "The dataset, the tables and the ingest, step by step."]
+        ]},
         {"name": "CI/CD", "summary": "What GitHub runs on a push.", "files": [
-          [".github/workflows/ci.yml", "Every test suite against a throwaway Floci, plus Terraform, shellcheck and compose checks."],
-          [".github/workflows/deploy.yml", "Push to main → tests → ops.py deploy (once ops.py up has set AWS_ROLE_ARN).", [["deploy step", "ops.py deploy --tag"]]],
+          [".github/workflows/ci.yml", "Every test suite against a throwaway Floci, plus Terraform fmt/validate, Checkov, shellcheck and compose checks."],
+          [".github/workflows/deploy.yml", "Push to main → tests → plan (images, saved plan, Checkov) → a reviewer approves → apply that plan (once ops.py up has set AWS_ROLE_ARN).", [["plan step", "ops.py plan --tag"], ["apply step", "ops.py apply --plan"]]],
           [".github/workflows/destroy.yml", "Manual teardown of the AWS stack, with a typed confirmation."]
         ]},
         {"name": "Docs & rules", "summary": "What to read, and the rules of the repository.", "files": [
@@ -96,7 +104,7 @@
           ["frontend/src/features/runs/components/", "LadderTimeline, LossChart, Consoles (events, job log), sections (per-stage report renderers)."],
           ["frontend/src/features/runs/api.ts", "Run queries."],
           ["frontend/src/features/compare/ComparePage.tsx", "Runs side by side: scorers, recall, gate, explainers."],
-          ["frontend/src/features/registry/RegistryPage.tsx", "MLflow tracking and registry."],
+          ["frontend/src/features/registry/RegistryPage.tsx", "MLflow tracking and registry: Promote on a version (with the approval in production); on AWS the hand-overs waiting for the registrar, with Register again.", [["PromoteButton", "export function PromoteButton"], ["Handovers", "export function Handovers"]]],
           ["frontend/src/features/profiles/ProfilesPage.tsx", "Profiles editor (local only)."]
         ]},
         {"name": "Serving pages", "summary": "Score, set rules, watch the stream.", "files": [
@@ -114,6 +122,7 @@
           ["frontend/src/features/aws/AwsPage.tsx", "Deploy / destroy through GitHub Actions (local only)."],
           ["frontend/src/features/approvals/ApprovalsPage.tsx", "Two-person approval with a login (AWS console)."],
           ["frontend/src/features/data/DataPage.tsx", "The dataset: splits and sizes."],
+          ["frontend/src/features/data/DatabaseCard.tsx", "The dataset database: rows per table, checks, the ingest log; Ingest / Re-ingest on AWS.", [["DatabaseCard", "export function DatabaseCard"]]],
           ["frontend/src/features/docs/DocsPage.tsx", "The client documents and diagrams."]
         ]},
         {"name": "Shared code", "summary": "API client, design system, helpers.", "files": [
@@ -179,10 +188,10 @@
           ["platform/app/features/jobs/service.py", "Validate a run request, queue it, schedule it.", [["build_command", "def build_command\\(self"], ["scheduler", "async def scheduler_loop"]]],
           ["platform/app/features/training_vm/router.py", "AWS console: start / watch / stop a Hyperstack VM through the retrain Lambda."],
           ["platform/app/features/profiles/router.py", "Training profiles: read, validate, edit, create, delete."],
-          ["platform/app/features/registry/router.py", "MLflow tracking and registry for the UI."]
+          ["platform/app/features/registry/router.py", "MLflow tracking and registry for the UI; Promote a version (MLflow's production alias, through the one activation path); on AWS the hand-overs waiting for the registrar and Register again.", [["promote", "async def promote\\(name"], ["handovers", "async def handovers\\(c"], ["register_again", "async def register_again\\(run"]]]
         ]},
         {"name": "Serving & stream", "summary": "The Fraud Model API and the stream, through the platform.", "files": [
-          ["platform/app/features/scoring/router.py", "The Fraud Model API through the platform (tokens stay server-side)."],
+          ["platform/app/features/scoring/router.py", "The Fraud Model API through the platform (tokens stay server-side). activate_run is the one way a run goes live: approval, the candidate rule on AWS, the API, the GPU host (SSM), then the production alias.", [["activate_run", "async def activate_run\\(c"], ["candidate only (AWS)", "if why := run_status\\.activation_refusal\\("], ["mark_production", "async def mark_production\\(c"]]],
           ["platform/app/features/scoring/samples.py", "Playground samples."],
           ["platform/app/features/stream/router.py", "Relays the Live stream page to the stream service."],
           ["platform/app/features/system/router.py", "Health, GPU telemetry, start / stop serving."]
@@ -196,7 +205,7 @@
           ["platform/app/features/aws/router.py", "The AWS page."],
           ["platform/app/features/aws/service.py", "Deploy / destroy through GitHub Actions."],
           ["platform/app/features/approvals/router.py", "Who is signed in; the approval queue."],
-          ["platform/app/features/knowledge/router.py", "Dataset overview, client documents, diagrams."]
+          ["platform/app/features/knowledge/router.py", "Dataset overview, the database report and re-ingest, client documents, diagrams.", [["database", "@router.get\\(\"/data/database\"\\)"], ["ingest", "@router.post\\(\"/data/database/ingest\"\\)"]]]
         ]},
         {"name": "Infrastructure adapters", "summary": "Files, Docker, HTTP, GitHub, AWS.", "files": [
           ["platform/app/infra/runs_repo.py", "Reads training/outputs/<run>/ (cached)."],
@@ -212,7 +221,7 @@
           ["platform/app/infra/gpu.py", "NVML telemetry, read-only."],
           ["platform/app/infra/docs_repo.py", "Client documents (.docx → HTML) and diagrams."],
           ["platform/app/infra/github.py", "GitHub REST: workflows and variables."],
-          ["platform/app/infra/aws_serving.py", "SSM active-run parameter and the GPU host's install command."],
+          ["platform/app/infra/aws_serving.py", "SSM active-run parameter and the GPU host's install command (SSM SendCommand: refresh.sh models).", [["set_active_run", "def set_active_run\\(s"]]],
           ["platform/app/infra/fs.py", "Writes into the host's repository without taking files from the host user."]
         ]},
         {"name": "Container & tests", "summary": "Image, settings and tests.", "files": [
@@ -223,6 +232,8 @@
           ["platform/tests/__init__.py", "Test package marker."],
           ["platform/tests/conftest.py", "Temporary outputs / configs / docs tree, fake job runner."],
           ["platform/tests/test_api.py", "Every router: happy path and edge cases."],
+          ["platform/tests/test_dataset_db.py", "The Dataset page's database report and re-ingest (a stand-in dataset Lambda on Floci)."],
+          ["platform/tests/test_registry_handover.py", "Hand-overs waiting for the registrar and Register again (Floci S3 + Lambda)."],
           ["platform/tests/test_auth.py", "ALB / Cognito sign-in and the approval queue."],
           ["platform/tests/test_aws_serving.py", "Activating a run on AWS: only a candidate."],
           ["platform/tests/test_events_and_live.py", "Event tailing and the live-state fold."],
@@ -242,7 +253,7 @@
       "runs": "Your laptop; parts run on the training VM (hyperstack/*.sh) and in AWS (Lambdas, GPU host templates).",
       "entries": [
         ["hs.py pipeline(): a whole Hyperstack run", "deploy/hyperstack/hs.py", "def pipeline\\(profile"],
-        ["ops.py deploy(): code to AWS", "deploy/ops.py", "def deploy\\(c"],
+        ["ops.py deploy(): plan + apply", "deploy/ops.py", "def deploy\\(c"],
         ["agent.py: runs the UI's actions", "deploy/agent.py", "def serve_forever\\(self\\)"],
         ["rehearse.py: AWS on your laptop (Floci)", "deploy/local/rehearse.py", "def apply_stack\\(\\)"]
       ],
@@ -270,9 +281,11 @@
           ["deploy/hyperstack/handover_cli.sh", "Sourced: the AWS CLI with the upload-only key."]
         ]},
         {"name": "AWS command line", "summary": "ops.py and the Linux wrappers.", "files": [
-          ["deploy/ops.py", "AWS command line: up, check, bootstrap, deploy, images, code, secrets, serve, register, retrain, user, status, down, audit.", [
-            ["bootstrap", "def bootstrap\\(c"], ["deploy", "def deploy\\(c"], ["build_push (ECR)", "def build_push\\(c"], ["upload_code", "def upload_code\\(c"],
-            ["run_refusal", "def run_refusal\\("], ["serve", "def serve\\(c"], ["retrain", "def retrain\\(c"]]],
+          ["deploy/ops.py", "AWS command line: up, check, bootstrap, deploy, plan, apply, images, code, dataset, secrets, serve, register, retrain, user, status, down, audit.", [
+            ["bootstrap", "def bootstrap\\(c"], ["plan", "def plan\\(c"], ["apply", "def apply\\(c"], ["deploy", "def deploy\\(c"], ["build_push (ECR)", "def build_push\\(c"], ["upload_code", "def upload_code\\(c"],
+            ["run_refusal", "def run_refusal\\("], ["serve", "def serve\\(c"], ["register", "def register\\(c"], ["retrain", "def retrain\\(c"], ["secrets", "def secrets\\(c"],
+            ["seed_dataset (S3)", "def seed_dataset\\(c"], ["load_database (Lambda)", "def load_database\\(out"]]],
+          ["deploy/dataset_bundle.py", "Builds the dataset Lambda's folder: handler, ingest.py, the SQL file, the pinned driver.", [["build", "def build\\(out"]]],
           ["deploy/check.py", "One-screen health check (argus.ps1 check)."],
           ["deploy/common.sh", "Shared bash helpers, sourced by every deploy script."],
           ["deploy/compose/serve.sh", "Linux: serve a run (argus.ps1 serve)."],
@@ -285,51 +298,72 @@
           ["deploy/ops_actions.json", "Every UI action: parameters, approval, argv for Linux and Windows.", [["pipeline", "\"pipeline\": \\{"], ["aws_local", "\"aws_local\": \\{"]]],
           ["deploy/ops_catalog.py", "Validates parameters and renders the argv."]
         ]},
-        {"name": "AWS infrastructure (Terraform)", "summary": "The whole AWS stack, as code.", "files": [
-          ["deploy/terraform/versions.tf", "Pinned providers, S3 backend."],
-          ["deploy/terraform/variables.tf", "Every setting of the stack."],
-          ["deploy/terraform/network.tf", "VPC, subnets, NAT, endpoints, security groups."],
-          ["deploy/terraform/alb.tf", "HTTPS load balancer and the Cognito login (the only public entry)."],
-          ["deploy/terraform/ecs.tf", "ECR, SSM parameters, Fargate services (console, MLflow, stream), roles."],
-          ["deploy/terraform/gpu.tf", "The g6.xlarge GPU host (Fraud Model API, vLLM, Redis)."],
-          ["deploy/terraform/kinesis.tf", "Transactions and decisions streams; Firehose to the audit bucket."],
-          ["deploy/terraform/lambda.tf", "Registrar, retrain and weekly-report Lambdas; schedules; S3 trigger."],
-          ["deploy/terraform/monitoring.tf", "SNS topics, alarms, dashboard."],
-          ["deploy/terraform/rds.tf", "PostgreSQL for MLflow."],
-          ["deploy/terraform/secrets.tf", "Secrets Manager: app secrets and training secrets."],
-          ["deploy/terraform/storage.tf", "KMS, the four buckets, the upload-only hand-over user."],
+        {"name": "AWS infrastructure (Terraform)", "summary": "The whole AWS stack as code: a thin root that composes 12 modules, one values file per environment.", "files": [
+          ["deploy/terraform/main.tf", "The composition: the 12 modules in order, each given what it needs.", [["network", "module \"network\" \\{"], ["services", "module \"services\" \\{"]]],
+          ["deploy/terraform/variables.tf", "Every setting of the stack, with descriptions and validation."],
           ["deploy/terraform/outputs.tf", "What ops.py and the workflows read."],
-          ["deploy/terraform/bootstrap/main.tf", "State bucket and the GitHub deploy role."],
-          ["deploy/terraform/templates/gpu_user_data.sh.tftpl", "GPU host first boot: compose file, refresh script, systemd timers."],
-          ["deploy/terraform/templates/gpu_compose.yml.tftpl", "The GPU host's services."],
-          ["deploy/terraform/templates/gpu_refresh.sh.tftpl", "refresh.sh: images, models, the active run, every 5 min.", [["apply_run", "apply_run\\(\\) \\{"]]],
-          ["deploy/terraform/templates/outputs_sync.sh", "The console's sidecar: run reports from S3 every 60 s."],
+          ["deploy/terraform/versions.tf", "Pinned Terraform and providers; the S3 state backend."],
+          ["deploy/terraform/providers.tf", "The AWS provider and the tags every resource gets."],
+          ["deploy/terraform/environments/prod.tfvars", "Production's values (reviewed in git)."],
+          ["deploy/terraform/environments/local.tfvars", "The local rehearsal's values (Floci)."],
+          ["deploy/terraform/bootstrap/main.tf", "State bucket and the scoped GitHub deploy role (plan and apply environments)."],
           ["deploy/terraform/.gitignore", "Local state and plugin caches."]
         ]},
+        {"name": "Terraform modules", "summary": "One module per concern: main.tf, variables.tf, outputs.tf each.", "files": [
+          ["deploy/terraform/modules/network/", "VPC, subnets, flow logs, NAT, endpoints, security groups and the rules between them (gpu-mlflow: the GPU host reads MLflow's production alias)."],
+          ["deploy/terraform/modules/storage/", "KMS key, the four buckets (access logs, lifecycles, Object Lock), the upload-only hand-over user."],
+          ["deploy/terraform/modules/config/", "Secrets Manager (app and training secrets), the SSM parameters."],
+          ["deploy/terraform/modules/database/", "PostgreSQL: the MLflow database and the dataset database argus_data."],
+          ["deploy/terraform/modules/streaming/", "Transactions and decisions streams; Firehose to the audit bucket."],
+          ["deploy/terraform/modules/notifications/", "SNS topics: alerts and operator actions."],
+          ["deploy/terraform/modules/edge/", "WAF, HTTPS load balancer, certificate, Cognito login (the only public entry)."],
+          ["deploy/terraform/modules/registry/", "ECR repositories (immutable tags, scanned on push)."],
+          ["deploy/terraform/modules/gpu_host/main.tf", "The g6.xlarge GPU host (Fraud Model API, vLLM, Redis); its role writes only the active-run parameter (MLflow promotion).", [["ssm:PutParameter", "Action = \\[\"ssm:PutParameter\"\\]"]]],
+          ["deploy/terraform/modules/gpu_host/variables.tf", "The GPU host's inputs."],
+          ["deploy/terraform/modules/gpu_host/outputs.tf", "Instance id, address, log group."],
+          ["deploy/terraform/modules/gpu_host/templates/gpu_user_data.sh.tftpl", "GPU host first boot: compose file, refresh script, systemd timers."],
+          ["deploy/terraform/modules/gpu_host/templates/gpu_compose.yml.tftpl", "The GPU host's services."],
+          ["deploy/terraform/modules/gpu_host/templates/gpu_refresh.sh.tftpl", "refresh.sh, every 5 min: images, models, MLflow's production alias (promote: a candidate only, tagged on the version), the active run.", [["sync_s3", "^sync_s3\\(\\) \\{"], ["promote", "^promote\\(\\) \\{"], ["apply_run", "apply_run\\(\\) \\{"]]],
+          ["deploy/terraform/modules/functions/main.tf", "Registrar, retrain, weekly-report and dataset Lambdas; schedules; S3 trigger."],
+          ["deploy/terraform/modules/functions/variables.tf", "The functions' inputs."],
+          ["deploy/terraform/modules/functions/outputs.tf", "Function names and ARNs."],
+          ["deploy/terraform/modules/services/main.tf", "ECS Fargate services (console, MLflow, stream), task roles, Cloud Map. The console may invoke the retrain, dataset and registrar Lambdas and move the active run (SSM).", [["ARGUS_REGISTRAR_FUNCTION", "ARGUS_REGISTRAR_FUNCTION"], ["ssm:SendCommand", "Action = \\[\"ssm:SendCommand\"\\]"]]],
+          ["deploy/terraform/modules/services/variables.tf", "The services' inputs."],
+          ["deploy/terraform/modules/services/outputs.tf", "Cluster, services, log groups."],
+          ["deploy/terraform/modules/services/templates/outputs_sync.sh", "The console's sidecar: run reports from S3 every 60 s."],
+          ["deploy/terraform/modules/monitoring/", "CloudWatch alarms and the dashboard."]
+        ]},
         {"name": "AWS Lambdas", "summary": "Code that runs inside AWS on events and schedules.", "files": [
-          ["deploy/terraform/lambda/registrar.py", "A bundle arrives: verify sha256 → copy → register in MLflow → notify.", [["handler", "def handler\\(event, _context\\)"], ["register", "def register\\(run"], ["verify + copy", "def _verify_copy\\("]]],
-          ["deploy/terraform/lambda/retrain.py", "Start, list, stop and reap Hyperstack training VMs.", [["handler", "def handler\\(event, _context\\)"], ["start", "def start\\(event"], ["reap", "def reap\\(_event"]]],
-          ["deploy/terraform/lambda/weekly_report.py", "The weekly performance e-mail from CloudWatch (MLOPS-03)."]
+          ["deploy/terraform/modules/functions/src/registrar.py", "A bundle arrives: verify sha256 → copy → register in MLflow → notify.", [["handler", "def handler\\(event, _context\\)"], ["register", "def register\\(run"], ["verify + copy", "def _verify_copy\\("]]],
+          ["deploy/terraform/modules/functions/src/retrain.py", "Start, list, stop and reap Hyperstack training VMs.", [["handler", "def handler\\(event, _context\\)"], ["start", "def start\\(event"], ["reap", "def reap\\(_event"]]],
+          ["deploy/terraform/modules/functions/src/weekly_report.py", "The weekly performance e-mail from CloudWatch (MLOPS-03)."],
+          ["deploy/terraform/modules/functions/src/dataset.py", "Ingest (or re-ingest) the dataset from S3 into RDS argus_data; report it.", [["handler", "def handler\\(event"]]]
         ]},
         {"name": "Local AWS rehearsal (Floci)", "summary": "The real Terraform on an AWS emulator, on your laptop.", "files": [
-          ["deploy/local/rehearse.py", "Terraform on Floci, the stream, ~20 checks, destroy, down.", [["start_emulator", "def start_emulator\\("], ["apply_stack", "def apply_stack\\(\\)"], ["run_stream", "def run_stream\\(\\)"], ["traffic", "def traffic\\("], ["verify", "def verify\\(\\) -> int"], ["destroy", "def destroy\\(\\) -> int"], ["down", "def down\\(\\) -> None"]]],
+          ["deploy/local/rehearse.py", "Terraform on Floci, the dataset into RDS, the hand-over and MLflow approval (S4a), the stream, training from the console (training, S4b), every check, destroy, down.", [["start_emulator", "def start_emulator\\("], ["apply_stack", "def apply_stack\\(\\)"], ["handover_flow", "def handover_flow\\(run"], ["mlflow_promotion", "def mlflow_promotion\\(run"], ["run_stream", "def run_stream\\(\\)"], ["traffic", "def traffic\\("], ["training_flow", "def training_flow\\(run"], ["console_promotions", "def console_promotions\\(runs"], ["verify", "def verify\\(\\) -> int"], ["destroy", "def destroy\\(\\) -> int"], ["down", "def down\\(\\) -> None"]]],
           ["deploy/local/inside.py", "The rehearsal's checks from inside the emulator network.", [["verify", "def verify\\(\\) -> int"]]],
           ["deploy/local/floci_override.tf", "Points every Terraform endpoint at Floci (rehearsal only)."],
           ["deploy/local/test_floci.py", "The throwaway Floci for the test suites and CI; clean."],
-          ["deploy/local/dockerclean.py", "Removes containers together with their volumes."]
+          ["deploy/local/dockerclean.py", "Removes containers together with their volumes."],
+          ["deploy/local/hyperstack_standin.py", "A stand-in for Hyperstack's API (rehearse.py training): Hyperstack is never called."],
+          ["deploy/local/vm/Dockerfile", "The stand-in training VM: runs the retrain Lambda's cloud-init unchanged on this GPU."]
         ]},
         {"name": "Tests", "summary": "Tests for everything above (AWS parts on Floci).", "files": [
           ["deploy/tests/requirements.txt", "Pinned test dependencies."],
           ["deploy/tests/conftest.py", "Every AWS call goes to Floci."],
           ["deploy/tests/test_ops.py", "ops.py: settings, allow-list, serve refusals, AWS commands."],
+          ["deploy/tests/test_terraform.py", "The stack's shape: modules, environment values, S3 state, plan → review → apply, scoped deploy role."],
           ["deploy/tests/test_agent.py", "The agent and the catalogue: what the UI can make the host run."],
           ["deploy/tests/test_check.py", "The health check."],
           ["deploy/tests/test_hs_download.py", "A VM run never mixes with a local run of the same name."],
           ["deploy/tests/test_hyperstack_api.py", "The key-pair check, with a fake API transport."],
           ["deploy/tests/test_lambdas.py", "The Lambdas against Floci."],
           ["deploy/tests/test_rehearse.py", "The rehearsal's logic and the stream's IAM check."],
+          ["deploy/tests/test_promote.py", "The GPU host's MLflow approval (production alias -> active run), against Floci SSM."],
           ["deploy/tests/test_scripts.py", "Every shell script run for real under bash."],
-          ["deploy/tests/test_explorer.py", "This explorer stays complete and its code links stay valid."]
+          ["deploy/tests/test_explorer.py", "This explorer stays complete and its code links stay valid."],
+          ["deploy/tests/test_dataset_lambda.py", "The SQL file, the bundle, and the dataset Lambda against Floci RDS: load, keep, re-ingest, refusals."],
+          ["deploy/tests/test_one_data_source.py", "Guard: the repository names one data source only."]
         ]}
       ]
     },
@@ -383,7 +417,7 @@
           ["training/argus_features/drift.py", "Reference distributions and PSI."]
         ]},
         {"name": "Data & models", "summary": "Download, load and build.", "files": [
-          ["training/argus_ft/supabase_data.py", "Downloads the dataset: bucket → data/raw, tables → data/db.", [["sync", "def sync\\("], ["fetch_tables", "def fetch_tables\\("]]],
+          ["training/argus_ft/dataset.py", "Prepares the dataset from argus_sample_data: files → data/raw, tables → data/db.", [["sync", "def sync\\("], ["fetch_tables", "def fetch_tables\\("]]],
           ["training/argus_ft/data.py", "Loads the training files into tokenised datasets."],
           ["training/argus_ft/db.py", "Joined views over the table snapshots."],
           ["training/argus_ft/prefetch.py", "Downloads every model a profile uses, before training."],
@@ -415,7 +449,8 @@
           ["training/.gitignore", "Data, outputs, caches."],
           ["training/tests/__init__.py", "Test package marker."],
           ["training/tests/test_argus_features.py", "Features, prompts, FE-08, drift, Redis keys, training/serving parity."],
-          ["training/tests/test_dataset_presence.py", "A fresh machine downloads the dataset even with --no-sync."],
+          ["training/tests/test_dataset.py", "argus_sample_data → data/raw and data/db: the same files and tables, fingerprinted."],
+          ["training/tests/test_dataset_presence.py", "A fresh machine prepares the dataset even with --no-sync."],
           ["training/tests/test_db.py", "Table joins: every column from exactly one table."],
           ["training/tests/test_governance_and_checkpoints.py", "Redaction, memorisation, checkpoints, answer key, bundle."],
           ["training/tests/test_schedule_and_resume.py", "The ladder on 1 and 2 GPUs, failures, HYBRID skips, --resume."],
@@ -457,6 +492,7 @@
         ]},
         {"name": "Audit & monitoring", "summary": "Every decision recorded; daily drift.", "files": [
           ["scoring_api/argus_api/audit.py", "One JSON line per decision; async explanations appended."],
+          ["scoring_api/argus_api/audit_archive.py", "Ships the audit log's new lines to the S3 audit bucket (every 5 min on the GPU host)."],
           ["scoring_api/argus_api/drift.py", "Daily PSI against the run's reference; to CloudWatch."]
         ]},
         {"name": "Command-line tools", "summary": "Run against a live API.", "files": [
@@ -471,7 +507,8 @@
           ["scoring_api/tests/test_contract.py", "Validation, rules engine, reason codes, deployments, scenarios."],
           ["scoring_api/tests/test_features.py", "Redis feature store equals the training replay."],
           ["scoring_api/tests/test_explainer_startup.py", "The explainer as the API builds it at startup."],
-          ["scoring_api/tests/test_drift_publish.py", "Drift metrics reach CloudWatch (on Floci)."]
+          ["scoring_api/tests/test_drift_publish.py", "Drift metrics reach CloudWatch (on Floci)."],
+          ["scoring_api/tests/test_audit_archive.py", "Audit lines shipped once each, across rotations."]
         ]}
       ]
     },
@@ -515,29 +552,30 @@
   "flows": [
     {
       "id": "hyperstack", "title": "A training run on Hyperstack", "trigger": "UI: Train on Hyperstack · CLI: .\\argus.ps1 hs pipeline --profile prod",
-      "actors": [["you", "Laptop: hs.py"], ["hsapi", "Hyperstack API"], ["vm", "A100 VM"], ["supa", "Supabase"], ["s3", "S3 hand-over"], ["out", "training/outputs"]],
+      "actors": [["you", "Laptop: hs.py"], ["hsapi", "Hyperstack API"], ["vm", "A100 VM"], ["hf", "Hugging Face"], ["s3", "S3 hand-over"], ["out", "training/outputs"]],
       "steps": [
         ["you", "you", "Start: refuse if a local run of that name exists", "pipeline() reads the run name from the profile and stops before any VM is created if training/outputs/<run> exists.", "deploy/hyperstack/hs.py", "def pipeline\\(profile"],
         ["you", "hsapi", "Create the VM", "Environment, key pair (refuses one holding another key), the VM of the chosen size (--flavor; labelled run, profile, flavor, keep), then SSH opened only from your IP.", "deploy/hyperstack/hs.py", "def create\\(profile"],
         ["hsapi", "vm", "VM is ACTIVE", "The VM id is saved in training/outputs/_deploy/hyperstack_vm.json so status, logs and delete find it.", "deploy/hyperstack/hs.py", "STATE = ROOT"],
-        ["you", "vm", "Push the code", "A tarball of docker-compose.yml, training/ and deploy/hyperstack, plus only the listed .env keys.", "deploy/hyperstack/hs.py", "PUSH = \\("],
+        ["you", "vm", "Push the code", "A tarball of docker-compose.yml, training/, deploy/hyperstack and the dataset (argus_sample_data/data), plus only the listed .env keys.", "deploy/hyperstack/hs.py", "PUSH = \\("],
         ["you", "vm", "Resume: push the run", "With --resume, this machine's copy of the failed run goes to the VM (checked against bundle.json); the ladder continues from its first unfinished stage.", "deploy/hyperstack/hs.py", "def push_run\\(run"],
         ["you", "vm", "Set up the VM", "setup_vm.sh: Docker and NVIDIA checks, then builds the trainer image.", "deploy/hyperstack/setup_vm.sh", "compose build trainer"],
-        ["vm", "supa", "Download data and models", "The dataset from Supabase, then every model the profile uses, so GPU time is not spent downloading.", "deploy/hyperstack/setup_vm.sh", "argus_ft.prefetch"],
+        ["vm", "hf", "Prepare data, download models", "The dataset (pushed with the code) prepared into training/data, then every model the profile uses, so GPU time is not spent downloading.", "deploy/hyperstack/setup_vm.sh", "argus_ft.prefetch"],
         ["you", "vm", "Train in tmux", "train.sh runs python -m argus_ft.pipeline in the trainer container, inside tmux so a dropped SSH does not stop it.", "deploy/hyperstack/train.sh", "CMD=\\(\\$DOCKER compose run"],
         ["vm", "you", "Live log", "Your laptop tails train.log every 60 s until the finished line, with an hours guard.", "deploy/hyperstack/hs.py", "def follow\\(max_hours"],
         ["vm", "s3", "Upload the bundle", "Every file first, bundle.json last, with the upload-only key: AWS only ever sees a complete bundle.", "deploy/hyperstack/upload.sh", "step \"bundle.json for \\$RUN\""],
         ["vm", "s3", "Or keep the finished stages", "A failed run is never registered: its finished stages go to handover/<run>/partial.tar (to resume), FAILED reports the exit code.", "deploy/hyperstack/upload_partial.sh", "DEST=\"s3://\\$BUCKET/handover/\\$RUN/partial\\.tar\""],
         ["vm", "out", "Laptop copy", "Streamed to a temporary folder, every file checked against bundle.json, then renamed into place.", "deploy/hyperstack/hs.py", "def download\\(run"],
-        ["you", "hsapi", "Delete the VM", "Billing stops. Kept only with --keep-vm, or if the run could be neither uploaded nor downloaded.", "deploy/hyperstack/hs.py", "def delete\\(yes"]
+        ["you", "hsapi", "Delete the VM", "Billing stops. Kept only with --keep-vm, or if the run could be neither uploaded nor downloaded.", "deploy/hyperstack/hs.py", "def delete\\(yes"],
+        ["out", "s3", "Hand over later (S4a)", "A run trained before the AWS stack existed: hs.py handover <run> sends the laptop copy with the upload-only key, bundle.json last. The registrar takes it from there; everything after is in the AWS console.", "deploy/hyperstack/hs.py", "def handover\\(run"]
       ]
     },
     {
       "id": "ladder", "title": "Inside a training run: the stage ladder", "trigger": "python -m argus_ft.pipeline --config configs/<profile>.yaml [--set k=v]",
-      "actors": [["cli", "pipeline.py"], ["cfg", "config.py"], ["supa", "Supabase"], ["stage", "stage process"], ["gate", "gate"], ["out", "outputs/{run}"]],
+      "actors": [["cli", "pipeline.py"], ["cfg", "config.py"], ["kit", "argus_sample_data"], ["stage", "stage process"], ["gate", "gate"], ["out", "outputs/{run}"]],
       "steps": [
         ["cli", "cfg", "Read the settings", "base.yaml ← the profile (extends:) ← --set key=value. Removed settings stop the run.", "training/argus_ft/config.py", "def load_config\\("],
-        ["cli", "supa", "Download the dataset", "Skipped with --no-sync, except on a fresh machine with no data.", "training/argus_ft/pipeline.py", "sync\\(cfg.data_dir\\)"],
+        ["cli", "kit", "Prepare the dataset", "Checked against the manifest and converted into data/raw and data/db; skipped with --no-sync, except on a fresh machine with no data.", "training/argus_ft/pipeline.py", "sync\\(cfg.data_dir\\)"],
         ["cli", "stage", "Each stage in a fresh process", "run_stage() spawns a process per stage, so GPU memory is fully released between stages.", "training/argus_ft/pipeline.py", "def run_stage\\("],
         ["cli", "stage", "Several GPUs: stages side by side", "Every ready stage starts on a free GPU (the scorer branch next to the explainer branch); one GPU keeps the listed order. --resume skips stages report.json records as finished.", "training/argus_ft/schedule.py", "def run_ladder\\("],
         ["stage", "out", "Data checks, features, redaction", "Leakage checks, point-in-time features by event replay (the same code live scoring uses), PII redaction.", "training/argus_ft/stages/features.py", "def run\\(ctx"],
@@ -581,29 +619,36 @@
       ]
     },
     {
-      "id": "aws", "title": "Shipping to AWS and putting a model live", "trigger": "git push main · ops.py deploy · ops.py serve <run>",
-      "actors": [["gh", "GitHub Actions"], ["ops", "ops.py"], ["aws", "ECR · S3 · Terraform"], ["reg", "registrar Lambda"], ["gpu", "GPU host"]],
+      "id": "aws", "title": "Shipping to AWS and putting a model live", "trigger": "git push main · ops.py deploy · console: Registry → Promote (or the production alias in MLflow, or ops.py serve <run>)",
+      "actors": [["gh", "GitHub Actions"], ["ops", "ops.py"], ["aws", "ECR · S3 · Terraform"], ["reg", "registrar Lambda"], ["con", "AWS console"], ["mlf", "MLflow"], ["gpu", "GPU host"]],
       "steps": [
-        ["gh", "ops", "Push to main", "deploy.yml runs every test, then ops.py deploy.", ".github/workflows/deploy.yml", "ops.py deploy --tag"],
+        ["gh", "ops", "Push to main", "deploy.yml runs every test, plans (images, saved plan, Checkov), waits for a reviewer, then applies that plan.", ".github/workflows/deploy.yml", "ops.py plan --tag"],
         ["ops", "aws", "Images and code", "Four images to ECR; the code tarball to S3 (the GPU host builds the API from it).", "deploy/ops.py", "def upload_code\\(c"],
-        ["ops", "aws", "terraform apply", "The whole stack, then wait until the services are stable.", "deploy/ops.py", "def deploy\\(c"],
-        ["aws", "reg", "A model bundle lands", "When bundle.json reaches handover/<run>/, the registrar Lambda starts.", "deploy/terraform/lambda/registrar.py", "def handler\\(event, _context\\)"],
-        ["reg", "aws", "Verify, copy, register", "Every sha256 checked, copied to models/<run>/, registered in MLflow. Any mismatch: nothing copied.", "deploy/terraform/lambda/registrar.py", "def register\\(run"],
-        ["ops", "ops", "Only a candidate", "ops.py serve refuses test, unverified and rejected runs.", "deploy/ops.py", "def run_refusal\\("],
-        ["ops", "gpu", "Put it live", "SSM active-run parameter, then the GPU host refreshes through SSM Run Command.", "deploy/ops.py", "def serve\\(c"],
-        ["gpu", "gpu", "Refresh", "Syncs the run from S3 and starts scoring, Redis and vLLM. A timer runs this every 5 min.", "deploy/terraform/templates/gpu_refresh.sh.tftpl", "apply_run\\(\\) \\{"]
+        ["ops", "aws", "terraform apply", "The whole stack, then the code, the dataset, the training secret (.env's Hyperstack key); wait until the services are stable.", "deploy/ops.py", "def deploy\\(c"],
+        ["aws", "reg", "A model bundle lands", "When bundle.json reaches handover/<run>/ (the VM's upload, or hs.py handover from a laptop copy), its S3 event starts the registrar Lambda.", "deploy/terraform/modules/functions/src/registrar.py", "def handler\\(event, _context\\)"],
+        ["reg", "mlf", "Verify, copy, register", "Every sha256 checked, copied to models/<run>/, registered in MLflow as a version of argus-fraud (tags run, status), e-mailed. Any mismatch: nothing copied.", "deploy/terraform/modules/functions/src/registrar.py", "def register\\(run"],
+        ["con", "reg", "Register again", "A hand-over the registrar rejected stays listed (Registry → Hand-overs waiting for the registrar); Register again invokes the same Lambda asynchronously (ops.py register does the same).", "platform/app/features/registry/router.py", "async def register_again\\(run"],
+        ["con", "con", "Promote (two people)", "Registry → Promote on a version: in production a second signed-in user approves on the Approvals page. The version's run tag names the run.", "platform/app/features/registry/router.py", "async def promote\\(name"],
+        ["con", "con", "Only a candidate", "On AWS the console judges the run from its synced report before it asks the Fraud Model API: test, unverified and rejected runs get 409.", "platform/app/features/scoring/router.py", "if why := run_status\\.activation_refusal\\("],
+        ["con", "gpu", "Record it, install it", "The SSM active-run parameter; when the GPU host does not have the run yet, SSM SendCommand runs refresh.sh models there (202 installing).", "platform/app/infra/aws_serving.py", "def set_active_run\\(s"],
+        ["con", "mlf", "The production alias", "The version that now serves gets MLflow's production alias (best effort: the run is live either way). Scoring → Activate moves it too.", "platform/app/features/scoring/router.py", "async def mark_production\\(c"],
+        ["mlf", "gpu", "Or: the alias set in MLflow", "refresh.sh's promote() reads the production alias every 5 min: a candidate's run becomes the active run (ssm put-parameter), anything else is refused; the version is tagged promotion. Once per alias move.", "deploy/terraform/modules/gpu_host/templates/gpu_refresh.sh.tftpl", "^promote\\(\\) \\{"],
+        ["ops", "gpu", "Or: the command line", "ops.py serve <run>: the same candidate rule (run_refusal), the SSM parameter and refresh.sh through SSM, then waits for health. It does not move the MLflow alias.", "deploy/ops.py", "def serve\\(c"],
+        ["gpu", "gpu", "Refresh", "Syncs the run from S3 and starts scoring, Redis and vLLM. A timer runs this every 5 min, and the active run survives a restart.", "deploy/terraform/modules/gpu_host/templates/gpu_refresh.sh.tftpl", "apply_run\\(\\) \\{"]
       ]
     },
     {
-      "id": "awstrain", "title": "Training from the AWS console", "trigger": "AWS console: Launch → Train on Hyperstack (or the monthly schedule)",
-      "actors": [["page", "TrainingVm.tsx"], ["plat", "console platform"], ["lam", "retrain Lambda"], ["hsapi", "Hyperstack API"], ["vm", "training VM"], ["s3", "S3 models bucket"]],
+      "id": "awstrain", "title": "Training from the AWS console (S4b)", "trigger": "AWS console: Launch → Train on Hyperstack (or ops.py retrain start, or the monthly schedule)",
+      "actors": [["page", "TrainingVm.tsx"], ["plat", "console platform"], ["lam", "retrain Lambda"], ["hsapi", "Hyperstack API"], ["vm", "training VM"], ["s3", "S3 models bucket"], ["reg", "registrar Lambda"]],
       "steps": [
         ["page", "plat", "Choose and start", "Any deployed profile, the machine size, overrides, resume; Delete VM asks first.", "frontend/src/features/launch/TrainingVm.tsx", "export function TrainingVmPanel"],
         ["plat", "s3", "Check the overrides", "Every key must be a setting of the profile, read from the deployed profiles (code/configs/), before anything bills.", "platform/app/features/training_vm/router.py", "def _check_overrides\\("],
         ["plat", "lam", "Invoke start", "The console never holds the Hyperstack key.", "platform/app/features/training_vm/router.py", "async def start\\("],
-        ["lam", "hsapi", "Create the VM", "Profile, quoted overrides, a flavor from the Terraform allowlist, resume only with a kept partial.tar; presigned code, env and run in cloud-init.", "deploy/terraform/lambda/retrain.py", "def start\\(event"],
-        ["vm", "s3", "Train and hand over", "bundle.json on success (the registrar registers it); partial.tar and FAILED on failure.", "deploy/hyperstack/train.sh", "upload_partial.sh"],
-        ["lam", "hsapi", "Reap", "Every 30 min: finished, failed or overrun VMs; laptop VMs once their run is safe in S3 and the grace period passed (never a kept VM or an unsaved run).", "deploy/terraform/lambda/retrain.py", "def reap\\(_event"]
+        ["lam", "hsapi", "Create the VM", "Profile, quoted overrides, a flavor from the Terraform allowlist, resume only with a kept partial.tar; presigned code, dataset and .env (the upload-only key, never the Hyperstack key) in cloud-init.", "deploy/terraform/modules/functions/src/retrain.py", "def start\\(event"],
+        ["vm", "s3", "Train and hand over", "Progress to handover/<run>/live/ every minute (shown on Runs); bundle.json on success; partial.tar and FAILED on failure.", "deploy/hyperstack/train.sh", "upload_partial.sh"],
+        ["s3", "reg", "Registered by itself", "bundle.json's S3 event starts the registrar: sha256 of every file, models/<run>/, MLflow argus-fraud, e-mail.", "deploy/terraform/modules/functions/src/registrar.py", "def handler\\(event, _context\\)"],
+        ["page", "plat", "Promote it", "Registry → Promote (a second user approves in production): the same path as every promotion, a candidate only (see Shipping to AWS).", "frontend/src/features/registry/RegistryPage.tsx", "export function PromoteButton"],
+        ["lam", "hsapi", "Reap", "Every 30 min: finished, failed or overrun VMs; laptop VMs once their run is safe in S3 and the grace period passed (never a kept VM or an unsaved run).", "deploy/terraform/modules/functions/src/retrain.py", "def reap\\(_event"]
       ]
     },
     {
@@ -619,16 +664,36 @@
       ]
     },
     {
-      "id": "rehearsal", "title": "The local AWS rehearsal (Floci)", "trigger": ".\\argus.ps1 aws-local up",
-      "actors": [["you", "rehearse.py"], ["floci", "Floci emulator"], ["tf", "Terraform"], ["stream", "stream task"], ["checks", "inside.py"]],
+      "id": "rehearsal", "title": "The local AWS rehearsal (Floci)", "trigger": ".\\argus.ps1 aws-local up [--keep] · aws-local training · verify · destroy · down",
+      "actors": [["you", "rehearse.py"], ["floci", "Floci emulator"], ["tf", "Terraform"], ["mlf", "MLflow task"], ["stream", "stream task"], ["con", "console task"], ["vm", "VM stand-in"], ["checks", "inside.py"]],
       "steps": [
         ["you", "floci", "Start the emulator", "floci/floci on 127.0.0.1:4566, with its web console on :4500.", "deploy/local/rehearse.py", "def start_emulator\\("],
         ["you", "tf", "Apply the real Terraform", "The same deploy/terraform, with every endpoint pointed at Floci; a second plan must change nothing.", "deploy/local/rehearse.py", "def apply_stack\\(\\)"],
         ["tf", "floci", "The stack exists", "VPC, Kinesis, Lambdas, alarms, secrets… inside the emulator.", "deploy/local/floci_override.tf", "endpoints"],
+        ["you", "floci", "The dataset into the database", "ingest.py puts the dataset into the data bucket; the dataset Lambda loads it into Floci's RDS three times (load, keep, re-ingest).", "deploy/local/rehearse.py", "def ingest_three_times\\("],
+        ["you", "floci", "Hand-over (S4a)", "hs.py handover sends a laptop run with the upload-only key; its S3 event starts the registrar Lambda by itself (MLflow runs from its task definition); the GPU host's own model sync and bundle check run on the copy.", "deploy/local/rehearse.py", "def handover_flow\\(run"],
+        ["you", "mlf", "MLflow approval", "The production alias on the run's version, then refresh.sh's own promote() twice: the first pass acts (a test run is refused and tagged), the second does nothing.", "deploy/local/rehearse.py", "def mlflow_promotion\\(run"],
         ["you", "stream", "Run the stream", "The stream task as ECS would run it, against the emulator.", "deploy/local/rehearse.py", "def run_stream\\(\\)"],
         ["you", "stream", "Traffic", "Real payments, a blocklisted device and an attack wave.", "deploy/local/rehearse.py", "def traffic\\("],
-        ["checks", "floci", "Verify", "About twenty checks: alarms, Lambdas, Kinesis, SNS alert, CloudWatch metrics, IAM.", "deploy/local/inside.py", "def verify\\(\\) -> int"],
-        ["you", "tf", "Destroy and clean up", "terraform destroy, check nothing is left, then remove containers, networks and volumes.", "deploy/local/rehearse.py", "def destroy\\(\\) -> int"]
+        ["checks", "floci", "Verify", "Every check must PASS: the stack, alarms, Lambdas, the dataset in S3 and RDS, the hand-over and approval, Kinesis, the SNS alert, CloudWatch metrics, IAM (and, after training, the console's training).", "deploy/local/inside.py", "def verify\\(\\) -> int"],
+        ["you", "con", "Training from the console (S4b)", "rehearse.py training, after up --keep and unserve: the console task's Train on Hyperstack → the retrain Lambda → a stand-in for Hyperstack's API (Hyperstack is never called).", "deploy/local/rehearse.py", "def training_flow\\(run"],
+        ["con", "vm", "The VM runs cloud-init", "A stand-in container (Ubuntu 22.04, Docker, NVIDIA toolkit) runs the Lambda's cloud-init unchanged: setup_vm.sh, train.sh (smoke, on this GPU), upload.sh → the registrar → MLflow.", "deploy/local/rehearse.py", "def boot_vm\\(user_data"],
+        ["con", "mlf", "Promote and Activate refused", "The console's Promote and Activate, called as its buttons call them: both test runs refused, neither SSM nor the alias moves. Then the reaper deletes the VM.", "deploy/local/rehearse.py", "def console_promotions\\(runs"],
+        ["you", "tf", "Destroy and clean up", "terraform destroy, check nothing is left, then remove containers, networks, volumes and images.", "deploy/local/rehearse.py", "def destroy\\(\\) -> int"]
+      ]
+    },
+    {
+      "id": "dataset", "title": "Ingesting the dataset (S3 → RDS)", "trigger": "ops.py up / deploy · ops.py dataset [--force] · AWS console: Dataset → Ingest / Re-ingest",
+      "actors": [["ops", "ops.py"], ["ing", "ingest.py"], ["s3", "S3 data bucket"], ["lam", "dataset Lambda"], ["db", "RDS argus_data"], ["page", "Dataset page"]],
+      "steps": [
+        ["ops", "ing", "Check the files", "Every file against the manifest's sha256, every shard's row count, the data-quality rules. Nothing is uploaded if one fails.", "argus_sample_data/ingest.py", "def check\\(data"],
+        ["ing", "s3", "Upload", "dataset/<version>/data/..., the archive, then dataset/current.json last; verify reads it all back.", "argus_sample_data/ingest.py", "def upload\\(bucket"],
+        ["ops", "lam", "Invoke the ingest", "{action: ingest, force}; waits for the report (up to 15 min).", "deploy/ops.py", "def load_database\\(out"],
+        ["lam", "db", "Create the database and tables", "CREATE DATABASE argus_data if missing, then the create section of the SQL file (IF NOT EXISTS).", "deploy/terraform/modules/functions/src/dataset.py", "def handler\\(event"],
+        ["lam", "s3", "Read current.json and the shards", "The version to load; a new version (or --force) first runs the reset section.", "argus_sample_data/ingest.py", "class Source:"],
+        ["lam", "db", "Load every table", "COPY each CSV shard into a staging table, then INSERT ... ON CONFLICT DO NOTHING: rows already there are kept.", "argus_sample_data/ingest.py", "def load\\(con"],
+        ["lam", "db", "Lock down, check, log", "Read-only role argus_reader; the data-quality checks; rows per table against the manifest; one row in ingest_runs.", "argus_sample_data/ingest.py", "def database\\(con"],
+        ["page", "lam", "See it, re-ingest it", "The Dataset page reads the report live; mlops can ingest or re-ingest (a reason is recorded in the change log).", "frontend/src/features/data/DatabaseCard.tsx", "export function DatabaseCard"]
       ]
     }
   ]

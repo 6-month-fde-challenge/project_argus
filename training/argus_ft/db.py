@@ -1,9 +1,9 @@
-"""Joined views over the Supabase table snapshots (data/db/*.parquet)."""
+"""Joined views over the table snapshots (data/db/*.parquet, built from argus_sample_data by argus_ft.dataset)."""
 from __future__ import annotations
 
 import pandas as pd
 
-from .supabase_data import fetch_tables
+from .dataset import fetch_tables
 
 AGE_BANDS = [(0, 25, "<25"), (25, 35, "25-34"), (35, 50, "35-49"), (50, 200, "50+")]
 

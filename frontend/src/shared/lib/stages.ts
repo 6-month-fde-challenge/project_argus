@@ -25,7 +25,7 @@ export const STAGES: StageMeta[] = [
     what: "Names, phone numbers, emails, card and account numbers masked in every training text; near-duplicate CPT documents removed; token counts and a leak audit (a leak stops the run).",
     doc: "CRD DR-03/04, TR-DATA-03" },
   { id: "xgboost", step: "1", label: "XGBoost baseline", short: "XGBoost", group: "foundation", branch: "both",
-    what: "Gradient-boosted trees on the 10 engineered features from Supabase: the bar the LLM must beat, and the HYBRID scorer.",
+    what: "Gradient-boosted trees on the 10 engineered features of the dataset: the bar the LLM must beat, and the HYBRID scorer.",
     doc: "CRD FR-ML-01, Part 3 Step 2" },
   { id: "pilot", step: "2", label: "Pilot · 3 models × 2 formats", short: "Pilot", group: "decide", branch: "both",
     what: "Every candidate model is fine-tuned briefly on both prompt formats; the best (model, format) pair by validation PR-AUC becomes the teacher.",

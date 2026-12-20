@@ -119,10 +119,6 @@ SETTINGS: list[Setting] = [
     Setting("ARGUS_STREAM_CONTROL_KEY", "Secrets and keys", "Stream control key", "token",
             "X-Control-Key of the stream service (the platform sends it; the browser never sees it). On AWS the key "
             "lives in SSM: paste that one here when the platform uses the AWS stream.", restart=("stream", "platform")),
-    Setting("SUPABASE_URL", "Secrets and keys", "Supabase URL", "url", "The project holding the ARGUS dataset.",
-            restart=("platform",)),
-    Setting("SUPABASE_KEY", "Secrets and keys", "Supabase key", "secret", "Read access to the dataset.",
-            restart=("platform",)),
     Setting("HF_TOKEN", "Secrets and keys", "Hugging Face token", "secret",
             "Only for gated models (none in the shipped profiles); also raises Hugging Face download limits.",
             restart=("platform",)),

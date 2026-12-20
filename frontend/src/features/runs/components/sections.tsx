@@ -154,7 +154,7 @@ function Xgboost({ s }: { s: S }) {
         <Metric label="train rows" value={fmt.int(s.train_rows)} />
         <Metric label="train fraud" value={fmt.int(s.train_fraud)} />
       </div>
-      <Card><CardHeader title="Feature importance" subtitle="From the Supabase features table (FE-01..FE-10)" /><CardBody><EChart option={option} height={200} /></CardBody></Card>
+      <Card><CardHeader title="Feature importance" subtitle="From the dataset's features table (FE-01..FE-10)" /><CardBody><EChart option={option} height={200} /></CardBody></Card>
     </div>
   );
 }

@@ -38,5 +38,6 @@ provider "aws" {
     sqs              = "http://aws:4566"
     ssm              = "http://aws:4566"
     sts              = "http://aws:4566"
+    wafv2            = "http://aws:4566"
   }
 }

@@ -18,7 +18,7 @@ from argus_features import MODEL_FEATURES
 
 from .. import data as D
 from ..metrics import ranking
-from ..supabase_data import fetch_tables
+from ..dataset import fetch_tables
 
 # FE-01 .. FE-10 plus data-quality flags, in model column order (argus_features.MODEL_FEATURES)
 FEATURES = list(MODEL_FEATURES)

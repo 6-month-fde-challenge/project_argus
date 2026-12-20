@@ -7,27 +7,40 @@ script in `deck/`, using the icons in `icons/`.
 | Slide | Shows |
 |---|---|
 | 1 | Title |
-| 2 | The whole system on one page: users, the load balancer, the console, the GPU host, the stream, S3, training on Hyperstack, logs and alarms, CI/CD |
-| 3 | The four scenarios (S1 laptop, S2 Floci rehearsal, S3 Hyperstack, S4 AWS) |
-| 4 | AWS network and security groups |
-| 5 | One scoring request, step by step |
-| 6 | The GPU serving host, opened up |
-| 7 | The real-time stream (and its festive-peak settings) |
-| 8 | The Live stream page: every transaction animated through Kinesis shards, the scorer and the API's steps |
-| 9 | Training on Hyperstack: from the operator's machine or from AWS (machine size, overrides, resume, the reaper) |
-| 10 | The 17-stage training ladder and the run statuses (several GPUs, resume) |
-| 11 | From a finished run to a live model (hand-over, registrar, activation, failures) |
-| 12 | What is kept in S3 |
-| 13 | Identity, secrets and access |
-| 14 | Logs, metrics and alarms, and how a training run shows live in the console |
-| 15 | Build, test, deploy |
-| 16 | Running it on one machine (compose profiles, the operations agent) |
-| 17 | Rehearsing AWS on a laptop (Floci) |
-| 18 | The two UIs and the commands behind them |
-| 19 | Setting it up |
+| 2 | The whole system on one page: users, the load balancer, the console, the GPU host (what the vLLM scorer and explainer return, and where it goes), the stream, S3, the dataset into RDS, training on Hyperstack, logs and alarms, CI/CD |
+| 3 | Four ways to run it: S1 laptop, S2 Floci rehearsal, S3 Hyperstack + this machine, S4 real AWS (S4a / S4b) |
+| 4 | Two ways to production: S4a (training started from this machine, then `hs.py handover`) and S4b (AWS first, training started from the console); both end in the same S3 hand-over, then the registrar, the console and the GPU host |
+| 5 | AWS network: VPC, subnets, the security-group table |
+| 6 | Security groups opened up: every inbound rule with its port, outbound, WAF and flow logs |
+| 7 | One scoring request, step by step: the request, what Redis and the two models return, the reply to the caller |
+| 8 | The GPU serving host, opened up (inputs, outputs, refresh.sh) |
+| 9 | The real-time stream (and its festive-peak settings) |
+| 10 | The Live stream page: every transaction animated through Kinesis shards, the scorer and the API's steps |
+| 11 | Training on Hyperstack, two ways to start: from the operator's machine (`hs.py`) or from the AWS console (retrain Lambda); machine size, overrides, resume, the reaper |
+| 12 | The 17-stage training ladder and the run statuses (several GPUs, resume) |
+| 13 | From a finished run to a live model (hand-over, registrar, activation, failures) |
+| 14 | Model approval: MLflow's `production` alias, set by the console's Promote or in the MLflow UI (the GPU host's `promote()`); both end in the same SSM active run, a candidate only |
+| 15 | What is kept in S3 |
+| 16 | Ingesting the dataset: the repository → S3 → RDS `argus_data`; who starts it, who reads it |
+| 17 | Identity, secrets and access |
+| 18 | Logs, metrics and alarms, and how a training run shows live in the console |
+| 19 | Build, test, deploy (plan → reviewer approval → apply) |
+| 20 | Running it on one machine (compose profiles, the operations agent) |
+| 21 | Rehearsing AWS on a laptop (Floci), both ways to production |
+| 22 | The two UIs and the commands behind them |
+| 23 | Setting it up |
+
+How to read the diagrams (a legend is on each one): a solid line is a request or data sent on, a dashed line a reply or
+an asynchronous event, a dotted line control, a schedule, logs or metrics. The colour is the flow (blue users, purple
+stream, green training, orange models, pink alarms, grey deploy). Labels sit beside a line, never on an arrowhead.
+
+Slides 2, 4, 6, 7 and 14 play click by click in a slide show (each numbered flow, or each step, fades in); printed, or in the
+editor, they show everything. `deck/anim.js` adds those animations to the shapes `lib.js` draws inside `d.step(n)`.
 
 Every fact on the slides comes from the repository: `deploy/terraform/`, `docker-compose.yml`, `deploy/hyperstack/`,
-`deploy/terraform/lambda/`, `training/` and `frontend/`. When one of those changes, change the slide too.
+`deploy/local/`, `argus_sample_data/`, `training/`, `platform/` and `frontend/`. When one of those changes, change the
+slide too. The scenarios and flows are described in words in [SETUP.md](../../SETUP.md) and
+[deploy/README.md](../../deploy/README.md); the slides follow them.
 
 ## Rebuild the deck
 
@@ -54,4 +67,4 @@ Remove `node_modules/` afterwards (`npm ci` recreates it). `render.ps1` exports 
 
 Official icons only: the AWS Architecture Icons (package 07312026; AWS permits their use in architecture diagrams),
 Simple Icons (CC0), Tabler Icons (MIT), and the projects' own logos (Hyperstack, vLLM, Floci, XGBoost, MLflow,
-Supabase, Hugging Face, Redis and others). `ICONS.md` lists the source of each one.
+Hugging Face, Redis and others). `ICONS.md` lists the source of each one.

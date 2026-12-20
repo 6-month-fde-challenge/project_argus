@@ -30,7 +30,7 @@ def test_everything_the_platform_writes_stays_with_the_vm_user(tmp_path):
     repo.mkdir()
     os.chown(repo, *VM_USER)
     env = repo / ".env"
-    env.write_text("SUPABASE_URL=x\n")
+    env.write_text("HF_TOKEN=x\n")
     os.chown(env, *VM_USER)
     os.chmod(env, 0o600)
 

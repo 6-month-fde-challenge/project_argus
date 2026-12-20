@@ -1,7 +1,7 @@
 """/api/v1/training-vm on AWS (Plan D flow F4): the console invokes the retrain Lambda, never Hyperstack itself.
 
 AWS is Floci (CLAUDE.md): a real python3.13 Lambda runs in a Floci container and answers the way the retrain Lambda
-(deploy/terraform/lambda/retrain.py) does - status / start / stop, {"ok": false, "error": ...} for a refusal, and an
+(deploy/terraform/modules/functions/src/retrain.py) does - status / start / stop, {"ok": false, "error": ...} for a refusal, and an
 unhandled exception (FunctionError) for a crash. It echoes the payload, so the tests see what the console sent."""
 from __future__ import annotations
 
@@ -79,10 +79,11 @@ def test_stop_names_the_vm(console):
     assert c.changes.recent(1, "training")[0]["summary"] == "stopped training VM 42"
 
 
-def test_a_refusal_from_the_lambda_is_an_error_and_nothing_is_logged(console):
+def test_a_refusal_from_the_lambda_is_a_conflict_and_nothing_is_logged(console):
+    """Bug: a refusal (a training VM is already running) came back as 500 INTERNAL; it is the state, not a fault: 409."""
     client, c = console
     r = client.post("/api/v1/training-vm/start", json={"profile": "prod", "run_name": "busy-run"})
-    assert r.status_code == 500 and r.json()["message"] == "one training VM at a time"
+    assert r.status_code == 409 and r.json()["message"] == "one training VM at a time"
     assert c.changes.recent(5, "training") == []
 
 
@@ -150,3 +151,31 @@ def test_overrides_need_the_deployed_profiles(deployed):
     assert r.status_code == 400 and "ops.py deploy" in r.json()["message"]
     r = client.post("/api/v1/training-vm/start", json={"profile": "smoke", "run_name": "argus-x"})   # none: no check
     assert r.status_code == 200 and r.json()["sent"]["overrides"] == []
+
+
+def test_the_console_invokes_the_retrain_lambda_once_and_waits_longer_than_it_runs(console, monkeypatch):
+    """Bug: the default botocore client (60 s read timeout, then retries) would invoke "start" again while a slow
+    Hyperstack API still created the first VM: a second A100, or a false "already running". One attempt, and a read
+    timeout longer than the Lambda's own timeout (Terraform)."""
+    import re
+    from pathlib import Path
+
+    import boto3
+
+    from app.features.training_vm import router
+    client, _ = console
+    seen = []
+    real = boto3.client
+
+    def spy(service, *a, **k):
+        if service == "lambda":
+            seen.append(k.get("config"))
+        return real(service, *a, **k)
+    monkeypatch.setattr(boto3, "client", spy)
+    assert client.get("/api/v1/training-vm").status_code == 200
+    cfg = seen[-1]
+    assert cfg is not None and cfg.retries["total_max_attempts"] == 1
+    tf = next(p for p in (Path("/deploy"), Path(__file__).resolve().parents[2] / "deploy") if p.is_dir())
+    lam = (tf / "terraform" / "modules" / "functions" / "main.tf").read_text(encoding="utf-8")
+    lambda_timeout = int(re.search(r'handler = "retrain\.handler", timeout = (\d+)', lam).group(1))
+    assert cfg.read_timeout == router.RETRAIN_READ_TIMEOUT_S > lambda_timeout

@@ -698,7 +698,7 @@ def test_the_stream_shows_what_the_api_serves(health, setup, status):
 
 
 def test_stream_metrics_reach_cloudwatch_and_no_demo_gauge_is_published(floci):
-    """The metrics the CloudWatch alarms watch (deploy/terraform/monitoring.tf), incl. raw ApiLatency values for the
+    """The metrics the CloudWatch alarms watch (deploy/terraform/modules/monitoring), incl. raw ApiLatency values for the
     p99 alarm (OBJ-10), land in the namespace; there is no demo-model gauge."""
     from datetime import datetime, timedelta, timezone
     ns = floci.name("Argus/test")

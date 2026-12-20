@@ -6,8 +6,8 @@
   python -m argus_ft.pipeline --config configs/prod_a100.yaml --set dpo.max_pairs=200
   python -m argus_ft.pipeline --config configs/prod_a100.yaml --resume               # continue a failed run
 
-Steps: 0) sync data from Supabase -> 1..8) run each stage -> write outputs/<run_name>/report.json after every
-stage, so a partial run still leaves a full record of what finished.
+Steps: 0) prepare the dataset (argus_sample_data -> data/raw + data/db) -> 1..8) run each stage -> write
+outputs/<run_name>/report.json after every stage, so a partial run still leaves a full record of what finished.
 
 Each stage runs in its own fresh process. Stages share state only through files in outputs/<run_name>/, and
 a fresh process guarantees that (a) library patches made by one stage (e.g. Liger replacing model layer
@@ -39,7 +39,7 @@ from .events import EventLog
 from .runs import drop_llm_scorer
 from .schedule import gpu_slots, resume_state, run_ladder
 from .stages import LADDER
-from .supabase_data import fetch_tables, have_dataset, sync
+from .dataset import fetch_tables, have_dataset, sync
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -47,7 +47,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--config", required=True, help="profile YAML, e.g. configs/prod_a100.yaml")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override, e.g. dpo.max_pairs=200")
     ap.add_argument("--stages", help=f"comma-separated subset of: {','.join(LADDER)}")
-    ap.add_argument("--no-sync", action="store_true", help="skip the Supabase download step")
+    ap.add_argument("--no-sync", action="store_true", help="skip the dataset step (done once anyway)")
     ap.add_argument("--resume", action="store_true",
                     help="continue the run in outputs/<run_name>: skip the stages report.json records as finished")
     return ap.parse_args(argv)
@@ -146,10 +146,10 @@ def main(argv=None) -> None:
         if args.set:
             print(f"    overrides: {' '.join(args.set)}")
 
-    # 0) data: training files from the storage bucket, feature/label tables from Postgres
+    # 0) data: the training files and the feature / label table snapshots, from argus_sample_data
     t0 = time.time() - 60 * float(report.get("total_minutes") or 0) * bool(args.resume)
     if args.no_sync and not have_dataset(cfg.data_dir, cfg.db_dir):
-        print("    no local dataset yet (a fresh machine): downloading it once despite --no-sync")
+        print("    no prepared dataset yet (a fresh machine): preparing it once despite --no-sync")
     if not args.no_sync or not have_dataset(cfg.data_dir, cfg.db_dir):
         sync(cfg.data_dir)
         fetch_tables(cfg.db_dir)

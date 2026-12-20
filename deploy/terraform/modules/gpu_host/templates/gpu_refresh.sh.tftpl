@@ -1,0 +1,212 @@
+#!/bin/bash
+# /opt/argus/bin/refresh.sh boot | models   (written by Terraform; runs as root through systemd)
+#   boot    secrets -> .env, images (built from the serving code in S3 when it changed), the serving data (built from
+#           the dataset archive in the data bucket when it changed), bundles, services
+#   models  every 5 min: new bundles from S3; the MLflow "production" alias of a candidate -> the active run;
+#           a changed active run (SSM) restarts the serving services;
+#           the LiveModel metric is published
+#   both    then the audit log's new lines -> s3://<audit bucket>/scoring-audit/<instance id>/ (FR-API-03, NFR-11)
+# Log: journalctl -u argus-serving -u argus-models   (container logs: the CloudWatch log group of the GPU host)
+set -uo pipefail
+MODE="$${1:-models}"
+REGION="${region}"
+BUCKET="${bucket}"
+DATA_BUCKET="${data_bucket}"
+DATASET_KEY="${dataset_key}"
+AUDIT_BUCKET="${audit_bucket}"
+SECRET="${secret}"
+ACTIVE_PARAM="${active_param}"
+CODE_PARAM="${code_param}"
+SERVING_CONFIG="${serving_config}"
+NAMESPACE="${cw_namespace}"
+MLFLOW_URL="${mlflow_url}"   # the registry: its "production" alias is an approval (promote)
+MODEL_NAME="${model_name}"
+cd /opt/argus || exit 1
+mkdir -p outputs data
+exec 9>/opt/argus/.lock
+flock -w 3600 9 || exit 0   # one refresh at a time (an image build can take 15 min)
+log() { echo "[refresh $MODE $(date -u +%FT%TZ)] $*"; }
+awsr() { aws --region "$REGION" "$@"; }
+compose() { docker compose -f /opt/argus/docker-compose.yml --env-file /opt/argus/.env "$@"; }
+
+active_run() {
+  local r
+  r="$(awsr ssm get-parameter --name "$ACTIVE_PARAM" --query Parameter.Value --output text 2>/dev/null)" || r=""
+  case "$r" in none|None|"") echo "" ;; *) echo "$r" ;; esac
+}
+
+write_env() {  # $1 = run ('' = none yet): tokens from Secrets Manager, never printed
+  local json
+  json="$(awsr secretsmanager get-secret-value --secret-id "$SECRET" --query SecretString --output text)" || { log "secret unreadable"; return 1; }
+  umask 077
+  printf '%s' "$json" | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+run, config = sys.argv[1], sys.argv[2]
+for k in ("ARGUS_SCORING_TOKEN", "ARGUS_SCORING_ADMIN_TOKEN", "REDIS_PASSWORD"):
+    print(f"{k}={s[k]}")
+print(f"SCORING_CONFIG={config}")
+print(f"RUN_NAME={run}")
+print(f"EXPLAINER_RUN={run}")
+' "$1" "$SERVING_CONFIG" > .env.new && mv .env.new .env
+}
+
+ensure_images() {  # 0 = images ready, 10 = rebuilt now, 1 = none yet
+  local key
+  key="$(awsr ssm get-parameter --name "$CODE_PARAM" --query Parameter.Value --output text 2>/dev/null)" || key=""
+  [ "$key" = "none" ] && key=""
+  if [ -n "$key" ] && { [ "$key" != "$(cat code.key 2>/dev/null)" ] || ! docker image inspect argus-scoring:latest >/dev/null 2>&1; }; then
+    if awsr s3api head-object --bucket "$BUCKET" --key "$key" >/dev/null 2>&1; then
+      log "building the images from s3://$BUCKET/$key"
+      rm -rf src.new && mkdir -p src.new
+      if awsr s3 cp "s3://$BUCKET/$key" - | tar xz -C src.new \
+         && docker build -q -t argus-training:latest src.new/training \
+         && docker build -q -t argus-scoring:latest --build-arg BASE_IMAGE=argus-training:latest src.new/scoring_api; then
+        rm -rf src && mv src.new src && echo "$key" > code.key && log "images built"
+        return 10
+      fi
+      log "image build failed (the previous images, if any, keep serving)"
+    else
+      log "no serving code at s3://$BUCKET/$key yet (python deploy/ops.py deploy uploads it)"
+    fi
+  fi
+  docker image inspect argus-scoring:latest >/dev/null 2>&1
+}
+
+sync_dataset() {  # the dataset archive (ops.py deploy uploads it) -> data/raw + data/db, only when the archive changed
+  local etag
+  etag="$(awsr s3api head-object --bucket "$DATA_BUCKET" --key "$DATASET_KEY" --query ETag --output text 2>/dev/null)" \
+    || { log "no dataset at s3://$DATA_BUCKET/$DATASET_KEY yet (python deploy/ops.py dataset uploads it)"; return 0; }
+  [ -f data/raw/manifest.json ] && [ "$etag" = "$(cat dataset.etag 2>/dev/null)" ] && return 0
+  rm -rf dataset.new && mkdir -p dataset.new \
+    && awsr s3 cp "s3://$DATA_BUCKET/$DATASET_KEY" - --only-show-errors | tar xz -C dataset.new \
+    && test -f dataset.new/data/manifest.json \
+    || { log "dataset download failed"; rm -rf dataset.new; return 0; }
+  rm -rf dataset && mv dataset.new dataset
+  if docker run --rm -e ARGUS_DATASET_DIR=/dataset -v /opt/argus/dataset/data:/dataset:ro \
+       -v /opt/argus/data:/workspace/data argus-training:latest \
+       python -m argus_ft.dataset --out data/raw --db data/db --force; then
+    echo "$etag" > dataset.etag && log "serving data built from s3://$DATA_BUCKET/$DATASET_KEY"
+  else
+    log "serving data build failed (the previous data, if any, stays)"
+  fi
+}
+
+sync_s3() {  # the serving data (feature snapshot, prompts) and every registered bundle; scoring state (_*) stays
+  sync_dataset
+  awsr s3 sync "s3://$BUCKET/models/" outputs/ --only-show-errors --no-progress --delete --exclude "_*" \
+    || log "model sync failed"
+}
+
+mlflow_tag() {  # $1 = version, $2 = value: the promotion's outcome on the model version (shown in MLflow)
+  curl -fsS --max-time 10 -X POST "$MLFLOW_URL/api/2.0/mlflow/model-versions/set-tag" -H 'Content-Type: application/json' \
+    -d "{\"name\": \"$MODEL_NAME\", \"version\": \"$1\", \"key\": \"promotion\", \"value\": \"$2\"}" >/dev/null 2>&1 || true
+}
+
+promote() {  # MLflow approval (CRD 11, Architecture 5.2, MLOPS-06): the "production" alias on a version of the
+  # registered model makes its run the active run, when the alias moved since the last pass and the run is a
+  # candidate (its synced bundle.json says so). Anything else is refused, logged and tagged on the version.
+  local body ver run status
+  [ -n "$MLFLOW_URL" ] || return 0
+  body="$(curl -fsS --max-time 10 -G "$MLFLOW_URL/api/2.0/mlflow/registered-models/alias" \
+           --data-urlencode "name=$MODEL_NAME" --data-urlencode "alias=production" 2>/dev/null)" || return 0
+  read -r ver run < <(printf '%s' "$body" | python3 -c '
+import json, re, sys
+v = json.load(sys.stdin).get("model_version") or {}
+run = {t.get("key"): t.get("value") for t in v.get("tags") or []}.get("run", "")
+ok = re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,62}", run or "")
+print(v.get("version", ""), run if ok else "")')
+  [ -n "$ver" ] || return 0
+  [ "$ver" = "$(cat promoted.version 2>/dev/null)" ] && return 0
+  if [ -z "$run" ]; then
+    log "MLflow: version $ver is in production but names no valid run: ignored"
+    echo "$ver" > promoted.version; mlflow_tag "$ver" "refused: no run tag"; return 0
+  fi
+  if [ ! -f "outputs/$run/bundle.json" ]; then
+    log "MLflow: $run (version $ver) is not in s3://$BUCKET/models/ yet: tried again next pass"
+    return 0
+  fi
+  status="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("status", ""))' "outputs/$run/bundle.json" 2>/dev/null)"
+  echo "$ver" > promoted.version
+  if [ "$status" != "candidate" ]; then
+    log "MLflow: promotion of $run (version $ver) refused: status '$status', only a candidate goes live"
+    mlflow_tag "$ver" "refused: status $status (only a candidate goes live)"
+    return 0
+  fi
+  if awsr ssm put-parameter --name "$ACTIVE_PARAM" --value "$run" --type String --overwrite >/dev/null; then
+    log "MLflow: version $ver ($run) promoted to production: the active run"
+    mlflow_tag "$ver" "active since $(date -u +%FT%TZ)"
+  else
+    log "MLflow: could not record $run as the active run (tried again next pass)"
+    rm -f promoted.version
+  fi
+}
+
+apply_run() {  # $1 = run, $2 = 1: restart even when the run did not change
+  local run="$1" force="$2" current
+  local profiles=() services=(scoring redis)
+  current="$(grep -E '^RUN_NAME=' .env 2>/dev/null | cut -d= -f2-)"
+  if [ -n "$run" ] && [ ! -f "outputs/$run/bundle.json" ]; then
+    log "active run '$run' is not in s3://$BUCKET/models/ (not registered yet?): keeping the current services"
+    return 0
+  fi
+  if [ "$force" != "1" ] && [ "$run" = "$current" ] && [ -f .env ] \
+     && compose ps --status running --services 2>/dev/null | grep -qx scoring; then
+    return 0
+  fi
+  if [ -n "$run" ] && [ -d "outputs/$run/scorer_student/fp8" ]; then
+    profiles+=(--profile llm); services+=(vllm-scorer)
+  fi
+  if [ -n "$run" ] && [ -d "outputs/$run/explainer_student/awq" ]; then
+    profiles+=(--profile explainer); services+=(explainer)
+  fi
+  write_env "$run" || return 1
+  log "serving '$${run:-no run yet}' with: $${services[*]}"
+  compose --profile llm --profile explainer rm -sf vllm-scorer explainer >/dev/null 2>&1 || true
+  compose "$${profiles[@]}" up -d --force-recreate "$${services[@]}"
+}
+
+metric() {  # LiveModel: 1 when the Fraud Model API has a live scorer (alarm: "no live model")
+  local ok=0
+  curl -fs --max-time 3 http://127.0.0.1:8080/v1/health | grep -q '"scorer": *"ok"' && ok=1
+  awsr cloudwatch put-metric-data --namespace "$NAMESPACE" --metric-name LiveModel --value "$ok" \
+    --dimensions Service=scoring >/dev/null 2>&1 || true
+}
+
+instance_id() {  # IMDSv2; the host name when the metadata service does not answer
+  local t
+  t="$(curl -fs --max-time 2 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')" \
+    && curl -fs --max-time 2 -H "X-aws-ec2-metadata-token: $t" http://169.254.169.254/latest/meta-data/instance-id \
+    || hostname
+}
+
+upload_audit() {  # $1 = the spool: every complete chunk -> the audit bucket (Object Lock), removed here once uploaded
+  [ -d "$1" ] || return 0
+  awsr s3 mv "$1/" "s3://$AUDIT_BUCKET/scoring-audit/$(instance_id)/" --recursive --exclude '*' --include '*.jsonl.gz' \
+    --checksum-algorithm CRC32 --only-show-errors --no-progress \
+    || log "audit upload failed (the chunks stay in $1 for the next run)"
+}
+
+archive_audit() {  # the audit log is the only copy of feature vectors, logits and ALLOW explanations: ship its new lines
+  [ -d outputs/_scoring ] || return 0
+  if docker image inspect argus-scoring:latest >/dev/null 2>&1; then
+    docker run --rm --network none -v /opt/argus/outputs/_scoring:/audit argus-scoring:latest \
+      python -m argus_api.audit_archive --audit-dir /audit --spool /audit/archive >/dev/null \
+      || log "audit archive failed (the lines are shipped next run)"
+  fi
+  upload_audit outputs/_scoring/archive
+}
+
+ensure_images; built=$?
+if [ "$built" != 0 ] && [ "$built" != 10 ]; then
+  log "no scoring image yet: nothing to start"
+  metric
+  archive_audit
+  exit 0
+fi
+sync_s3
+promote
+RUN="$(active_run)"
+if [ "$MODE" = "boot" ] || [ "$built" = 10 ]; then apply_run "$RUN" 1; else apply_run "$RUN" 0; fi
+metric
+archive_audit

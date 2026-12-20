@@ -189,7 +189,12 @@ export default function OperationsPage() {
     return Object.entries(g);
   }, [cat]);
   const select = (id: string) => setParams({ action: id });
-  useEffect(() => { if (!selected && history?.length) setParams({ action: history[0].id }, { replace: true }); }, [history, selected, setParams]);
+  const requested = params.get("run");   // /operations?run=<action>: another page (the Dataset page) opens its dialog
+  useEffect(() => {
+    const a = requested && cat?.actions.find((x) => x.name === requested);
+    if (a) { setOpen(a); setParams({}, { replace: true }); }
+  }, [requested, cat, setParams]);
+  useEffect(() => { if (!selected && !requested && history?.length) setParams({ action: history[0].id }, { replace: true }); }, [history, selected, requested, setParams]);
   const os = cat?.agent.os;
   return (
     <>

@@ -5,7 +5,11 @@ FROM ${BASE_IMAGE}
 
 WORKDIR /workspace
 COPY requirements.txt /tmp/scoring-requirements.txt
-RUN --mount=type=cache,target=/root/.cache/pip pip install -r /tmp/scoring-requirements.txt
+# this image's own frozen set (the training image's PIP_CONSTRAINT points at the training set)
+COPY constraints.txt /workspace/scoring-constraints.txt
+ENV PIP_CONSTRAINT=/workspace/scoring-constraints.txt
+# plain RUN (no BuildKit cache mount): the GPU host's docker may build with the classic builder; pip keeps no cache
+RUN pip install -r /tmp/scoring-requirements.txt
 COPY argus_api ./argus_api
 
 ENV ARGUS_CONFIG=configs/prod_a100.yaml

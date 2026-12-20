@@ -72,7 +72,7 @@ class Txn:
 
     @classmethod
     def from_record(cls, r: dict) -> "Txn":
-        """A `transactions` table row (Supabase REST, parquet snapshot or the kit's CSV)."""
+        """A `transactions` table row (a parquet snapshot or the kit's CSV)."""
         device = r.get("device_id")
         if device is not None and (device != device or device == ""):  # NaN from pandas
             device = None

@@ -3,6 +3,7 @@ Fraud Model API's health), .env handling, the command line, and its AWS commands
 status, users, Lambda invocations, emptying buckets for `down`) with the real AWS CLI against Floci."""
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import os
@@ -137,8 +138,8 @@ def test_images_on_ecr_are_the_small_ones_and_every_build_context_exists():
     assert set(ops.IMAGES) == {"stream", "platform", "frontend", "mlflow"}   # scoring + training: built on the GPU host
     for name, ctx in ops.IMAGES.items():
         assert (ctx / "Dockerfile").exists(), name
-    ecs = (ops.INFRA / "ecs.tf").read_text(encoding="utf-8")
-    assert 'ecr_repos    = toset(["stream", "platform", "frontend", "mlflow"])' in ecs
+    root = (ops.INFRA / "main.tf").read_text(encoding="utf-8")
+    assert 'repositories = ["stream", "platform", "frontend", "mlflow"]' in root   # module.registry
 
 
 def test_command_line_parses_every_command(monkeypatch, tmp_path):
@@ -214,6 +215,25 @@ def bucket_of(floci, c, kind):
     return c.bucket(kind)
 
 
+def test_image_exists_asks_the_registry(floci, ctx):
+    ecr = floci.client("ecr")
+    ecr.create_repository(repositoryName=f"{ctx.name}/stream")
+    floci.on_cleanup(lambda: ecr.delete_repository(repositoryName=f"{ctx.name}/stream", force=True))
+    assert not ops.image_exists(ctx, "stream", "t-not-pushed")
+    assert not ops.image_exists(ctx, "frontend", "t1")                     # no such repository
+
+
+def test_down_refuses_a_protected_environment_before_destroying_anything(floci, ctx, monkeypatch):
+    s3 = floci.client("s3")
+    s3.create_bucket(Bucket=ctx.state_bucket, CreateBucketConfiguration={"LocationConstraint": "ap-south-1"})
+    floci._buckets.append(ctx.state_bucket)
+    monkeypatch.setattr(ops, "tf_init", lambda c: None)
+    monkeypatch.setattr(ops, "tf_outputs", lambda: {"protect_data": True})
+    monkeypatch.setattr(ops, "empty_bucket", lambda b: pytest.fail("the audit bucket was emptied"))
+    with pytest.raises(SystemExit, match="protect_data"):
+        ops.down(ctx, yes=True)
+
+
 def test_down_empties_a_versioned_bucket_every_version_and_delete_marker(floci, ctx):
     bucket = floci.bucket("argus-audit", versioned=True)
     s3 = floci.client("s3")
@@ -245,44 +265,89 @@ def test_the_code_tarball_lands_in_s3_and_the_code_parameter_points_at_it(floci,
     assert any(n.endswith("deploy/common.sh") for n in names)
 
 
-def test_the_dataset_goes_to_the_data_and_models_buckets_once(floci, ctx, monkeypatch, tmp_path):
-    data, holdout = tmp_path / "data", tmp_path / "data" / "raw" / "parquet" / "transactions" / "holdout"
-    holdout.mkdir(parents=True)
-    (holdout / "part-0.parquet").write_bytes(b"PAR1")
-    (data / "db").mkdir()
-    (data / "db" / "transactions.parquet").write_bytes(b"PAR1")
-    (data / "db" / "x.tmp").write_bytes(b"half-written")
-    monkeypatch.setattr(ops, "DATA", data)
-    monkeypatch.setattr(ops, "HOLDOUT", holdout)
-    for k in ("SUPABASE_URL", "SUPABASE_KEY"):
-        monkeypatch.delenv(k, raising=False)
-    data_b, models_b = bucket_of(floci, ctx, "data"), bucket_of(floci, ctx, "models")
+def _small_kit(tmp_path):
+    """A complete two-table dataset in the argus_sample_data layout (manifest, shards, files, reference documents)."""
+    import gzip
+    import hashlib
+    data = tmp_path / "kit" / "data"
+    shards = {"customers": "customer_id,created_at,customer_age,home_city,region,is_synthetic\n"
+                           "C1,2020-01-01T00:00:00.000+00:00,40,Pune,west,true\n",
+              "transactions": "transaction_id,customer_id,amount_paise,transaction_amount,transaction_time,split\n"
+                              "T1,C1,1000,10.00,2025-01-01T00:00:00.000+00:00,holdout\n"}
+    tables = []
+    for name, body in shards.items():
+        rel = f"tables/{name}/all/part-00001.csv.gz"
+        (data / rel).parent.mkdir(parents=True)
+        (data / rel).write_bytes(gzip.compress(body.encode()))
+        tables.append({"path": rel, "rows": 1, "table": name})
+    holdout = data / "parquet" / "transactions" / "holdout" / "part-00001.parquet"
+    holdout.parent.mkdir(parents=True)
+    holdout.write_bytes(b"PAR1")
+    files = [{"path": "parquet/transactions/holdout/part-00001.parquet",
+              "sha256": hashlib.sha256(b"PAR1").hexdigest()}]
+    import ingest
+    for name in ingest.TOP_LEVEL:
+        if name != "manifest.json":
+            (data / name).write_text("{}", encoding="utf-8")
+    (data / "manifest.json").write_text(json.dumps({"dataset_id": "t", "version": "9.9.9", "tables": tables,
+                                                    "files": files}), encoding="utf-8")
+    return data
+
+
+def test_the_dataset_lands_in_the_data_bucket_checked_and_verified(floci, ctx, monkeypatch, tmp_path):
+    import ingest
+    data = _small_kit(tmp_path)
+    monkeypatch.setattr(ingest, "DATA", data)
+    monkeypatch.setattr(ops, "HOLDOUT", data / "parquet" / "transactions" / "holdout")
+    data_b = bucket_of(floci, ctx, "data")
     ops.seed_dataset(ctx)
-    assert floci.keys(data_b) == ["holdout/part-0.parquet"]
-    assert "data/db/transactions.parquet" in floci.keys(models_b) and "data/db/x.tmp" not in floci.keys(models_b)
-    (holdout / "part-1.parquet").write_bytes(b"PAR1")
-    ops.seed_dataset(ctx)                                                   # the holdout is there: not replaced
-    assert floci.keys(data_b) == ["holdout/part-0.parquet"]
-    ops.seed_dataset(ctx, force=True)
-    assert floci.keys(data_b) == ["holdout/part-0.parquet", "holdout/part-1.parquet"]
+    keys = floci.keys(data_b)
+    assert "dataset/9.9.9/data/manifest.json" in keys and "dataset/9.9.9/data/tables/customers/all/part-00001.csv.gz" in keys
+    assert ingest.ARCHIVE_KEY in keys and "holdout/part-00001.parquet" in keys
+    assert json.loads(floci.body(data_b, ingest.CURRENT_KEY)) == {"dataset_id": "t", "version": "9.9.9",
+                                                                  "prefix": "dataset/9.9.9/data/"}
+    assert ingest.verify(data_b) == []
+    names = tarfile.open(fileobj=io.BytesIO(floci.body(data_b, ingest.ARCHIVE_KEY))).getnames()
+    assert "data/manifest.json" in names and "data/tables/transactions/all/part-00001.csv.gz" in names
+    # complete in S3: a later deploy leaves it as it is (nothing uploaded, the holdout not replaced)
+    floci.client("s3").delete_object(Bucket=data_b, Key=ingest.ARCHIVE_KEY)
+    assert ingest.verify(data_b) == [f"s3://{data_b}/{ingest.ARCHIVE_KEY}: missing"]
+    ops.seed_dataset(ctx)                                                   # incomplete: uploaded again
+    assert ingest.verify(data_b) == []
 
 
-def test_secrets_merges_env_into_the_training_secret_without_printing_values(floci, ctx, monkeypatch, capsys):
+def test_an_unclean_dataset_is_never_uploaded(floci, ctx, monkeypatch, tmp_path):
+    import gzip
+    import ingest
+    data = _small_kit(tmp_path)
+    rel = "tables/transactions/all/part-00001.csv.gz"                       # 1000 paise is not 10.01 rupees
+    (data / rel).write_bytes(gzip.compress(b"transaction_id,customer_id,amount_paise,transaction_amount,"
+                                           b"transaction_time,split\nT1,C1,1000,10.01,2025-01-01T00:00:00+00:00,x\n"))
+    monkeypatch.setattr(ingest, "DATA", data)
+    data_b = bucket_of(floci, ctx, "data")
+    with pytest.raises(SystemExit, match="money_mismatch"):
+        ops.seed_dataset(ctx)
+    assert floci.keys(data_b, "dataset/") == []
+
+
+def test_secrets_writes_the_training_keys_without_printing_values(floci, ctx, monkeypatch, capsys):
     sm = floci.client("secretsmanager")
-    arn = sm.create_secret(Name=floci.name("argus-training"), SecretString=json.dumps({"KEEP": "1"}))["ARN"]
+    arn = sm.create_secret(Name=floci.name("argus-training"), SecretString=json.dumps(
+        {"OLD_SETTING": "an earlier version wrote this", "HYPERSTACK_API_KEY": "hs-from-another-machine"}))["ARN"]
     floci.on_cleanup(lambda: sm.delete_secret(SecretId=arn, ForceDeleteWithoutRecovery=True))
     monkeypatch.setattr(ops, "tf_output_raw", lambda name: "handover-s3cret")    # Terraform, not AWS
     for k in ops.TRAINING_KEYS:                                              # only what this test sets
         monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("SUPABASE_URL", "https://x.supabase.co")
     monkeypatch.setenv("HF_TOKEN", "hf-t0ken")
     ops.secrets(ctx, {"training_secret_arn": arn, "handover_key_id": "AKIAHANDOVER"})
     values = json.loads(sm.get_secret_value(SecretId=arn)["SecretString"])
-    assert values["KEEP"] == "1" and values["SUPABASE_URL"] == "https://x.supabase.co" and values["HF_TOKEN"] == "hf-t0ken"
+    assert "OLD_SETTING" not in values                                       # nothing reads it any more: dropped
+    assert values["HYPERSTACK_API_KEY"] == "hs-from-another-machine"         # a setting this code writes: kept
+    assert values["HF_TOKEN"] == "hf-t0ken"
     assert values["ARGUS_HANDOVER_KEY_ID"] == "AKIAHANDOVER" and values["ARGUS_HANDOVER_KEY_SECRET"] == "handover-s3cret"
     out = capsys.readouterr()
     assert "hf-t0ken" not in out.out + out.err and "handover-s3cret" not in out.out + out.err
-    assert "missing: SUPABASE_KEY, HYPERSTACK_API_KEY" in out.out
+    assert "missing" not in out.out
 
 
 def registered(floci, ctx, run, status):
@@ -373,6 +438,40 @@ def test_register_and_retrain_invoke_their_lambda_functions(floci, ctx, monkeypa
         ops.retrain(ctx, "start", "prod", "argus_r2", "")
 
 
+def test_the_dataset_command_uploads_then_loads_the_database_and_keeps_the_report(floci, ctx, monkeypatch, tmp_path,
+                                                                                  capsys):
+    """`ops.py dataset [--force]`: S3 first (seed_dataset), then the dataset Lambda (a stand-in on the emulator that
+    answers like deploy/terraform/modules/functions/src/dataset.py); the report is printed and kept for the UI; a database that does
+    not match the dataset stops the command."""
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("dataset.py", "def handler(event, _c):\n"
+                                 "    ok = event.get('force') is True\n"
+                                 "    return {'ok': ok, 'dataset_id': 't', 'version': '9.9.9', 'sent': event,\n"
+                                 "            'tables': [{'table': 'customers', 'expected': 1, 'rows': 1 if ok else 0}],\n"
+                                 "            'checks': [{'check_name': 'money_mismatch', 'violations': 0}],\n"
+                                 "            'balance': [], 'runs': [], 'log': ['ingest run 1']}\n")
+    lam, name = floci.client("lambda"), floci.name("argus-test-dataset")
+    lam.create_function(FunctionName=name, Runtime="python3.13", Handler="dataset.handler", Timeout=60,
+                        Role="arn:aws:iam::000000000000:role/argus-test-lambda", Code={"ZipFile": buf.getvalue()})
+    floci.on_cleanup(lambda: lam.delete_function(FunctionName=name))
+    lam.get_waiter("function_active_v2").wait(FunctionName=name)
+    seeded = []
+    monkeypatch.setattr(ops, "deployed_outputs", lambda c: {"dataset_function": name, "dataset_database": "argus_data"})
+    monkeypatch.setattr(ops, "seed_dataset", lambda c, force=False: seeded.append(force))
+    monkeypatch.setattr(ops, "REPORTS", tmp_path / "_dataset")
+    ops.main(["dataset", "--force"])
+    out = capsys.readouterr().out
+    assert seeded == [True] and "ingest run 1" in out and "the database matches the dataset" in out
+    kept = json.loads((tmp_path / "_dataset" / "aws.json").read_text(encoding="utf-8"))
+    assert kept["target"] == "aws" and kept["sent"] == {"action": "ingest", "force": True} and kept["received_at"]
+    with pytest.raises(SystemExit, match="did not load the dataset"):    # the stand-in fails without --force
+        ops.main(["dataset"])
+    assert seeded == [True, False] and "does NOT match" in capsys.readouterr().out
+    assert json.loads((tmp_path / "_dataset" / "aws.json").read_text(encoding="utf-8"))["ok"] is False
+
+
 def test_retrain_start_sends_the_consoles_options(monkeypatch, capsys):
     """`ops.py retrain start` offers what the console's Launch page offers: machine size, overrides, resume."""
     sent = []
@@ -398,3 +497,39 @@ def test_hf_token_stays_available_but_no_shipped_profile_requires_it():
     hs = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(hs)
     assert "HF_TOKEN" in hs.VM_ENV_KEYS                       # still copied to the training VM when set
+
+
+def test_handover_env_never_prints_the_upload_keys_secret(monkeypatch, capsys):
+    """Bug: without --write it printed ARGUS_HANDOVER_KEY_SECRET to the screen (CLAUDE.md: never print secrets)."""
+    monkeypatch.setattr(ops, "deployed_outputs", lambda c: {"model_bucket": "argus-test-models", "handover_key_id": "AKIATEST"})
+    monkeypatch.setattr(ops, "tf_output_raw", lambda name: "s3cr3t-value-never-shown")
+    monkeypatch.setenv("AWS_REGION", "ap-south-1")   # Ctx sets these; monkeypatch restores them afterwards
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "ap-south-1")
+    for k in ("TF_VAR_region", "TF_VAR_project", "TF_VAR_environment"):
+        monkeypatch.setenv(k, "x")
+    ops.handover_env(ops.Ctx(argparse.Namespace(region="ap-south-1", project="argus", environment="test",
+                                                github_repo="")), write=False)
+    out = capsys.readouterr().out
+    assert "s3cr3t-value-never-shown" not in out
+    assert "ARGUS_MODEL_BUCKET=argus-test-models" in out and "ARGUS_HANDOVER_KEY_ID=AKIATEST" in out
+    assert "ARGUS_HANDOVER_KEY_SECRET=<hidden: use --write>" in out
+
+
+def test_the_code_tarball_never_enters_a_skipped_folder(tmp_path, monkeypatch):
+    """Bug: code_tar listed every file under training/ and stat-ed it before the skip check; files a container wrote
+    in training/.hf_cache cannot be stat-ed from Windows (WinError 1920), so the console's training could not start
+    after a laptop run. Skipped folders (model cache, runs, data) are not entered at all now."""
+    from bundle import code_tar
+    for rel in ("training/argus_ft/x.py", "training/.hf_cache/hub/blob", "training/outputs/r/model.bin",
+                "training/data/raw/t.csv", "training/argus_ft/__pycache__/x.pyc"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("x")
+    real = os.stat
+
+    def stat(path, *a, **k):
+        if any(s in str(path).replace("\\", "/") for s in ("/.hf_cache/", "/outputs/", "/data/")):
+            raise OSError(1920, "The file cannot be accessed by the system", str(path))
+        return real(path, *a, **k)
+    monkeypatch.setattr(os, "stat", stat)
+    with tarfile.open(fileobj=io.BytesIO(code_tar(tmp_path, ("training",))), mode="r:gz") as tar:
+        assert tar.getnames() == ["training/argus_ft/x.py"]

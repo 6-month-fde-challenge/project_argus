@@ -174,7 +174,7 @@ def test_the_vm_is_labelled_with_its_run_profile_machine_and_keep(hs, monkeypatc
 def test_vms_this_machine_creates_are_named_argus_laptop(hs):
     src = (HYPERSTACK / "hs.py").read_text(encoding="utf-8")
     assert "name = vm_name(LAPTOP_PREFIX," in src and hs.LAPTOP_PREFIX == "argus-laptop"
-    lam = (HYPERSTACK.parent / "terraform" / "lambda" / "retrain.py").read_text(encoding="utf-8")
+    lam = (HYPERSTACK.parent / "terraform" / "modules" / "functions" / "src" / "retrain.py").read_text(encoding="utf-8")
     assert f'LAPTOP_PREFIX = "{hs.LAPTOP_PREFIX}"' in lam and 'PREFIX = "argus-train"' in lam   # the reaper's own
 
 
@@ -194,3 +194,25 @@ def test_an_unknown_override_stops_the_pipeline_before_a_vm_exists(hs, monkeypat
         assert why in capsys.readouterr().out
     assert hs.override_problem("prod", ["--set=pilot.max_steps=3", "--set", "lora.r=16", "--stages", "x"]) == ""
     assert hs.set_items(["--set=a.b=1", "--set", "c=2", "--stages", "x"]) == ["a.b=1", "c=2"]
+
+
+def test_the_hand_over_bundle_keeps_what_the_scoring_api_checks(tmp_path):
+    """Bug: deploy/hyperstack/bundle.py (hs.py handover, a VM's train.sh) rewrote bundle.json with the files only; the
+    feature version was lost and the scoring API refused every handed-over run ("trained on features of an unknown
+    version"), on AWS too. The pipeline's values are kept; without its bundle they are read from the run."""
+    sys.path.insert(0, str(HYPERSTACK))
+    from bundle import build
+    d = tmp_path / "argus_x"
+    for path, body in {"report.json": "{}", "xgboost/model.json": "{}", "pilot/selected.json": '{"format": "fmt-v2"}',
+                       "features/feature_refs.json": '{"feature_version": "argus-features-1.0.0"}',
+                       "acceptance/verdict.json": '{"verdict": "GO", "served": "xgboost"}'}.items():
+        (d / path).parent.mkdir(parents=True, exist_ok=True)
+        (d / path).write_text(body)
+    m = build(d)                                                   # no bundle yet: read from the run's own files
+    assert (m["feature_version"], m["verdict"], m["served_scorer"], m["prompt_format"]) == \
+        ("argus-features-1.0.0", "GO", "xgboost", "fmt-v2")
+    (d / "bundle.json").write_text(json.dumps({"feature_version": "argus-features-1.0.0", "prompt_format": "fmt-v1"}))
+    (d / "pilot" / "selected.json").write_text('{"format": "fmt-v2"}')
+    m = build(d)                                                   # the pipeline's own record wins
+    assert m["prompt_format"] == "fmt-v1" and m["feature_version"] == "argus-features-1.0.0"
+    assert json.loads((d / "bundle.json").read_text())["feature_version"] == "argus-features-1.0.0"

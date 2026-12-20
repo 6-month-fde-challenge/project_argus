@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from argus_ft import db, supabase_data
+from argus_ft import dataset, db
 
 
 def test_transaction_facts_keeps_one_copy_of_every_column(tmp_path, monkeypatch):
@@ -21,7 +21,7 @@ def test_transaction_facts_keeps_one_copy_of_every_column(tmp_path, monkeypatch)
     assert facts.loc["T2", "split"] == "validation"                    # the split from `labels`
     assert list(facts.age_band) == ["<25", "50+"]                      # the age recorded on the transaction
     assert list(facts.region) == ["west", "unknown"]
-    assert supabase_data.fetch_tables is not db.fetch_tables           # the real one is untouched
+    assert dataset.fetch_tables is not db.fetch_tables           # the real one is untouched
 
 
 def test_holding_out_nothing_keeps_every_row_for_training():

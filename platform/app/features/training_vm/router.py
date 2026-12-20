@@ -2,7 +2,7 @@
 
 The console never holds the Hyperstack key: it invokes the retrain Lambda (ARGUS_RETRAIN_FUNCTION), which reads the
 key from Secrets Manager, creates the VM with the run's profile, and the VM uploads its bundle to the S3 hand-over
-prefix and deletes itself. Only one training VM at a time. Locally (docker compose) training runs as a job instead
+prefix; the retrain Lambda's reaper then deletes it. Only one training VM at a time. Locally (docker compose) training runs as a job instead
 (/api/v1/jobs), or on Hyperstack through Operations (hs.py pipeline); there this API says so.
 
 A start takes the same options as hs.py pipeline on an operator's machine: any profile of the deployed code, single
@@ -23,7 +23,7 @@ from pydantic import BaseModel
 
 from ...core.auth import current_identity
 from ...core.container import Container, get_container
-from ...core.errors import AppError, BadRequest, Conflict, UpstreamError
+from ...core.errors import BadRequest, Conflict, UpstreamError
 from ...infra.profiles_repo import ProfileRepository
 
 router = APIRouter(prefix="/training-vm", tags=["training-vm"])
@@ -60,21 +60,29 @@ def _check_overrides(c: Container, profile: str, overrides: list[str]) -> list[s
         return ProfileRepository(Path(tmp)).check_run_overrides(profile, overrides)
 
 
+RETRAIN_READ_TIMEOUT_S = 130   # the retrain Lambda's timeout is 120 s (deploy/terraform/modules/functions)
+
+
 def _invoke(c: Container, payload: dict) -> dict:
     s = c.settings
     if s.deployment != "aws" or not s.retrain_function:
         raise Conflict("training runs as a local job here (Launch page); the training VM is the AWS console's")
     import boto3
+    from botocore.config import Config
+    # one attempt and a read timeout longer than the Lambda's own (120 s): botocore's default (60 s, then retries)
+    # would invoke "start" again while the first call still creates a VM - a second A100, or a false refusal
+    client = boto3.client("lambda", region_name=s.aws_region,
+                          config=Config(read_timeout=RETRAIN_READ_TIMEOUT_S, retries={"total_max_attempts": 1}))
     try:
-        r = boto3.client("lambda", region_name=s.aws_region).invoke(
+        r = client.invoke(
             FunctionName=s.retrain_function, InvocationType="RequestResponse", Payload=json.dumps(payload).encode())
         body = json.loads(r["Payload"].read() or b"{}")
     except Exception as e:  # noqa: BLE001 - botocore errors and timeouts alike
         raise UpstreamError(f"retrain Lambda: {e}") from e
     if r.get("FunctionError"):
         raise UpstreamError(f"retrain Lambda failed: {body.get('errorMessage') or body}")
-    if body.get("ok") is False:
-        raise AppError(body.get("error") or "refused")
+    if body.get("ok") is False:   # a refusal (one VM at a time, no code yet): the request conflicts with the state
+        raise Conflict(body.get("error") or "refused")
     return body
 
 

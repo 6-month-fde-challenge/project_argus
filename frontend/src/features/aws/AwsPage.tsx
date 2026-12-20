@@ -63,7 +63,7 @@ export default function AwsPage() {
                   <Button onClick={() => sync.mutate()} loading={sync.isPending} disabled={!data.github.ok || (!!s?.production && !ready)}><RefreshCw className="h-4 w-4" /> Sync settings to GitHub</Button>
                   <Button variant="primary" onClick={() => deploy.mutate()} loading={deploy.isPending} disabled={!data.github.ok || !data.bootstrapped || !ready}><Cloud className="h-4 w-4" /> Deploy</Button>
                 </div>
-                <div className="text-[11px] text-muted">Sync writes ALLOWED_CIDRS, ALERT_EMAIL and TF_VARS from this machine's .env (TF_VAR_* on the Settings page); no secret goes to GitHub. Deploy runs deploy.yml on main: tests → images to ECR → code to S3 (the GPU host rebuilds scoring) → terraform apply → ECS rollout.</div>
+                <div className="text-[11px] text-muted">Sync writes ALLOWED_CIDRS, ALERT_EMAIL and TF_VARS from this machine's .env (TF_VAR_* on the Settings page); no secret goes to GitHub. Deploy runs deploy.yml on main: tests → images to ECR → terraform plan (scanned by Checkov) → waits for a reviewer to approve the plan on GitHub → applies exactly that plan → code and dataset to S3 → the dataset into RDS (argus_data) → ECS rollout.</div>
                 <CommandLine command="python deploy/ops.py deploy" label="Same from your PC (with AWS credentials)" />
               </CardBody></Card>
 

@@ -42,7 +42,7 @@ ENV = {"FLOCI_DEFAULT_REGION": "ap-south-1", "FLOCI_HOSTNAME": NAME, "FLOCI_SERV
 REHEARSAL = ("argus-aws-local",)          # names of the rehearsal's emulator containers (rehearse.py EMULATOR)
 REHEARSAL_STACK = "argus-local"           # resource ids of the rehearsal's stack (rehearse.py STACK_PREFIX)
 # What local AWS testing downloads: the emulator, and what Floci 2.7.0 pulls to run AWS services as containers
-# (Lambda runtime of deploy/terraform/lambda.tf, EC2 instances, RDS, ECR, and the base of the network helper it
+# (Lambda runtime of deploy/terraform/modules/functions, EC2 instances, RDS, ECR, and the base of the network helper it
 # builds itself, label io.floci.helper.recipe-sha256). Changing the Floci version: check this list (`clean` reports
 # any image still mentioning floci).
 EMULATOR_IMAGES = (IMAGE, "public.ecr.aws/lambda/python:3.13", "public.ecr.aws/amazonlinux/amazonlinux:2023",
@@ -144,7 +144,8 @@ def clean() -> None:
     docker("builder", "prune", "-f", check=False)                   # build cache no image uses (rebuilds download again)
     helpers = docker("images", "-q", "--filter", f"label={HELPER_LABEL}", check=False).split()
     kept = remove_images([*EMULATOR_IMAGES, *helpers, rehearse.TF_IMAGE, rehearse.AWS_CLI_IMAGE,  # + the rehearsal's
-                         rehearse.FLOCI_UI_IMAGE])                                # and the web console
+                         rehearse.FLOCI_UI_IMAGE,                                 # and the web console
+                         rehearse.MLFLOW_IMAGE, rehearse.HANDOVER_CLI_IMAGE])     # (an interrupted hand-over flow)
     docker("image", "prune", "-f", check=False)
     rest = [i for i in docker("images", "--format", "{{.Repository}}:{{.Tag}}", check=False).split()
             if "floci" in i or i in (*EMULATOR_IMAGES, *TEST_IMAGES)]

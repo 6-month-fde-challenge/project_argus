@@ -10,3 +10,9 @@
 Dockerfile      text eol=lf
 .env.example    text eol=lf
 *.ps1           text eol=crlf
+*.md            text eol=lf
+# The dataset: stored and checked out byte for byte (checksums in its manifest, identical archives on every OS).
+argus_sample_data/data/** -text
+*.parquet       binary
+*.gz            binary
+*.xlsx          binary

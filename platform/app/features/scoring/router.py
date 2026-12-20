@@ -6,6 +6,7 @@ UI shows exactly what the Payment API would see.
 from __future__ import annotations
 
 import asyncio
+import json
 
 from fastapi import APIRouter, Body, Depends
 from fastapi.responses import JSONResponse
@@ -18,6 +19,7 @@ from .samples import sample_requests
 
 router = APIRouter(prefix="/scoring", tags=["scoring"])
 LISTS = {"blocked_devices", "allowlisted_customers"}
+REGISTERED_MODEL = "argus-fraud"   # what the registrar Lambda versions every handed-over run under (MLflow on AWS)
 
 
 def _relay(result: tuple[int, object]) -> JSONResponse:
@@ -56,15 +58,54 @@ async def models(c: Container = Depends(get_container)):
 async def activate(run: str, approval: Approval | None = Body(None, embed=True), c: Container = Depends(get_container)):
     """Switch the live model. In production: two named people and a reason (it changes what live traffic meets); the
     API itself serves candidate runs only there (409 NOT_SERVABLE otherwise, with the reason)."""
+    return await activate_run(c, run, approval)
+
+
+async def activate_run(c: Container, run: str, approval: Approval | None, what: str = "",
+                       version: str | None = None, model: str = REGISTERED_MODEL) -> JSONResponse:
+    """The one way a run goes live, from the Scoring page (activate) and the Registry page (promote an MLflow
+    version): the approval, the candidate rule, the Fraud Model API, on AWS the GPU host (SSM + refresh); then the
+    registry's "production" alias marks the version that now serves (MLOPS-06/07, Architecture 5.2)."""
+    response = await _activate(c, run, approval, what or f"activating {run}")
+    if response.status_code in (200, 202):
+        note = await mark_production(c, run, version, model)
+        if note:
+            body = json.loads(response.body)
+            response = JSONResponse(status_code=response.status_code,
+                                    content={**body, "registry": note} if isinstance(body, dict) else body)
+    return response
+
+
+async def mark_production(c: Container, run: str, version: str | None = None, model: str = REGISTERED_MODEL) -> str:
+    """MLflow alias "production" -> the run's version (the given one, else its newest). Best effort: the switch has
+    already happened; a registry that cannot be reached is reported, never a failed activation."""
+    from ...core.errors import AppError
+    try:
+        if version is None:
+            mine = [v for v in await c.mlflow.model_versions(model)
+                    if {t["key"]: t["value"] for t in v.get("tags", []) or []}.get("run") == run]
+            if not mine:   # on a PC runs are not handed over (no registrar): nothing to mark, nothing to say
+                return (f"no {model} version for {run} in MLflow: production alias not moved"
+                        if aws_serving.enabled(c.settings) else "")
+            version = max(mine, key=lambda v: int(v["version"]))["version"]
+        await c.mlflow.set_alias(model, "production", version)
+        return f"MLflow: {model} version {version} is now 'production'"
+    except AppError as e:
+        return f"MLflow not updated ({e}); the run is live all the same" if aws_serving.enabled(c.settings) else ""
+
+
+async def _activate(c: Container, run: str, approval: Approval | None, what: str) -> JSONResponse:
     mode = await serving_mode(c)
-    who = check_approval(approval, mode["production"], f"activating {run}")
+    who = check_approval(approval, mode["production"], what)
+    if aws_serving.enabled(c.settings):
+        # AWS faces live payments: only a candidate, judged from its synced report, whatever setup the API answering
+        # runs (the GPU host's is production; an API it does not know yet is never asked to decide this)
+        if why := run_status.activation_refusal(c.settings.outputs_dir / run, False):
+            raise Conflict(f"run '{run}' cannot go live: {why}")
     status, body = await c.scoring.admin_call("POST", f"models/{run}/activate")
     if aws_serving.enabled(c.settings) and status in (200, 404):
         # AWS (flow F6): the GPU host keeps serving this run after a restart; a run it does not have yet (404) is
-        # installed from S3 now - only a candidate, judged from its synced report exactly as the API would
-        if status == 404:
-            if why := run_status.activation_refusal(c.settings.outputs_dir / run, False):
-                raise Conflict(f"run '{run}' cannot go live: {why}")
+        # installed from S3 now (the candidate rule above)
         recorded = await asyncio.to_thread(aws_serving.set_active_run, c.settings, run, status == 404)
         if status == 404:
             c.changes.add("activation", f"{run} is being installed on the GPU host", {"previous": mode.get("active_run"),

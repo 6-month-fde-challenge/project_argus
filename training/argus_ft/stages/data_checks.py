@@ -13,7 +13,7 @@ import pandas as pd
 
 from .. import data as D
 from ..db import transaction_facts
-from ..supabase_data import fetch_tables
+from ..dataset import fetch_tables
 
 SPLITS = ("train", "validation", "holdout")
 

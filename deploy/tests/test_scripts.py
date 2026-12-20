@@ -45,14 +45,15 @@ def host(tmp_path):
         shutil.copytree(DEPLOY / sub, repo / "deploy" / sub, ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copy(DEPLOY / "common.sh", repo / "deploy" / "common.sh")
     (repo / "training" / "argus_ft").mkdir(parents=True)
-    shutil.copy(ROOT / "training" / "argus_ft" / "run_status.py", repo / "training" / "argus_ft" / "run_status.py")
+    for name in ("run_status.py", "bundle.py"):     # deploy/hyperstack/bundle.py loads both by path
+        shutil.copy(ROOT / "training" / "argus_ft" / name, repo / "training" / "argus_ft" / name)
     configs = repo / "training" / "configs"
     configs.mkdir(parents=True)
     (configs / "base.yaml").write_text("run_name: argus_base\n")
     (configs / "prod_a100.yaml").write_text("extends: base.yaml\nrun_name: argus_prod_a100\n")
     (configs / "smoke.yaml").write_text("extends: base.yaml\nrun_name: smoke\ntest_run: true\n")
     (configs / "custom.yaml").write_text("extends: base.yaml\nrun_name: argus_custom\n")
-    (repo / ".env").write_text("SUPABASE_URL=https://x.supabase.co\n")
+    (repo / ".env").write_text("ARGUS_UI_PORT=3000\n")
     stubs = tmp_path / "bin"
     stubs.mkdir()
     tools = {
@@ -282,6 +283,24 @@ def test_a_run_that_failed_half_way_keeps_its_finished_stages_and_is_never_regis
     assert "key=AKIAHANDOVER" in calls and "s3cret" not in calls
 
 
+def test_the_runner_gives_the_run_to_this_user_before_the_bundle_and_upload(host):
+    """Bug: the trainer (root) saved model files 0600; after a whole training on a Hyperstack VM, bundle.py (as ubuntu)
+    hit Permission denied on adapter_model.safetensors and nothing was uploaded. The runner chowns the run to this user
+    (through the training image, so no sudo is needed) before the log copy, the bundle and the upload."""
+    repo, run = host
+    (repo / ".env").write_text("ARGUS_MODEL_BUCKET=b\nARGUS_HANDOVER_KEY_ID=k\nARGUS_HANDOVER_KEY_SECRET=s\n")
+    make_run(repo, "argus_202612", awq=False)
+    r, _ = run("hyperstack/train.sh", env={"PROFILE": "prod", "RUN_NAME": "argus_202612"})
+    assert r.returncode == 0, r.stderr
+    text = runner(repo)
+    chown = next(line for line in text.splitlines() if "--entrypoint chown" in line)
+    assert f"-R {os.getuid()}:{os.getgid()} /o" in chown and "training/outputs/argus_202612:/o" in chown
+    chown_at = text.index("--entrypoint chown")
+    assert chown_at < text.index("bash deploy/hyperstack/upload.sh") and chown_at < text.index("\n[ -d training/outputs/argus_202612 ] && cp ")
+    r, calls = run("../training/outputs/_logs/.train_runner.sh", env={"TRAIN_EXIT": "0"})
+    assert "--entrypoint chown argus-training:latest -R" in calls          # it ran, through the stubbed docker
+
+
 def test_upload_partial_refuses_a_bad_name_or_a_run_without_report(host):
     repo, run = host
     (repo / ".env").write_text("ARGUS_MODEL_BUCKET=b\nARGUS_HANDOVER_KEY_ID=k\nARGUS_HANDOVER_KEY_SECRET=s\n")
@@ -289,6 +308,30 @@ def test_upload_partial_refuses_a_bad_name_or_a_run_without_report(host):
     assert r.returncode != 0 and "run:" in r.stderr
     r, calls = run("hyperstack/upload_partial.sh", "argus_none")
     assert r.returncode != 0 and "report.json missing" in r.stderr and "aws " not in calls
+
+
+def test_upload_partial_through_the_aws_cli_image_reaches_the_emulator_on_its_network(host, tmp_path):
+    """Bug: without an installed AWS CLI, upload_partial.sh passed AWS_ENDPOINT_URL but not the emulator's Docker
+    network, so a failed run's finished stages could not reach Floci in the rehearsal (handover_cli.sh did)."""
+    repo, run = host
+    make_run(repo, "argus_202612", awq=False)
+    (repo / ".env").write_text("ARGUS_MODEL_BUCKET=b\nARGUS_HANDOVER_KEY_ID=k\nARGUS_HANDOVER_KEY_SECRET=s\n")
+    bare = tmp_path / "no-aws-cli"
+    bare.mkdir()
+    for f in (tmp_path / "bin").iterdir():
+        if f.name != "aws":
+            (bare / f.name).symlink_to(f)
+    (bare / "python3").symlink_to(sys.executable)
+    path = f"{bare}:/usr/bin:/bin"
+    for endpoint, network, want in (("http://aws:4566", "argus_solution_default", "--network argus_solution_default"),
+                                     ("http://aws:4566", "", None), ("", "argus_solution_default", None)):
+        (tmp_path / "calls.log").write_text("")
+        r, calls = run("hyperstack/upload_partial.sh", "argus_202612",
+                       env={"PATH": path, "AWS_ENDPOINT_URL": endpoint, "ARGUS_AWS_CLI_NETWORK": network})
+        assert r.returncode == 0, r.stderr
+        docker = [x for x in calls.splitlines() if x.startswith("docker run") and "amazon/aws-cli" in x]
+        assert len(docker) == 1
+        assert (want in docker[0]) if want else ("--network" not in docker[0])
 
 
 def test_train_refuses_to_replace_a_running_session_unless_forced(host):
@@ -357,7 +400,7 @@ def test_the_console_sync_shows_live_runs_and_keeps_them_until_registered(floci,
     floci.put(bucket, "handover/argus_new/live/events.jsonl", b'{"type": "run_start"}\n')
     floci.put(bucket, "handover/argus_new/live/train.log", b"=== [5/17] pilot\n")
     floci.put(bucket, "handover/argus_new/model.bin", b"never synced to the console")
-    script = (DEPLOY / "terraform" / "templates" / "outputs_sync.sh").read_text().replace("$${", "${")
+    script = (DEPLOY / "terraform" / "modules" / "services" / "templates" / "outputs_sync.sh").read_text().replace("$${", "${")
     out, live = tmp_path / "outputs", tmp_path / "live"
     env = {**os.environ, "BUCKET": bucket, "OUT": str(out), "LIVE": str(live), "ONCE": "1"}
 
@@ -382,8 +425,75 @@ def test_the_console_sync_shows_live_runs_and_keeps_them_until_registered(floci,
     assert (out / "argus_new" / "events.jsonl").read_text() == '{"type": "run_end"}\n'
 
 
+def test_the_console_sync_brings_the_newest_datasets_reference_files_only(floci, tmp_path):
+    """On AWS the console has no training/data: its Dataset page and the scoring samples read the dataset's reference
+    files and validation transactions, which the outputs-sync container copies from the data bucket (newest version)."""
+    models, data = floci.bucket("argus-models"), floci.bucket("argus-data")
+    for key in ("dataset/1.0.0/data/manifest.json", "dataset/1.0.0/data/quality_report.json",
+                "dataset/1.0.0/data/DATA_CARD.md", "dataset/1.0.0/data/parquet/transactions/validation/part-00001.parquet",
+                "dataset/1.0.0/data/parquet/transactions/train/part-00001.parquet",
+                "dataset/1.0.0/data/tables/labels/train/part-00001.csv.gz",
+                "dataset/1.0.0/data/training/sft/train/part-00001.jsonl.gz"):
+        floci.put(data, key, b"v1.0.0")
+    floci.put(data, "dataset/0.9.0/data/manifest.json", b"v0.9.0")
+    floci.put(data, "dataset/argus-sample-data.tar.gz", b"archive")
+    script = (DEPLOY / "terraform" / "modules" / "services" / "templates" / "outputs_sync.sh").read_text().replace("$${", "${")
+    out, raw = tmp_path / "outputs", tmp_path / "data" / "raw"
+    env = {**os.environ, "BUCKET": models, "DATA_BUCKET": data, "OUT": str(out), "DATA": str(tmp_path / "data"),
+           "LIVE": str(tmp_path / "live"), "ONCE": "1"}
+    r = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    got = sorted(p.relative_to(raw).as_posix() for p in raw.rglob("*") if p.is_file())
+    assert got == ["DATA_CARD.md", "manifest.json", "parquet/transactions/validation/part-00001.parquet",
+                   "quality_report.json"]
+    assert (raw / "manifest.json").read_bytes() == b"v1.0.0"                 # the newest version
+    env.pop("DATA_BUCKET")                                                   # no data bucket set: nothing else changes
+    r = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+
+
+def test_the_console_sync_shows_the_dataset_version_the_database_loads(floci, tmp_path):
+    """dataset/current.json names the version in the database; after a rollback to an older version the console's
+    Dataset page must show that one, not the highest version folder still in the bucket."""
+    models, data = floci.bucket("argus-models"), floci.bucket("argus-data")
+    floci.put(data, "dataset/1.0.0/data/manifest.json", b"v1.0.0")
+    floci.put(data, "dataset/0.9.0/data/manifest.json", b"v0.9.0")
+    floci.put(data, "dataset/current.json", json.dumps({"dataset_id": "argus", "version": "0.9.0",
+                                                        "prefix": "dataset/0.9.0/data/"}).encode())
+    script = (DEPLOY / "terraform" / "modules" / "services" / "templates" / "outputs_sync.sh").read_text().replace("$${", "${")
+    env = {**os.environ, "BUCKET": models, "DATA_BUCKET": data, "OUT": str(tmp_path / "outputs"),
+           "DATA": str(tmp_path / "data"), "LIVE": str(tmp_path / "live"), "ONCE": "1"}
+    r = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "data" / "raw" / "manifest.json").read_bytes() == b"v0.9.0"
+
+
+def test_the_gpu_host_moves_complete_audit_chunks_to_the_audit_bucket(floci, tmp_path):
+    """FR-API-03 / NFR-11: refresh.sh's upload_audit, with the real AWS CLI on Floci: the finished chunks of the audit
+    log go to scoring-audit/<instance id>/ with their date folders and leave the host; a chunk still being written
+    (.partial) and the offsets (state.json) stay."""
+    import re
+    bucket = floci.bucket("argus-audit", versioned=True)
+    tpl = (DEPLOY / "terraform" / "modules" / "gpu_host" / "templates" / "gpu_refresh.sh.tftpl").read_text()
+    upload = re.search(r"^upload_audit\(\) \{.*?^\}$", tpl, re.S | re.M).group(0).replace("$${", "${")
+    spool = tmp_path / "archive"
+    day = spool / "year=2026" / "month=12" / "day=20"
+    day.mkdir(parents=True)
+    (day / "20261220T103000Z-11-0.jsonl.gz").write_bytes(b"chunk")
+    (day / "20261220T103500Z-11-5.jsonl.gz.partial").write_bytes(b"half")
+    (spool / "state.json").write_text("{}")
+    script = (f'AUDIT_BUCKET={bucket}\nawsr() {{ aws "$@"; }}\nlog() {{ echo "$*" >&2; }}\n'
+              f'instance_id() {{ echo i-0test; }}\n{upload}\nupload_audit "{spool.as_posix()}"\n')
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0 and "failed" not in r.stderr, r.stderr
+    assert floci.keys(bucket) == ["scoring-audit/i-0test/year=2026/month=12/day=20/20261220T103000Z-11-0.jsonl.gz"]
+    assert floci.body(bucket, floci.keys(bucket)[0]) == b"chunk"
+    left = sorted(p.relative_to(spool).as_posix() for p in spool.rglob("*") if p.is_file())
+    assert left == ["state.json", "year=2026/month=12/day=20/20261220T103500Z-11-5.jsonl.gz.partial"]
+
+
 def test_the_console_reads_live_folders_only_never_a_hand_over():
-    ecs = (DEPLOY / "terraform" / "ecs.tf").read_text(encoding="utf-8")
+    ecs = (DEPLOY / "terraform" / "modules" / "services" / "main.tf").read_text(encoding="utf-8")
     assert 'arn}/handover/*/live/*" }' in ecs and 'templatefile("${path.module}/templates/outputs_sync.sh", {})' in ecs
     assert ecs.count("/handover/") == 1
 
@@ -394,7 +504,7 @@ def test_report_failure_refuses_success_and_bad_names_and_needs_the_handover(hos
     for args, msg in ((("argus_x", "0"), "exit code"), (("Bad Name", "2"), "run"), (("argus_x", "x"), "exit code")):
         r, calls = run("hyperstack/report_failure.sh", *args)
         assert r.returncode != 0 and msg in r.stderr and "aws " not in calls
-    (repo / ".env").write_text("SUPABASE_URL=https://x.supabase.co\n")
+    (repo / ".env").write_text("ARGUS_UI_PORT=3000\n")
     r, _ = run("hyperstack/report_failure.sh", "argus_x", "2")
     assert r.returncode != 0 and "ARGUS_HANDOVER_KEY_ID" in r.stderr
     assert not (repo / "training" / "outputs" / "_logs" / "failure").exists()      # nothing left behind
@@ -441,10 +551,19 @@ def test_upload_through_the_aws_cli_image_passes_an_emulator_endpoint_on_and_not
     assert r.returncode == 0, r.stderr
     docker = [x for x in calls.splitlines() if x.startswith("docker run") and "amazon/aws-cli" in x]
     assert len(docker) == 2 and all("-e AWS_ENDPOINT_URL=http://floci:4566" in x for x in docker)
+    assert "--network" not in calls
+    # the rehearsal's training VM: the emulator answers as host "aws" on its Docker network only
     (tmp_path / "calls.log").write_text("")
-    r, calls = run("hyperstack/upload.sh", "argus_prod_a100", env={"PATH": path, "AWS_ENDPOINT_URL": ""})
+    r, calls = run("hyperstack/upload.sh", "argus_prod_a100", env={
+        "PATH": path, "AWS_ENDPOINT_URL": "http://aws:4566", "ARGUS_AWS_CLI_NETWORK": "argus_solution_default"})
     assert r.returncode == 0, r.stderr
-    assert "amazon/aws-cli" in calls and "AWS_ENDPOINT_URL" not in calls
+    docker = [x for x in calls.splitlines() if x.startswith("docker run") and "amazon/aws-cli" in x]
+    assert len(docker) == 2 and all("--network argus_solution_default" in x for x in docker)
+    (tmp_path / "calls.log").write_text("")
+    r, calls = run("hyperstack/upload.sh", "argus_prod_a100", env={"PATH": path, "AWS_ENDPOINT_URL": "",
+                                                                    "ARGUS_AWS_CLI_NETWORK": "argus_solution_default"})
+    assert r.returncode == 0, r.stderr
+    assert "amazon/aws-cli" in calls and "AWS_ENDPOINT_URL" not in calls and "--network" not in calls
 
 
 def load_hs(monkeypatch, root):
@@ -471,14 +590,45 @@ def test_hs_handover_uploads_this_machines_copy_with_bundle_json(host, floci, mo
     assert landed == {f["path"] for f in bundle["files"]} | {"bundle.json"}
 
 
+def test_hs_handover_tries_a_failed_sync_again_and_sends_bundle_json_only_after_a_whole_one(host, monkeypatch):
+    """Bug: one failed `aws s3 sync` (the rehearsal's busy Docker VM: Errno 12; on AWS a dropped connection) ended the
+    hand-over, though a sync sends only what is missing. Now: tried again; bundle.json (the registrar's trigger) last."""
+    repo, _ = host
+    make_run(repo, "argus_t3", awq=False)
+    for k, v in {"ARGUS_MODEL_BUCKET": "b", "ARGUS_HANDOVER_KEY_ID": "k", "ARGUS_HANDOVER_KEY_SECRET": "s"}.items():
+        monkeypatch.setenv(k, v)
+    hs = load_hs(monkeypatch, repo)
+    monkeypatch.setattr(hs, "aws_cli", lambda: ["aws"])
+    monkeypatch.setattr(hs, "UPLOAD_RETRY_S", 0)
+    calls: list[str] = []
+
+    def fake(fails: int):
+        def run(cmd, env=None):
+            calls.append(cmd[2])
+            return subprocess.CompletedProcess(cmd, 1 if cmd[2] == "sync" and calls.count("sync") <= fails else 0)
+        return run
+    monkeypatch.setattr(hs.subprocess, "run", fake(fails=1))
+    hs.handover("argus_t3")
+    assert calls == ["sync", "sync", "cp"]
+    calls.clear()
+    monkeypatch.setattr(hs.subprocess, "run", fake(fails=99))
+    with pytest.raises(SystemExit, match="again to resume"):
+        hs.handover("argus_t3")
+    assert calls == ["sync"] * hs.UPLOAD_ATTEMPTS                  # never bundle.json after a sync that did not finish
+
+
 def test_hs_aws_cli_image_gets_the_emulator_endpoint_only_when_set(monkeypatch, tmp_path):
     hs = load_hs(monkeypatch, tmp_path)
     monkeypatch.setattr(hs.shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None)
     monkeypatch.setenv("AWS_ENDPOINT_URL", "http://floci:4566")
     cli = hs.aws_cli()
     assert cli[:3] == ["docker", "run", "--rm"] and "AWS_ENDPOINT_URL" in cli and "AWS_ACCESS_KEY_ID" in cli
-    monkeypatch.delenv("AWS_ENDPOINT_URL")
-    assert "AWS_ENDPOINT_URL" not in hs.aws_cli()
+    assert "--network" not in cli
+    monkeypatch.setenv("ARGUS_AWS_CLI_NETWORK", "argus_solution_default")   # the rehearsal: Floci is host "aws" there
+    cli = hs.aws_cli()
+    assert cli[cli.index("--network") + 1] == "argus_solution_default"
+    monkeypatch.delenv("AWS_ENDPOINT_URL")                                  # never a network without an emulator
+    assert "AWS_ENDPOINT_URL" not in hs.aws_cli() and "--network" not in hs.aws_cli()
 
 
 def test_upload_needs_the_handover_settings_and_a_finished_run(host):

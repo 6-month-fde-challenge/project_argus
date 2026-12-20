@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     job_shm_size: str = "8g"
     job_poll_seconds: float = 2.0
     gpu_service_names: tuple[str, ...] = ("scoring", "explainer", "vllm-scorer")  # compose services that hold the GPU
-    passthrough_env: tuple[str, ...] = ("SUPABASE_URL", "SUPABASE_KEY", "HF_TOKEN")
+    passthrough_env: tuple[str, ...] = ("HF_TOKEN",)   # the dataset is a mounted folder: no data credentials
 
     cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
 
@@ -56,6 +56,8 @@ class Settings(BaseSettings):
     cognito_domain: str = ""                          # <prefix>.auth.<region>.amazoncognito.com (sign-out)
     public_url: str = ""                              # https://<console domain> (sign-out returns here)
     retrain_function: str = ""                        # the retrain Lambda (start / status / stop a training VM)
+    dataset_function: str = ""                        # the dataset Lambda (S3 -> RDS argus_data: ingest / report)
+    registrar_function: str = ""                      # the registrar Lambda (a hand-over -> models/<run>/ + MLflow)
     # platform state outside the outputs folder (AWS: its own writable volume; the run reports are read-only there)
     state_dir: Path | None = Field(default=None, validation_alias=AliasChoices("ARGUS_PLATFORM_STATE_DIR",
                                                                                "ARGUS_STATE_DIR"))

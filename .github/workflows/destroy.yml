@@ -1,6 +1,7 @@
 # Manual teardown of everything this project created in AWS (only the resources in its Terraform state): it deletes a
 # running training VM, empties the Object-Lock audit bucket (GOVERNANCE mode), then `terraform destroy`. The bootstrap
 # stack (state bucket + this CI role) stays: remove it from your PC with `python deploy/ops.py down --all`.
+# Refused while protect_data is true (set it to false in environments/<env>.tfvars and deploy first).
 # Actions -> destroy -> Run workflow -> type <project>-<environment> (e.g. argus-prod) to confirm.
 name: destroy
 on:

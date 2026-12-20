@@ -30,7 +30,7 @@ def make_repo(tmp_path: Path, serving: str = "configs/smoke.yaml") -> Path:
     (configs / "base.yaml").write_text(BASE_YAML + "api: {deadline_ms: 250}\n")
     (configs / "smoke.yaml").write_text(SMOKE_YAML + "test_run: true\n")
     (configs / "prod_a100.yaml").write_text("# prod\nextends: base.yaml\nrun_name: argus_prod_a100\n")
-    (repo / ".env").write_text(f"# local settings\nSUPABASE_URL=https://x.supabase.co\nARGUS_SCORING_TOKEN=old-token-1234567890\n"
+    (repo / ".env").write_text(f"# local settings\nARGUS_STREAM_URL=http://stream:8003\nARGUS_SCORING_TOKEN=old-token-1234567890\n"
                                f"SCORING_CONFIG={serving}\nCUSTOM_KEY=kept\n")
     if DEPLOY.exists():
         (repo / "deploy").mkdir()
@@ -106,7 +106,7 @@ def test_settings_are_validated_before_anything_is_written(test_setup, tmp_path)
     assert put({"ARGUS_BIND": "0.0.0.0"}).status_code == 400          # the UI is never opened to the network
     assert put({"ARGUS_UI_PORT": "80"}).status_code == 400
     assert put({"ARGUS_UI_PORT": "8090"}).status_code == 400          # the platform API's port already
-    assert put({"SUPABASE_URL": "https://a\nB=1"}).status_code == 400  # never breaks the .env format
+    assert put({"ARGUS_STREAM_URL": "https://a\nB=1"}).status_code == 400  # never breaks the .env format
     assert put({"TF_VAR_allowed_cidrs": "1.2.3.4"}).status_code == 400
     assert put({"SCORING_CONFIG": "configs/nope.yaml"}).status_code == 400
     assert put({"HYPERSTACK_FLAVOR": "n3 A100x1"}).status_code == 400     # a machine name, nothing else

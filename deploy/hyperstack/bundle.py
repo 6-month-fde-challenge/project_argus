@@ -18,6 +18,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import sys
 import tarfile
 import time
@@ -26,6 +27,7 @@ from pathlib import Path
 # relative paths left out of the bundle (fnmatch, "*" also matches "/"): the same patterns as the S3 upload's --exclude
 EXCLUDE = ("*checkpoint-*", "*optimizer.pt", "*scheduler.pt", "*rng_state*", "*.lock", "bundle.json", "*/__pycache__/*")
 RUN_STATUS = Path(__file__).resolve().parents[2] / "training" / "argus_ft" / "run_status.py"
+ARGUS_FT_BUNDLE = RUN_STATUS.parent / "bundle.py"   # the pipeline's manifest (stdlib only): its deployment fields
 
 
 # the code a training VM / the AWS GPU host needs (code_tar): never data, runs, caches or secrets
@@ -36,14 +38,26 @@ TEXT = (".sh", ".py", ".yaml", ".yml", ".txt", ".json", ".md", ".cfg", ".toml", 
 def code_tar(root: Path, tops: tuple[str, ...], skip: tuple[str, ...] = CODE_SKIP) -> bytes:
     """A .tar.gz of root/<top> for each top (file or folder), LF line endings for text files (a Windows checkout must
     not break bash on Linux), scripts executable."""
+    def skipped(rel: str) -> bool:
+        return any(rel.startswith(s) or f"/{s}/" in f"/{rel}" or rel.endswith(f"/{s}") for s in skip)
+
+    def files(base: Path):
+        """Every file under base; a skipped folder is never entered (a model cache or runs: gigabytes, and files a
+        container wrote that Windows may refuse to stat)."""
+        if base.is_file():
+            yield base
+            return
+        for d, dirs, names in os.walk(base):
+            here = Path(d)
+            dirs[:] = sorted(x for x in dirs if not skipped((here / x).relative_to(root).as_posix()))
+            yield from (here / n for n in sorted(names))
+
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         for top in tops:
-            base = root / top
-            for p in [base] if base.is_file() else sorted(base.rglob("*")):
+            for p in files(root / top):
                 rel = p.relative_to(root).as_posix()
-                if not p.is_file() or any(rel.startswith(s) or f"/{s}/" in f"/{rel}" or rel.endswith(f"/{s}")
-                                          for s in skip):
+                if skipped(rel) or not p.is_file():
                     continue
                 data = p.read_bytes()
                 if p.suffix in TEXT and b"\0" not in data[:8192]:
@@ -83,13 +97,29 @@ def load_run_status(path: Path = RUN_STATUS):
     return mod
 
 
+def deployment_fields(run_dir: Path) -> dict:
+    """verdict, served scorer, prompt format and feature version, as the pipeline's own bundle records them (its
+    values first, then argus_ft.bundle's reading of the run): the scoring API refuses a run without its feature version,
+    so a hand-over that dropped them could never go live."""
+    spec = importlib.util.spec_from_file_location("argus_ft_bundle", ARGUS_FT_BUNDLE)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    try:
+        before = json.loads((Path(run_dir) / "bundle.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        before = {}
+    fields = mod.deployment_fields(Path(run_dir), before.get("prompt_format"))
+    return {k: before[k] if before.get(k) is not None else v for k, v in fields.items()}
+
+
 def build(run_dir: Path) -> dict:
     run_dir = Path(run_dir)
     if not (run_dir / "report.json").is_file():
         sys.exit(f"{run_dir}: no report.json (the run did not finish)")
     status, reason = load_run_status().status(run_dir)
     manifest = {"run": run_dir.name, "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "status": status,
-                "status_reason": reason, "files": files(run_dir), "excluded": list(EXCLUDE)}
+                "status_reason": reason, **deployment_fields(run_dir), "files": files(run_dir),
+                "excluded": list(EXCLUDE)}
     (run_dir / "bundle.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
     return manifest
 

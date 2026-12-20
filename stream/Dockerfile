@@ -5,7 +5,9 @@ FROM python:3.12.16-slim-bookworm
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PYTHONDONTWRITEBYTECODE=1 STORE_PATH=/data/argus_stream.db
 WORKDIR /srv
 
-COPY requirements.txt requirements-dev.txt ./
+COPY requirements.txt requirements-dev.txt constraints.txt ./
+# every pip install below takes the tested versions of every package, transitive ones included (constraints.txt)
+ENV PIP_CONSTRAINT=/srv/constraints.txt
 ARG WITH_TESTS=false
 ARG PIP_INDEX_URL=https://pypi.org/simple
 RUN pip install --retries 10 --timeout 120 -r requirements.txt \

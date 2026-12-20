@@ -70,6 +70,21 @@ class MlflowClient(_Client):
     async def model_versions(self, name: str) -> list[dict]:
         return (await self._json("GET", "model-versions/search", params={"filter": f"name='{name}'"})).get("model_versions", [])
 
+    async def model_version(self, name: str, version: str) -> dict:
+        return (await self._json("GET", "model-versions/get", params={"name": name, "version": version}))["model_version"]
+
+    async def run_name(self, run_id: str) -> str | None:
+        status, body = await self.request("GET", "/api/2.0/mlflow/runs/get", params={"run_id": run_id})
+        return ((body.get("run") or {}).get("info") or {}).get("run_name") if status == 200 else None
+
+    async def set_alias(self, name: str, alias: str, version: str) -> None:
+        """MLflow 2.3+ aliases (the successor of stages): "production" marks the version that serves payments."""
+        await self._json("POST", "registered-models/alias", json={"name": name, "alias": alias, "version": version})
+
+    async def set_version_tag(self, name: str, version: str, key: str, value: str) -> None:
+        await self._json("POST", "model-versions/set-tag", json={"name": name, "version": version, "key": key,
+                                                                 "value": value})
+
     async def experiment(self, name: str) -> dict | None:
         status, body = await self.request("GET", "/api/2.0/mlflow/experiments/get-by-name", params={"experiment_name": name})
         return body.get("experiment") if status == 200 else None

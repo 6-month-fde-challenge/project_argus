@@ -1,0 +1,39 @@
+# Every Python package of the argus-stream image, frozen from the build that passed the tests and the end-to-end
+# rehearsal (2026-12-20). PIP_CONSTRAINT points pip at this file, so a fresh build (ECR, a GPU host, a Hyperstack
+# VM) installs exactly these versions, transitive dependencies included: requirements.txt pins only what we
+# import, and an unpinned transitive dependency changed underneath a fresh build once (SQLAlchemy 2.1 in MLflow).
+# After changing requirements.txt: rebuild, run the tests, then regenerate this file from the new image:
+#   docker run --rm --entrypoint pip argus-stream:latest freeze | grep -v ' @ '
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+boto3==1.44.9
+botocore==1.44.23
+certifi==2026.11.20
+click==8.5.1
+fastapi==0.162.2
+h11==0.16.0
+httpcore==1.0.9
+httptools==0.9.0
+httpx==0.28.1
+idna==3.22
+jmespath==1.1.0
+numpy==2.5.5
+opentelemetry-api==1.46.2
+pandas==3.1.1
+pyarrow==26.0.1
+pydantic==2.14.3
+pydantic_core==2.50.4
+python-dateutil==2.9.0.post0
+python-dotenv==1.2.4
+PyYAML==6.0.5
+s3transfer==0.19.4
+six==1.17.0
+starlette==1.11.2
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+urllib3==2.8.1
+uvicorn==0.54.0
+uvloop==0.24.0
+watchfiles==1.3.0
+websockets==17.4
