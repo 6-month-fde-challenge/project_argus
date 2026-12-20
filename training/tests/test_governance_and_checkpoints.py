@@ -233,6 +233,16 @@ def test_bundle_lists_checksums_and_detects_changes(tmp_path):
     assert sorted(verify_bundle(tmp_path)) == ["changed: calibration/xgboost.json", "missing: drift_reference.json"]
 
 
+def test_a_bundle_without_a_feature_version_fails_the_check(tmp_path):
+    """The scoring API refuses a run whose bundle has no feature version: the check (the GPU host's sync, the
+    rehearsal) says so first, instead of passing a bundle that can never go live (a hand-over once dropped it)."""
+    (tmp_path / "xgboost").mkdir()
+    (tmp_path / "xgboost" / "model.json").write_text("{}")
+    m = write_bundle(tmp_path, status="test")
+    assert m["feature_version"] is None
+    assert verify_bundle(tmp_path) == [f"{BUNDLE} has no feature_version (the API refuses the run)"]
+
+
 # ---------------------------------------------------------------- XGBoost reason codes (pred_contribs)
 
 def test_xgboost_reason_codes_follow_the_features_that_raised_the_score():

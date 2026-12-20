@@ -5,8 +5,8 @@
 #   smoke.yaml     - the test profile: tiny models and sizes, every stage, runs tagged `test` (never served live)
 
 run_name: argus_prod
-data_dir: data/raw          # Supabase bucket cache
-db_dir: data/db             # Supabase table snapshots (parquet)
+data_dir: data/raw          # training files from argus_sample_data (argus_ft.dataset)
+db_dir: data/db             # table snapshots (parquet), built from argus_sample_data
 output_dir: outputs
 seed: 42
 max_length: 1024            # CRD FR-FE-05: transaction prompt token cap; oldest [HIST] entries trimmed first

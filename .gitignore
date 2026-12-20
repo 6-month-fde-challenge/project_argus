@@ -30,6 +30,7 @@ training/.hf_cache/
 *.onnx
 *.gguf
 *.parquet
+!argus_sample_data/data/**/*.parquet
 wandb/
 mlruns/
 
@@ -38,6 +39,9 @@ mlruns/
 *.tfstate
 *.tfstate.*
 *.tfplan
+deploy/terraform/tfplan
+deploy/terraform/tfplan.json
+deploy/terraform/bootstrap/backend_override.tf
 .terraform.tfstate.lock.info
 crash.log
 

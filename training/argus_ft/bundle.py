@@ -57,23 +57,36 @@ def _json(path: Path) -> dict:
         return {}
 
 
-def write_bundle(run_dir: Path, status: str | None = None, prompt_format: str | None = None) -> dict:
+DEPLOYMENT_FIELDS = ("verdict", "served_scorer", "prompt_format", "feature_version")
+
+
+def deployment_fields(run_dir: Path, prompt_format: str | None = None) -> dict:
+    """What a deployment reads besides the files: the verdict, the served scorer, the prompt format and the feature
+    version the scoring API checks (it refuses a run without a matching one). The hand-over's bundle
+    (deploy/hyperstack/bundle.py) takes them from here too."""
     run_dir = Path(run_dir)
-    files = [{"path": f.relative_to(run_dir).as_posix(), "sha256": sha256(f), "bytes": f.stat().st_size}
-             for f in bundle_files(run_dir)]
     verdict = _json(run_dir / "acceptance" / "verdict.json")
     refs = _json(run_dir / "features" / "feature_refs.json")
     selected = _json(run_dir / "pilot" / "selected.json")
-    manifest = {
-        "version": 1,
-        "run": run_dir.name,
-        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-        "status": status,
+    return {
         "verdict": verdict.get("verdict"),
         "served_scorer": verdict.get("served") or ("scorer_student_fp8" if (run_dir / "scorer_student" / "fp8").exists()
                                                    else "xgboost"),
         "prompt_format": prompt_format or selected.get("format") or "fmt-v1",
         "feature_version": refs.get("feature_version"),
+    }
+
+
+def write_bundle(run_dir: Path, status: str | None = None, prompt_format: str | None = None) -> dict:
+    run_dir = Path(run_dir)
+    files = [{"path": f.relative_to(run_dir).as_posix(), "sha256": sha256(f), "bytes": f.stat().st_size}
+             for f in bundle_files(run_dir)]
+    manifest = {
+        "version": 1,
+        "run": run_dir.name,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "status": status,
+        **deployment_fields(run_dir, prompt_format),
         "files": files,
         "total_bytes": sum(f["bytes"] for f in files),
     }
@@ -87,7 +100,7 @@ def verify_bundle(run_dir: Path) -> list[str]:
     manifest = _json(run_dir / BUNDLE)
     if not manifest:
         return [f"{BUNDLE} is missing or unreadable"]
-    problems = []
+    problems = [] if manifest.get("feature_version") else [f"{BUNDLE} has no feature_version (the API refuses the run)"]
     for f in manifest.get("files", []):
         p = run_dir / f["path"]
         if not p.is_file():

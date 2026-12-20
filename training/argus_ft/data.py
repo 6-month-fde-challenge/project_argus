@@ -36,7 +36,7 @@ SYSTEM_PROMPT = (
 def read_jsonl_gz(folder: Path) -> list[dict]:
     files = sorted(Path(folder).glob("*.jsonl.gz"))
     if not files:
-        raise FileNotFoundError(f"No .jsonl.gz files in {folder} - run `python -m argus_ft.supabase_data` first")
+        raise FileNotFoundError(f"No .jsonl.gz files in {folder} - run `python -m argus_ft.dataset` first")
     rows = []
     for f in files:
         with gzip.open(f, "rt", encoding="utf-8") as fh:

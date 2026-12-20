@@ -3,3 +3,10 @@ pytest==9.2.0
 boto3==1.44.9
 botocore==1.44.23
 awscli==1.46.3   # the CLI ops.py, hs.py and upload.sh call; v1 from pip (reads AWS_ENDPOINT_URL like v2)
+# the dataset Lambda's driver (argus_sample_data/requirements.txt, the same pins): deploy/dataset_bundle.py copies
+# these into the Lambda's folder, and the tests read the emulated RDS with it
+pg8000==1.31.8
+scramp==1.5.0
+asn1crypto==1.5.1
+python-dateutil==2.9.0.post0
+six==1.17.0

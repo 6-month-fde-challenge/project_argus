@@ -24,14 +24,31 @@ tools (the operations agent, Hyperstack and AWS commands, the AWS rehearsal).
 > **Finding your way in the code: the [Code Explorer](docs/explorer/index.html)** (open the file in a browser; it works
 > offline). Every part, file and flow on one map, each step linked to the line that does it.
 
-**Four ways to run it** (each has a step-by-step route in [SETUP.md, "The four scenarios"](SETUP.md#the-four-scenarios)):
+**Five ways to run it** (each has a step-by-step route in [SETUP.md, "The scenarios"](SETUP.md#the-scenarios)):
 
 | # | Scenario | Training | Serving | AWS services | Accounts | ≈ Cost |
 |---|---|---|---|---|---|---|
-| S1 | Laptop only | this GPU, test profile `smoke` | this machine | local stream emulator | Supabase | ₹0 |
-| S2 | Laptop + the AWS stack rehearsed on Floci | as S1 | this machine | the real Terraform on Floci (an AWS emulator in a container), checked, then destroyed | Supabase | ₹0 |
-| S3 | Hyperstack training, serving here with Floci | Hyperstack A100, production profile | this machine | Floci, as S2 | Supabase, Hyperstack, SSH key | ≈ ₹1,000–1,500 |
-| S4 | Hyperstack training, real AWS | Hyperstack A100 | AWS GPU host (g6.xlarge, L4) | AWS ap-south-1 | all ([SETUP.md, part 0](SETUP.md#0-accounts-and-keys)) | S3 + AWS ≈ ₹105/h while up |
+| S1 | Laptop only | this GPU, test profile `smoke` | this machine | local stream emulator | none | ₹0 |
+| S2 | Laptop + the AWS stack rehearsed on Floci | as S1 | this machine | the real Terraform on Floci (an AWS emulator in a container); both AWS flows below rehearsed (`aws-local up`: the hand-over; `aws-local training`: training from the console), checked, then destroyed | none | ₹0 |
+| S3 | Hyperstack training, serving here with Floci | Hyperstack A100, production profile | this machine | Floci, as S2 | Hyperstack, SSH key | ≈ ₹1,000–1,500 |
+| S4a | Real AWS, training started from this machine | Hyperstack A100, started by `hs.py` (or Operations) | AWS GPU host (g6.xlarge, L4) | AWS ap-south-1 | all ([SETUP.md, part 0](SETUP.md#0-accounts-and-keys)) | Hyperstack as S3 + AWS ≈ ₹105/h while up |
+| S4b | Real AWS first, training started from the AWS console | Hyperstack A100, started by the retrain Lambda | as S4a | as S4a | as S4a | as S4a (AWS bills while it trains) |
+
+**The two AWS flows.** Both end with the run registered in MLflow (`argus-fraud`), promoted from the console:
+
+```
+S4a  hs.py pipeline (VM trains, laptop copy, VM deleted) -> ops.py up -> ops.py handover-env --write
+       -> hs.py handover <run>   (the last command)                          -> S3 handover/<run>/ --+
+S4b  ops.py up (the last command) -> console: Launch -> Train on Hyperstack -> retrain Lambda           |
+       -> Hyperstack VM trains, uploads with the upload-only key, is deleted by the reaper -> S3 ----+
+                                                                                                     v
+     registrar Lambda (S3 event): sha256 of every file -> models/<run>/ -> MLflow argus-fraud vN -> e-mail
+     console: Registry -> Promote vN (a second user approves; candidate only) -> SSM active run -> GPU host serves it
+```
+
+After the hand-over everything is done in the console. What stays on the command line on purpose: creating and
+destroying the stack (`ops.py up` / `down`, or the CI workflow `deploy.yml` with its reviewer), `ops.py secrets`
+(part of `up`), the first console user (`ops.py user add`) and `ops.py audit`.
 
 Every scenario runs from the UI or the command line; both run the same commands (`deploy/ops_actions.json`).
 The **local UI** (http://localhost:3000) is the operator's: it trains on Hyperstack, rehearses on Floci and deploys to
@@ -41,12 +58,21 @@ few steps that need the command line: [SETUP.md, "The two UIs"](SETUP.md#the-two
 **The order of work for a release:**
 
 1. **Laptop smoke test.** `.\argus.ps1 train smoke`, then serve it in the test setup. Proves the code end to end.
+   Optionally `.\argus.ps1 aws-local up --keep` and `aws-local training` rehearse both AWS flows on Floci (S2).
 2. **Production training on Hyperstack.** `python deploy/hyperstack/hs.py pipeline --profile prod`. The VM is created
-   for the run and deleted afterwards. A laptop copy of the run is kept.
-3. **AWS up.** `python deploy/ops.py up`.
-4. **Serve a candidate on AWS.** Console → Scoring → activate, or `python deploy/ops.py serve <run>`.
-5. **Stream.** Console → Live stream → Start traffic.
-6. **Destroy.** `python deploy/ops.py down --all`. Nothing is left and nothing bills.
+   for the run and deleted afterwards. A laptop copy of the run is kept. (S4b instead: step 3 first, then the
+   console's Launch → *Train on Hyperstack*; the VM uploads the run itself and step 4 is not needed.)
+3. **AWS up.** `python deploy/ops.py up` (Terraform, images, code, dataset, and `ops.py secrets`).
+4. **Hand the run over.** `python deploy/ops.py handover-env --write`, then `python deploy/hyperstack/hs.py handover
+   <run>`: the laptop copy goes to `s3://…-models/handover/<run>/` with the upload-only key; the registrar Lambda checks
+   every file's sha256, copies it to `models/<run>/`, registers it in MLflow as a version of `argus-fraud` and e-mails.
+5. **Serve a candidate on AWS, from the console** (MLOPS-06). Registry → *Promote* on the run's `argus-fraud` version
+   (or Scoring → Deployments → *Activate*); a second signed-in user approves it on the Approvals page. Only a
+   `candidate` goes live: the console records it in SSM, the GPU host installs and serves it, and MLflow's `production`
+   alias moves to that version. Setting the `production` alias in the MLflow UI does the same (the GPU host acts on it
+   within 5 minutes, candidate only). `python deploy/ops.py serve <run>` remains for the command line.
+6. **Stream.** Console → Live stream → Start traffic.
+7. **Destroy.** `python deploy/ops.py down --all`. Nothing is left and nothing bills.
 
 ### Contents
 
@@ -150,10 +176,10 @@ documents, section 23 says how and why.
 | CRD 13 prompt injection | free text (city) is normalised, reduced to `[A-Za-z0-9 .,-]` and capped at 32 characters | `schemas.sanitise` |
 | MLOPS-02 drift | daily PSI per feature and on the score against the run's `drift_reference.json`; > 0.2 raises the CloudWatch alarm on AWS | `scoring_api/argus_api/drift.py` |
 | MLOPS-03/04 reporting, BLOCK-rate alert | weekly report Lambda; anomaly-band alarm on the BLOCK rate | `deploy/terraform/` |
-| MLOPS-06 shadow and registry approval | only `candidate` runs go live; a shadow run scores alongside the live one; the bundle is checked on activation | `deployments.py`, `run_status.py` |
-| MLOPS-07 fast rollback | switch the served run at runtime; the previous scorer stays loaded | `deployments.py` |
-| NFR-11 audit 5 years | decisions → Kinesis → Firehose → S3 with Object Lock (GOVERNANCE by default for tests, COMPLIANCE for production) | `deploy/terraform/storage.tf` |
-| NFR-13, MLOPS-01 IaC, CI/CD | Terraform for the whole AWS stack, GitHub Actions (tests on every push, OIDC deploy of `main`) | `deploy/`, `.github/workflows/` |
+| MLOPS-06 shadow and registry approval | the registrar registers every hand-over as a version of `argus-fraud`; approval is MLflow's `production` alias, set by the console's *Promote* (two signed-in people, then the one activation path) or by a reviewer in the MLflow UI (the GPU host acts on it); only `candidate` runs go live, checked by the console, the API and the GPU host; a shadow run scores alongside the live one; the bundle is checked on activation | `platform/app/features/registry/router.py`, `features/scoring/router.py`, `modules/functions/src/registrar.py`, `modules/gpu_host/templates/gpu_refresh.sh.tftpl`, `deployments.py`, `run_status.py` |
+| MLOPS-07 fast rollback | switch the served run at runtime (Scoring → Activate, or Promote an earlier version); the previous scorer stays loaded | `deployments.py`, `features/scoring/router.py` |
+| NFR-11 audit 5 years | decisions → Kinesis → Firehose → S3 with Object Lock (GOVERNANCE by default for tests, COMPLIANCE for production); the Fraud Model API's own audit log (feature vectors, logits, ALLOW explanations) shipped from the GPU host to the same bucket every 5 minutes | `deploy/terraform/modules/storage`, `modules/streaming`, `modules/gpu_host`, `scoring_api/argus_api/audit_archive.py` |
+| NFR-13, MLOPS-01 IaC, CI/CD | Terraform for the whole AWS stack, GitHub Actions (tests and Checkov on every push; OIDC deploy of `main`: a saved plan, a reviewer's approval, then exactly that plan applied) | `deploy/`, `.github/workflows/` |
 
 ## 3. System design
 
@@ -175,10 +201,10 @@ documents, section 23 says how and why.
 
 | Where | What |
 |---|---|
-| Hyperstack (A100 VM, created per run through the API, deleted after it) | training only; the run's bundle goes to an S3 hand-over prefix with an upload-only key; a laptop copy is kept |
+| Hyperstack (A100 VM, created per run through the API by `hs.py` on this machine or by the retrain Lambda from the console, deleted after it) | training only; the run's bundle goes to an S3 hand-over prefix with an upload-only key, where the registrar Lambda checks and registers it; a laptop copy is kept when this machine started the run |
 | AWS EC2 g6.xlarge (L4) GPU host | `scoring`, `vllm-scorer`, `explainer`, `redis` in Docker; images built on the host from the code in S3; models synced from S3; daily drift job |
 | AWS Fargate | console (frontend + platform + S3 sync sidecar), MLflow, stream |
-| AWS managed | ALB + Cognito (MFA), RDS PostgreSQL (MLflow), Kinesis ×2, Firehose, S3 (data, audit with Object Lock, models, logs), KMS, Secrets Manager, SSM, ECR, Lambdas (registrar, retrain, weekly report), EventBridge, SNS, CloudWatch |
+| AWS managed | WAF, ALB + Cognito (MFA), RDS PostgreSQL (databases `mlflow` and `argus_data`), Kinesis ×2, Firehose, S3 (data, audit with Object Lock, models, logs), KMS, Secrets Manager, SSM, ECR ×4, Lambdas (registrar, retrain, dataset, weekly report), EventBridge Scheduler, SNS, CloudWatch |
 
 **Two halves, as in CRD 11:**
 
@@ -249,15 +275,31 @@ by a test):
 
 ## 5. Data and features
 
-**Source.** The Supabase DB kit v1.0.0 (the `.env` Supabase project, read-only, `training/argus_ft/supabase_data.py`):
+**Source.** The ARGUS dataset kit v1.0.0, in this repository: [argus_sample_data/](argus_sample_data/README.md)
+(every file and table shard listed in its `manifest.json` with a sha256 or a row count). Training reads it without
+any network or account (`training/argus_ft/dataset.py`):
 
-- **Storage bucket `argus-data`.** SFT prompts, gold explanations, DPO pairs, the CPT corpus, raw transactions, plus
+- **Training files.** SFT prompts, gold explanations, DPO pairs, the CPT corpus, raw transactions (parquet), plus
   `DATA_CARD.md`, `manifest.json`, `quality_report.json` and `rules_config.json` (the seed for the rules engine).
-- **Postgres tables.** Transactions, labels, customers, features, payment outcomes. Snapshotted to
-  `training/data/db/*.parquet`.
+  Copied unchanged (sha256 checked) to `training/data/raw/`.
+- **Tables.** Transactions, labels, customers, features, payment outcomes: gzipped CSV shards, typed by their schema
+  (integers, numbers, booleans, UTC timestamps, JSON columns) into `training/data/db/*.parquet`.
 
-The first run downloads everything into `training/data/` (or `.\argus.ps1 sync` beforehand). Later runs only fetch
-changes, or nothing with `--no-sync`; `--no-sync` still downloads the dataset when none is on disk yet.
+The first run prepares `training/data/` (or `.\argus.ps1 sync` beforehand). Later runs copy only changes, or nothing
+with `--no-sync`; `--no-sync` still prepares the dataset when none is on disk yet.
+
+**On AWS** the dataset lives in the stack's private data bucket: every `ops.py up` / `deploy` (and the GitHub deploy
+workflow) runs `argus_sample_data/ingest.py`, which checks it (checksums, row counts, six data-quality rules), uploads
+it to `s3://<name>-data-<account>/dataset/<version>/` plus one archive `dataset/argus-sample-data.tar.gz`, and verifies
+S3 against the manifest. Then the **dataset Lambda** loads it into the database `argus_data` on the stack's RDS
+PostgreSQL (the instance MLflow uses; no extra cost): it runs the same script's database steps inside the VPC, with
+every SQL statement from one file, [argus_sample_data/sql/argus_dataset.sql](argus_sample_data/sql/argus_dataset.sql)
+(create the 14 tables, the `model_features` view and the `ingest_runs` log; `COPY` every shard, keeping rows already
+there; make the tables read-only; run the data-quality checks; report rows per table against the manifest). A new
+dataset version, `ops.py dataset --force` or **Re-ingest** on the console's Dataset page (role `mlops`, with a reason
+in the change log) reloads every table. Training VMs started from the console download the archive through a
+presigned URL, the GPU host builds its serving data from it, the console shows its reference files and the database
+report, the stream replays `holdout/`. The whole ingest, step by step: [argus_sample_data/README.md](argus_sample_data/README.md).
 
 **Dataset.** A synthetic stand-in for the CRD's 14 months: 100,000 main transactions (Jan 2025 – Feb 2026) plus
 10,000 warm-up events, fraud rate about 0.6%, 4,069 CPT documents, 7,600 gold explanations, 5,000 preference pairs.
@@ -319,7 +361,7 @@ bearer token (401 before anything else) → validate + sanitise (400) → ±15 m
 | Calibrator | `calibration/<scorer>.json` from stage 8 |
 | Explainer | vLLM serving the AWQ explainer student |
 | Rules config | `training/outputs/_scoring/rules_config.json`, re-read when the file changes |
-| Audit | `training/outputs/_scoring/audit.jsonl`; on AWS the stream's decisions also go to S3 through Firehose |
+| Audit | `training/outputs/_scoring/audit.jsonl`; on AWS the GPU host ships its new lines to the audit bucket every 5 minutes (`scoring-audit/`), and the stream's decisions go there through Firehose (`decisions/`) |
 | Deployments | several runs loaded (LRU); switch at runtime; only a `candidate` in production; `bundle.json` and the feature version are checked before a run loads |
 | Drift | `python -m argus_api.drift [--publish]`: PSI per feature and on the score over the last 24 h, against the run's `drift_reference.json` |
 
@@ -344,10 +386,11 @@ always on: every caller stamps transactions with the current time.
 | | Local (`local`) | AWS console (`aws`) |
 |---|---|---|
 | Login | none (`ARGUS_AUTH=none`): the UI binds to 127.0.0.1; two people type their names for a production change | ALB + Cognito (`ARGUS_AUTH=alb-cognito`): every request carries signed headers the platform verifies |
-| Training | jobs as Docker containers (Launch page) | the Hyperstack training VM through the retrain Lambda (Launch page → Training VM) |
+| Training | jobs as Docker containers (Launch page) | the Hyperstack training VM through the retrain Lambda (Launch page → Train on Hyperstack) |
 | Run reports | `training/outputs/` | synced read-only from the S3 model bucket by a sidecar |
-| Settings, Operations, Profiles pages | shown | hidden (settings live in Terraform and Secrets Manager) |
-| Activating a run | the API switches at once | the API switches if the run is on the GPU host, and the SSM parameter `ARGUS_ACTIVE_RUN_PARAM` records it; a run the host lacks is installed from S3 (`202 installing`) |
+| Settings, Operations, Profiles, AWS deployment pages | shown | hidden (settings live in Terraform and Secrets Manager) |
+| Activating a run (Scoring → Activate, Registry → Promote) | the API switches at once | the console refuses anything but a `candidate`, judged from the run's synced report (409, before the API is asked); then the API switches if the run is on the GPU host, the SSM parameter `ARGUS_ACTIVE_RUN_PARAM` records it and an SSM command tells the host to refresh; a run the host lacks is installed from S3 (`202 installing`). Then MLflow's `production` alias moves to the run's version (best effort, reported as `registry` in the answer) |
+| Hand-overs | none (no registrar) | Registry → *Hand-overs waiting for the registrar* → *Register again* invokes the registrar Lambda |
 
 **Roles on AWS** (Cognito groups, `platform/app/core/auth.py`):
 
@@ -366,8 +409,8 @@ Self-approval is refused.
 
 **Jobs (local).** `POST /jobs` validates the profile, run name, overrides and stages, then queues the job (FIFO, one
 GPU job at a time). The job container `argus-job-<id>` gets the host paths of the platform's own mounts, plus
-`SUPABASE_URL`, `SUPABASE_KEY` and `HF_TOKEN` from `.env`. Cancelling stops the container; the run keeps everything
-written so far.
+the optional `HF_TOKEN` from `.env` (the dataset is the mounted `argus_sample_data`). Cancelling stops the container;
+the run keeps everything written so far.
 
 **Frontend** (`frontend/`, React 19 + Vite + TypeScript, TanStack Query, Tailwind, Radix): `src/app` (shell, router,
 feature registry), `src/shared` (API client, UI kit, charts), `src/features/<page>` (one folder per page). nginx
@@ -395,8 +438,9 @@ Interactive docs: http://localhost:8080/docs. The contract is CRD 10, validated 
 | `POST /admin/v1/models/{run}/activate` | admin | switch the served run (only a `candidate` in production; bundle checked) |
 | `POST /admin/v1/models/{run}/shadow`, `DELETE /admin/v1/models/shadow` | admin | designate / clear the shadow run |
 
-The tokens are `ARGUS_SCORING_TOKEN` (service) and `ARGUS_SCORING_ADMIN_TOKEN` (admin) from `.env` (on AWS from
-Secrets Manager). Both are required, at least 16 characters and different; the API refuses to start otherwise.
+The tokens are `ARGUS_SCORING_TOKEN` (service) and `ARGUS_SCORING_ADMIN_TOKEN` (admin) from `.env` (on AWS generated
+by Terraform into Secrets Manager `<name>/app`; the `.env` values are not used there). Both are required, at least
+16 characters and different; the API refuses to start otherwise.
 
 ### 8.2 Request (CRD 10.2)
 
@@ -508,7 +552,7 @@ The UI calls these through nginx as `/api/v1/...`. Interactive docs: http://loca
 | jobs (local) | `GET /jobs`, `POST /jobs`, `POST /jobs/preview`, `GET /jobs/{id}`, `POST /jobs/{id}/cancel`, `GET /jobs/{id}/logs/stream` (SSE) |
 | training VM (AWS) | `GET /training-vm`, `POST /training-vm/start` (`{profile: prod\|smoke, run_name, reason}`), `POST /training-vm/{vm_id}/stop` |
 | runs | `GET /runs`, `GET /runs/{run}`, `GET /runs/{run}/report.md`, `GET /runs/{run}/series`, `GET /runs/{run}/artifacts`, `GET /runs/{run}/files/{path}`, `GET /runs/{run}/events`, `GET /runs/{run}/events/stream` (SSE) |
-| registry | `GET /registry/info`, `GET /registry/models`, `GET /registry/runs` |
+| registry | `GET /registry/info`, `GET /registry/models` (versions with their `status`, `run`, `promotion` tags and aliases), `GET /registry/runs`, `POST /registry/models/{name}/versions/{version}/promote` (MLflow `production` alias through the activation path), `GET /registry/handovers` (AWS: `handover/<run>/bundle.json` without `models/<run>/bundle.json`), `POST /registry/handovers/{run}/register` (AWS: invokes the registrar Lambda asynchronously; change log) |
 | stream | `GET /stream/state`, `GET /stream/summary`, `GET /stream/events`, `POST /stream/producer`, `POST /stream/inject`, `POST /stream/shadow` |
 | scoring | `POST /scoring/score`, `GET /scoring/health`, `GET /scoring/samples`, `GET /scoring/drift`, `GET /scoring/models`, `POST /scoring/models/{run}/activate`, `GET/POST /scoring/admin/thresholds`, `GET/POST/DELETE /scoring/admin/lists/{name}`, `GET /scoring/admin/decisions[/{id}]`, `GET /scoring/admin/changelog` |
 | settings (local) | `GET /settings`, `PUT /settings`, `POST /settings/apply`, `GET /settings/changes` |
@@ -593,7 +637,7 @@ the platform keeps its state (approvals, change log) in `ARGUS_PLATFORM_STATE_DI
 |---|---|
 | Docker Desktop (WSL 2 backend) or Docker Engine + Compose v2, with GPU support | `docker run --rm --gpus all nvidia/cuda:12.6.0-base-ubuntu24.04 nvidia-smi` must print your GPU |
 | NVIDIA GPU, bf16-capable (Ampere or newer) | the test profile (`smoke`) runs on a 4 GB laptop GPU; production training (`prod_a100`) needs an A100 80GB (Hyperstack) |
-| `.env` (this folder) | copy `.env.example`: `SUPABASE_URL`, `SUPABASE_KEY`; `HF_TOKEN` optional (no model is gated). Git-ignored |
+| `.env` (this folder) | copy `.env.example`; nothing to fill in for a laptop run (`HF_TOKEN` optional: no model is gated). For AWS only `HYPERSTACK_API_KEY` is needed (`ops.py up` copies it to Secrets Manager). Git-ignored |
 | Disk | about 80 GB: training image ~13 GB (scoring shares its layers), vLLM image ~35 GB, build cache, models and outputs |
 | For Hyperstack / AWS | Python 3.10+, the AWS CLI v2, Terraform 1.10 or newer, `ssh`; optionally the GitHub CLI `gh`; a Hyperstack API key; AWS credentials (see [deploy/README.md](deploy/README.md)) |
 
@@ -603,11 +647,11 @@ Everything machine-specific is set per machine, mostly in `.env`:
 
 | Differs per machine | Where it is set |
 |---|---|
-| Secrets, tokens, keys | `.env` (git-ignored). `argus.ps1` generates `ARGUS_SCORING_TOKEN`, `ARGUS_SCORING_ADMIN_TOKEN` and `REDIS_PASSWORD` when missing; the Settings page can generate or rotate them |
+| Secrets, tokens, keys | `.env` (git-ignored). `argus.ps1` generates `ARGUS_SCORING_TOKEN`, `ARGUS_SCORING_ADMIN_TOKEN` and `REDIS_PASSWORD` when missing; the Settings page can generate or rotate them. These copies serve only the local Docker stack: on AWS, Terraform generates `ARGUS_SCORING_TOKEN`, `ARGUS_SCORING_ADMIN_TOKEN`, `ARGUS_STREAM_CONTROL_KEY`, `MLFLOW_DB_PASSWORD` and `REDIS_PASSWORD` into Secrets Manager `<name>/app` (`modules/config`), and `ops.py secrets` (part of `ops.py up`) copies `HF_TOKEN`, `HYPERSTACK_API_KEY`, `PIP_INDEX_URL`, the SSH public key and the hand-over key into `<name>/training` |
 | A port already taken | `ARGUS_UI_PORT`, `ARGUS_API_PORT`, `ARGUS_MLFLOW_PORT`, `ARGUS_SCORING_PORT`, `ARGUS_EXPLAINER_PORT`, `ARGUS_STREAM_PORT`, `ARGUS_FLOCI_PORT`, `ARGUS_FLOCI_UI_PORT` |
 | GPU size | the training profile: `smoke` for a small card, `prod_a100` for an A100; any value per run with `--set` or the Launch page |
 | vLLM GPU shares | `VLLM_SCORER_GPU_UTIL` (0.25) and `VLLM_GPU_UTIL` (0.45, explainer) |
-| Serving profile | `SCORING_CONFIG`: `configs/prod_a100.yaml` (production, default) or `configs/smoke.yaml` (test setup) |
+| Serving profile | `SCORING_CONFIG`: `configs/prod_a100.yaml` (production, default) or `configs/smoke.yaml` (test setup); with `RUN_NAME`, a setting of local serving only (AWS serves with the production profile and the SSM active run) |
 | Network exposure | every port binds to `127.0.0.1`. `ARGUS_BIND` opens the UI / platform / MLflow / vLLM / stream (no login locally); `ARGUS_SCORING_BIND` opens the token-protected API |
 | Slow PyPI | `PIP_INDEX_URL` mirror at build time |
 
@@ -619,11 +663,11 @@ AWS-specific by design (the CRD puts the system in VKPayments' AWS account).
 From `01_argus/argus_solution/` in PowerShell. On a new machine follow [SETUP.md](SETUP.md).
 
 ```powershell
-copy .env.example .env               # first time only: fill in SUPABASE_URL / SUPABASE_KEY
+copy .env.example .env               # first time only (nothing to fill in for a laptop run)
 .\argus.ps1 build                    # all images (first time: 20-30 min plus downloads)
 .\argus.ps1 up                       # UI, platform API, MLflow (generates the tokens into .env)
 start http://localhost:3000
-.\argus.ps1 sync                     # the dataset from Supabase
+.\argus.ps1 sync                     # the dataset: argus_sample_data -> training/data (no network)
 .\argus.ps1 train smoke              # the test profile: every stage, tiny models
 # serve it in the test setup: SCORING_CONFIG=configs/smoke.yaml in .env (or Settings -> Serving profile), then
 .\argus.ps1 serve smoke              # redis, vllm-scorer, the Fraud Model API :8080, the vLLM explainer :8000
@@ -640,16 +684,16 @@ Every `argus.ps1` action prints the command it runs. `.\argus.ps1` with no argum
 | `unserve` | `docker compose --profile serve stop scoring explainer vllm-scorer` (Redis keeps the live features) |
 | `apply <service>...` | recreate services after a `.env` change (serving / stream services only if running). Linux: `bash deploy/compose/apply.sh <service>...` |
 | `agent [start\|stop\|status]` | `python deploy/agent.py`: the operations agent the UI's Operations / Settings pages use |
-| `sync` | `docker compose run --rm --no-deps trainer python -m argus_ft.supabase_data` |
+| `sync` | `docker compose run --rm --no-deps trainer python -m argus_ft.dataset` |
 | `train <profile> [run]` | `docker compose run --rm trainer python -m argus_ft.pipeline --config configs/<profile>.yaml --no-sync [--set run_name=<run>]` |
 | `report <run>...` | `docker compose run --rm --no-deps trainer python -m argus_ft.compare <run>...` |
 | `scenarios` | `docker compose --profile serve exec -T scoring python -m argus_api.scenarios --config <SCORING_CONFIG> --url http://localhost:8080` |
 | `loadtest [rps] [sec]` | `docker compose --profile serve exec -T scoring python -m argus_api.loadtest --config <SCORING_CONFIG> --url http://localhost:8080 --rps 5 --duration 60` |
 | `stream [stop]` | `docker compose --profile stream up -d floci stream` |
 | `prefetch <profile>` | `docker compose run --rm --no-deps trainer python -m argus_ft.prefetch --config configs/<profile>.yaml` |
-| `hyperstack <command>` (alias `hs`) | `python deploy/hyperstack/hs.py <command>`: pipeline, create, status, push, setup, check, train, logs, upload, download, handover, ssh, delete |
-| `aws <command>` | `python deploy/ops.py <command>`: check, up, deploy, images, code, dataset, secrets, handover-env, serve, register, retrain, user, status, down, audit |
-| `aws-local [up\|verify\|destroy\|down]` | `python deploy/local/rehearse.py <command>` (the AWS stack on Floci, no account; Floci's web console at http://127.0.0.1:4566/_floci/ui) |
+| `hyperstack <command>` (alias `hs`) | `python deploy/hyperstack/hs.py <command>`: pipeline, create, status, list, push, setup, check, train, logs, upload, download, handover, ssh, delete |
+| `aws <command>` | `python deploy/ops.py <command>`: check, up, bootstrap, plan, apply, deploy (= plan + apply), images, code, dataset, secrets, handover-env, serve, register, retrain, user, status, down, audit (the console's Promote / Activate and *Register again* do what `serve` and `register` do; `serve` does not move MLflow's `production` alias) |
+| `aws-local [up [--keep] [--no-ui]\|training\|verify\|dataset [--force]\|destroy\|down]` | `python deploy/local/rehearse.py <command>` (the AWS stack on Floci, no account; Floci's web console at http://127.0.0.1:4566/_floci/ui). `up` includes the hand-over flow (S4a); `training`, after `up --keep` and `unserve`, the console's Train on Hyperstack flow (S4b) on this GPU |
 | `clean` | `python deploy/local/test_floci.py clean` (everything local AWS testing left, the cached emulator images too) |
 | `logs [service or job id]` | `docker compose logs -f <service>` / `docker logs -f argus-job-<id>` |
 | `check [--full]` | `python deploy/check.py [--full]`: health check of this machine (Linux: `bash deploy/compose/check.sh`) |
@@ -684,11 +728,11 @@ the GPU ("stop serving to free the GPU"); starting serving while a job runs is r
 | **Launch** | locally: pick a profile, name the run, edit parameters, choose stages, preview the command, start. On AWS: the Hyperstack training VM: profile, machine size (1, 2 or 4 A100s), overrides (checked against the profile), resume a failed run, stop / delete the VM (asks first) |
 | **Runs** | every run with status, run status (candidate / rejected / unverified / test) and progress; a run page has the live ladder (one live strip per stage running, on several GPUs), loss charts with the best checkpoint and early stop, logs, per-stage results (answer key, redaction audit, pilot, gate, calibration, memorisation, holdout acceptance with GO / NO-GO), artefacts and `report.md`; **Resume** on a failed or interrupted run |
 | **Compare** | up to 4 runs side by side |
-| **Registry** | registered models from MLflow, plus the MLflow UI |
+| **Registry** | registered models from MLflow (each version's run, status, aliases and `promotion` outcome), plus the MLflow UI. **Promote** on a version (MLflow's `production` alias, through the activation path: two people in production, `candidate` only); on AWS also *Hand-overs waiting for the registrar* with **Register again** |
 | **Scoring** | API playground with ready samples, deployments (activate: candidates only in production, with the reason when refused), recent decisions |
 | **Live stream** | the pipeline, animated: every transaction moves from the producer through its Kinesis shard (one lane per shard: records/s, lag, position), the stream scorer and the Fraud Model API's steps (hard rule, Redis features, scorer, or the fail-open bypass) to its decision, the decisions stream and the S3 audit; click one to trace it. Start / stop traffic, inject an attack wave, decisions over time, live recall / precision, p99, fail-open count, shadow-run comparison, the drift panel (PSI per feature) |
 | **Rules & policy** | thresholds (global and per MCC), blocked devices, allowlisted customers, change log |
-| **Approvals** | AWS: pending changes, approve / reject (a different user with the right role) |
+| **Approvals** | AWS: pending changes (rules, thresholds, activations, promotions), approve / reject (a different user with the right role); an approved change is replayed with both names |
 | **System** | services (start / stop serving), GPU, job queue; the top bar shows the serving setup, the live run's status and Redis health |
 | **Operations** (local) | the host commands of `deploy/ops_actions.json`, run through the operations agent: serving, Hyperstack (machine size, overrides, resume), AWS, health, scenarios, load test, stream, data, build. Every action shows its command and streams its log; a Hyperstack VM left running from this machine shows as a warning with Status / Delete |
 | **Settings** (local) | the repository's `.env`: serving profile, ports, binding, tokens (generate / rotate, never shown), keys, stream, AWS settings. Apply restarts what reads a changed value |
@@ -711,8 +755,11 @@ deployed code.
 | Serve a run, Hyperstack training, health checks, AWS actions | Operations | the command the page shows (`argus.ps1`, `deploy/compose/*.sh`, `hs.py`, `ops.py`) | `training/outputs/_platform/ops/` |
 | Training profiles | Profiles, Launch → Save as profile | edit `training/configs/<name>.yaml` | `training/configs/` |
 | Thresholds, lists | Rules & policy | admin API | `training/outputs/_scoring/` |
-| Activate a run on AWS | console → Scoring | `python deploy/ops.py serve <run>` | the GPU host (SSM parameter) |
-| AWS deploy / destroy | AWS deployment | `python deploy/ops.py deploy` / `down` | GitHub Actions / AWS |
+| Activate a run on AWS (a `candidate` only) | console → Registry → Promote (MLflow `production` alias), or Scoring → Activate; a second user approves on Approvals. Or a reviewer sets the `production` alias in the MLflow UI (the GPU host acts on it within 5 minutes and tags the version with the outcome) | `python deploy/ops.py serve <run>` (does not move the alias) | the GPU host (SSM parameter); MLflow's `production` alias |
+| Hand a laptop copy over to AWS (S4a) | Operations → *Hand-over key into .env*, then *Hand a laptop copy over to AWS* | `python deploy/ops.py handover-env --write`, then `python deploy/hyperstack/hs.py handover <run>` | `s3://…-models/handover/<run>/` → the registrar Lambda → `models/<run>/`, MLflow |
+| Register a hand-over again (the registrar rejected it, or never ran) | console → Registry → *Register again* | `python deploy/ops.py register <run>` | `s3://…-models/models/<run>/`, MLflow |
+| Train on Hyperstack from AWS | console → Launch → Train on Hyperstack | `python deploy/ops.py retrain start` | the retrain Lambda → a Hyperstack VM |
+| AWS deploy / destroy | AWS deployment | `python deploy/ops.py deploy` (or `plan` → `apply`) / `down` | GitHub Actions / AWS |
 
 **The operations agent** (`deploy/agent.py`) runs host commands for the UI: the platform writes a request, the agent
 re-checks it against the catalogue (`deploy/ops_actions.json` + `deploy/ops_catalog.py`: only those actions, with
@@ -720,9 +767,9 @@ validated parameters, never a shell) and runs it. Windows: `.\argus.ps1 agent st
 wait and every page shows the command to run yourself.
 
 **Approval.** In production (serving profile `prod_a100`), anything that changes what live traffic meets (serving
-profile, tokens, activating a run, serve / stop serving, load tests, AWS deploys) needs two different people and a
-reason, recorded in the change log. Locally there is no login: two names are typed. On AWS the two people are two
-signed-in users (section 7).
+profile, tokens, activating a run or promoting a registry version, serve / stop serving, load tests, AWS deploys)
+needs two different people and a reason, recorded in the change log. Locally there is no login: two names are typed.
+On AWS the two people are two signed-in users (section 7).
 
 ## 15. Training
 
@@ -801,6 +848,9 @@ day, OBJ-10 p99 250 ms) plus FR-ML-13 from the memorisation stage.
 - **Switching the served run** works at runtime: **Scoring → Deployments**, or `POST /admin/v1/models/{run}/activate`.
   The previous scorer stays loaded, so a rollback is instant. The vLLM scorer serves the `RUN_NAME` run; another LLM
   run scores in-process until `serve <run>` moves vLLM to it.
+- **On AWS** the served run is the SSM active run of the GPU host, set by the console (Registry → Promote or Scoring
+  → Activate, two people, `candidate` only), by MLflow's `production` alias (the host's `refresh.sh`, every 5 minutes),
+  or by `ops.py serve <run>` (section 14a).
 
 ```powershell
 $token = (Get-Content .env | Select-String '^ARGUS_SCORING_TOKEN=').Line.Split('=', 2)[1]
@@ -854,7 +904,8 @@ page shows the latest. On AWS a systemd timer runs it daily with `--publish` (Cl
   `DescribeStreamSummary`), so the picture is the stream's real state, locally on Floci and on AWS alike. Click a
   token or a feed row to see that transaction's trace. Motion stops when the system asks for reduced motion.
 - **On AWS** the same image runs on Fargate against real Kinesis, with Firehose archiving decisions to S3.
-- **AWS rehearsal without an account.** `.\argus.ps1 aws-local up` (deploy/README.md, section 8).
+- **AWS rehearsal without an account.** `.\argus.ps1 aws-local up` runs the stream task against the stack on Floci
+  (deploy/README.md, section 8).
 
 ## 16b. Festive peaks: capacity and scaling
 
@@ -879,7 +930,7 @@ test (`.\argus.ps1 loadtest <rps> <seconds>`) measures the API.
 | Run results | `training/outputs/<run>/report.md` |
 | Platform / frontend / MLflow | `docker compose logs -f platform` (or `frontend`, `mlflow`) |
 | Scoring API / vLLM / Redis | `.\argus.ps1 logs scoring` (or `vllm-scorer`, `explainer`, `redis`) |
-| Every scoring decision | `training/outputs/_scoring/audit.jsonl` (UI → Scoring → *Recent decisions*) |
+| Every scoring decision | `training/outputs/_scoring/audit.jsonl` (UI → Scoring → *Recent decisions*); on AWS also `s3://<audit bucket>/scoring-audit/` |
 | Drift reports | `training/outputs/_scoring/drift/` (UI → Live stream) |
 | The stream | `.\argus.ps1 logs stream`; on AWS: CloudWatch `/ecs/<name>/stream` |
 | Hyperstack training | `python deploy/hyperstack/hs.py logs` (follows the training log of the VM this machine created; more: SETUP.md D7a) |
@@ -890,12 +941,15 @@ test (`.\argus.ps1 loadtest <rps> <seconds>`) measures the API.
 | The AWS GPU host | CloudWatch `/ec2/<name>/gpu-host`; `journalctl` through SSM ([deploy/README.md](deploy/README.md)) |
 | Rule / threshold / deployment changes | `training/outputs/_scoring/changelog.jsonl` (UI → Rules & policy) |
 | Experiments and model versions | MLflow http://localhost:5000 (UI → Registry) |
+| A hand-over on AWS, and its registration | the registrar's e-mail (SNS); console → Registry (*Hand-overs waiting for the registrar* lists one it rejected or never ran); the change log for *Register again* |
+| A promotion set in the MLflow UI | the version's `promotion` tag ("active since …" or "refused: status …") on the Registry page; the GPU host's log (CloudWatch `/ec2/<name>/gpu-host`) |
 
 ## 18. Where to change things
 
 | To change | Edit | Then |
 |---|---|---|
 | Training sizes, steps, learning rates, models | `training/configs/*.yaml` (or per run in Launch) | nothing: jobs mount `configs/` |
+| The dataset | `argus_sample_data/data/` (a new version with its `manifest.json`); check: `python argus_sample_data/ingest.py check` | locally: `.\argus.ps1 sync`; AWS: the next deploy, or `python deploy/ops.py dataset` |
 | A new profile | `training/configs/<name>.yaml` with `extends: base.yaml` | appears in Launch |
 | A stage | `training/argus_ft/stages/<stage>.py`; order in `stages/__init__.py` (`LADDER`) and in the platform's `DEFAULT_LADDER` + the frontend's `shared/lib/stages.ts` (tests keep them equal) | rebuild `trainer` for the image |
 | Features or prompt serialisation | `training/argus_features/` | retrain: the feature version is part of the model; the API refuses a run built on another version |
@@ -930,16 +984,33 @@ and the unused build cache (the next build then downloads its packages again).
 
 | Suite | Runs in | Covers |
 |---|---|---|
-| platform (pytest) | `argus-platform:test` | local-only APIs refused on AWS, events and live state (several running stages, resumed runs), jobs (resume) and the GPU scheduler, profiles (removed keys refused), the run-status rule and its copy, the ladder matching training's, settings and operations, governance, ALB + Cognito sign-in, roles and the approval queue, AWS activation through SSM and the training VM through Lambda (both on Floci), AWS through GitHub, every route |
+| platform (pytest) | `argus-platform:test` | local-only APIs refused on AWS, events and live state (several running stages, resumed runs), jobs (resume) and the GPU scheduler, profiles (removed keys refused), the run-status rule and its copy, the ladder matching training's, settings and operations, governance, ALB + Cognito sign-in, roles and the approval queue, AWS activation through SSM (the console's own candidate check, a test run refused even when the answering API would serve it) and the training VM through Lambda (both on Floci), registry promotion (a candidate installed on the GPU host and marked `production`; two people; the alias moved by Activate too; an unreachable MLflow never fails an activation), hand-overs waiting for the registrar and *Register again* (a real Lambda on Floci), AWS through GitHub, every route |
 | training (pytest) | `argus-training` | the ladder on 1 and 2 GPUs and `--resume`, thresholds and curves, calibrators, prompt formats, label maturity, profiles, acceptance, run status, registry, the feature library and its answer key, redaction and dedup, memorisation, best checkpoints, bundle files, a tiny CPU training run, the dataset download |
 | scoring (pytest) | `argus-scoring` | request validation, policy, hard rules, allowlist, MCC overrides, approval, reason codes, explanation guard, deployments and run status, bundle and feature-version checks, the Redis feature store (parity with the training replay, degraded reads, outcomes, FE-08), auth, admission, shadow, drift metrics to CloudWatch (Floci) |
 | stream (pytest) | `argus-stream:test` | per-shard Kinesis state on a 2-shard stream, events, fraud patterns, fail-open + circuit breaker, actions, store, payment outcomes back to the API, shadow, checkpoints; Kinesis, SNS alerts, CloudWatch metrics and the S3 holdout on Floci |
-| deploy (pytest) | `python:3.12` | `ops.py` (its AWS commands on Floci), the operations agent and catalogue (overrides, machine sizes), the shell scripts under bash (docker / tmux stubbed; uploads and `partial.tar` to Floci S3), the Hyperstack and bundle tools, the Lambdas on Floci (retrain options, resume, the laptop-VM reaper), the health check's leftover-VM warning, the rehearsal's and the test emulator's logic, the Code Explorer's links |
-| frontend (vitest) | `node` build stage | formatters, overrides, API client, UI states, the feature registry, the stage list, the stream flow's geometry and animation, the training-VM panel (delete asks first) |
+| deploy (pytest) | `python:3.12` | `ops.py` (its AWS commands on Floci), the operations agent and catalogue (overrides, machine sizes), the shell scripts under bash (docker / tmux stubbed; uploads and `partial.tar` to Floci S3), the Hyperstack and bundle tools, the Lambdas on Floci (retrain options, resume, the laptop-VM reaper, the Hyperstack API URL only the rehearsal changes), the GPU host's `promote()` under bash against Floci's SSM (only a candidate becomes the active run, once per alias move), the health check's leftover-VM warning, the rehearsal's and the test emulator's logic, the Code Explorer's links |
+| frontend (vitest) | `node` build stage | formatters, overrides, API client, UI states, the feature registry, the stage list, the stream flow's geometry and animation, the training-VM panel (delete asks first), the Registry's Promote button (two people in production, disabled for a test run or the version already in production) and hand-overs |
 
 CI (`.github/workflows/ci.yml`) runs the same suites on every push and pull request, each against its own Floci, plus
-`terraform fmt` and `validate`, shellcheck and the compose file. The whole Terraform stack on Floci, end to end:
-`.\argus.ps1 aws-local up` (deploy/README.md, section 8).
+`terraform fmt` and `validate`, Checkov (0 failed checks), shellcheck and the compose file.
+
+**The whole Terraform stack on Floci, end to end** (deploy/README.md, section 8; every check must PASS):
+
+- `.\argus.ps1 aws-local up [--keep]`: the stack applied, the dataset into S3 and the emulated RDS, the **hand-over
+  flow (S4a)**: `hs.py handover` with the upload-only key, the S3 event starts the registrar (sha256 checks, MLflow
+  registration), the GPU host's own model sync line, `argus_ft.bundle --verify`, `ops.py`'s activation rule, and
+  MLflow's `production` alias read by the GPU host's `promote()` (a test run refused, acted on once); then the stream
+  task and traffic; then `terraform destroy` unless `--keep`.
+- `.\argus.ps1 aws-local training` (after `up --keep` and `.\argus.ps1 unserve`; needs the GPU): the **console
+  training flow (S4b)**: the console task started from its task definition (http://127.0.0.1:8015), its *Train on
+  Hyperstack* call, the retrain Lambda, a stand-in for Hyperstack's API (`deploy/local/hyperstack_standin.py`; the
+  Lambda honours `HYPERSTACK_API_URL`, which only the rehearsal sets; `hs.py` always calls the real API), a VM stand-in
+  container (`deploy/local/vm/Dockerfile`: Ubuntu 22.04, Docker CLI, NVIDIA toolkit) that runs the Lambda's cloud-init
+  unchanged on this GPU, its upload, the registrar, the console's Registry listing it, the console's Promote and
+  Activate refusing the test runs (neither SSM nor the alias moves), and the reaper deleting the VM and its `.env`.
+  Smoke runs are always `test`, so the successful promotion of a candidate is covered by the platform suite on Floci
+  (`platform/tests/test_aws_serving.py`).
+- `aws-local verify` runs the checks again; `aws-local destroy`, then `aws-local down`, remove everything.
 
 ## 20. Troubleshooting
 
@@ -959,6 +1030,9 @@ CI (`.github/workflows/ci.yml`) runs the same suites on every push and pull requ
 | A run shows *interrupted* | its events stopped for 15 min without `run_end`; open the run → **Re-run stages** |
 | Port already in use | set the matching `ARGUS_*_PORT` in `.env`, then `.\argus.ps1 up` |
 | A run fails at `features` or `redact` | the answer key or the leak audit failed: the stage's report (`features/answer_key_failed.json`, `redact/report.json`) says which rows |
+| AWS console: Promote / Activate answers 409 "cannot go live" | only a `candidate` goes live on AWS; the reason names the run's status (`test`, `rejected`, `unverified`). Train with `prod_a100` and check its verdict |
+| AWS: a handed-over run never appears in MLflow | the registrar rejected it (a file failed its sha256; the alert e-mail says which) or never ran: console → Registry → *Register again* (`ops.py register <run>`), or upload it again (`hs.py handover <run>`) |
+| The `production` alias was set in the MLflow UI and nothing changed | the GPU host acts within 5 minutes and tags the version `promotion`: "refused: status …" means it is not a candidate; no tag yet means the run's bundle is not synced from S3 yet |
 | Hyperstack / AWS problems | [deploy/README.md, section 10](deploy/README.md#10-troubleshooting) |
 
 ## 21. Results
@@ -988,7 +1062,7 @@ There is one production code path. The only other profile is the **test** profil
 | Run status | `candidate` / `rejected` / `unverified` | always `test` |
 | Serving profile (`SCORING_CONFIG`) | `configs/prod_a100.yaml`: 250 ms deadline, only candidates go live | `configs/smoke.yaml`: longer deadlines, test runs may be activated |
 | `/v1/health` `setup` | `production` | `test` |
-| Behind live traffic | yes | never: `ops.py` refuses a test setup, AWS serves with the production profile, the UI shows a test-setup banner |
+| Behind live traffic | yes | never: AWS serves with the production profile; `ops.py serve`, the AWS console (Promote, Activate) and the GPU host (MLflow alias) refuse a test run; locally the UI shows a test-setup banner |
 | Approval | two people for changes that affect live traffic | not needed |
 
 ## 23. Deviations from the client documents
@@ -997,21 +1071,46 @@ There is one production code path. The only other profile is the **test** profil
 |---|---|---|
 | LLD 3.1 Redis keys `cs` / `cd` / `cc` / `vel:1h` / `vel:24h` | one sorted set per customer, `h90:{customer}`, holds the 90-day attempts; every history feature is derived from it by `state.snapshot()` (`argus_features/keys.py`) | the same rule as the training replay, so serving and training cannot disagree (LLD 6.4); fewer keys to keep consistent |
 | LLD 3.1 lists as Redis sets | blocked devices and allowlisted customers stay in the rules file with its change log | one place for every rule change, two-person approval and hot reload; a single serving host needs no shared store for them |
-| Redis cluster | a single Redis node on the GPU host (keys hash-tagged by customer for a later cluster) | one serving host; a cluster adds nothing at this size |
+| Redis cluster (ElastiCache for Redis 7, cluster mode, 3 shards r7g.xlarge with a replica each, Multi-AZ) | a single Redis node on the GPU host (keys hash-tagged by customer for a later cluster) | one serving host; a cluster adds nothing at this size |
 | Feature store seeded with history | Redis starts empty; history builds from live traffic and payment outcomes; a customer without history is flagged `cold_start` | the dataset's payments are mostly older than the 90-day window, so seeding them would be invisible to every read |
 | CRD 10.2 request (no channel field); training data has `payment_channel` | the API accepts an optional `payment_channel` (cleaned exactly as training cleaned it); without it the prompt says `channel=unk` | the prompt carries the channel (LLD 5.3) and training saw it: a caller that sends it closes that train/serve gap, one that follows the CRD contract still works. The holdout stream and the UI samples send it; synthetic stream traffic does not |
 | EKS node group for serving | one g6.xlarge GPU host with Docker Compose (scoring, vLLM scorer, vLLM explainer, Redis) | test-sized deployment, destroyed after use; EKS is the scale-out path |
-| Auto-scaling for festive peaks (Capacity Plan) | Kinesis scales (shard count or ON_DEMAND, a throttling alarm, the stream follows reshards); the GPU serving host is **one host, not auto-scaled** | several scoring hosts need the rules, lists and active run in a shared store first (today a file with hot reload and an SSM parameter per host, section 23 above); until then an overloaded API answers 503 and the CRD fail-open rule decides. The path: EKS + a shared rules store + Redis cluster (24.2) |
+| Auto-scaling for festive peaks (CRD NFR-02, a MUST: 1,000 TPS normal, 2,800 TPS peak "with autoscaling"; Capacity Plan 5.1 scale-out and scale-in rules per tier; Karpenter burst GPU nodes) | Kinesis scales (shard count or ON_DEMAND, a throttling alarm, the stream follows reshards); the GPU serving host is **one host, not auto-scaled** | several scoring hosts need the rules, lists and active run in a shared store first (today a file with hot reload and an SSM parameter per host, section 23 above); until then an overloaded API answers 503 and the CRD fail-open rule decides. The path: EKS + a shared rules store + Redis cluster (24.2) |
 | mTLS + service JWT (NFR-07) | bearer tokens (16+ characters, generated, in Secrets Manager on AWS), the API reachable only from the stream and the console security groups | sufficient inside one VPC for this build |
 | Aurora for the rules config | a JSON file with hot reload on the GPU host | single serving host |
-| MLflow / registry approval flow | MLflow on ECS + RDS; the run-status rule (`candidate` only) and the bundle check enforce approval | the same guarantee with less infrastructure |
+| MLflow / registry approval flow | MLflow on ECS + RDS. Approval = MLflow's `production` alias: set by the console's *Promote* (two-person approval, `candidate` only, then the GPU host switches) or by a reviewer in the MLflow UI (the GPU host's `refresh.sh` acts on it every 5 minutes, `candidate` only, once per alias move, and tags the version with the outcome). Every hand-over is registered by the registrar Lambda (tags `run`, `status`); a rejected one is registered again from the console. The run-status rule and the bundle check enforce it everywhere. An alias set in the MLflow UI is one reviewer's act (no second approver), recorded on the version; the console's Promote is the two-person route | MLflow aliases replace the deprecated stages; no separate approval service |
 | Drift monitoring service | `argus_api.drift` run daily by a systemd timer on the GPU host, publishing to CloudWatch | the scoring host has the audit log and the reference; no extra service |
 | NFR-11 immutable 5-year audit | S3 Object Lock in **GOVERNANCE** mode for 1 day by default; `audit_lock_mode = "COMPLIANCE"`, `audit_lock_days = 1827` for real production | the test stack must be destroyable; COMPLIANCE cannot be deleted by anyone before retention ends |
 | FR-ML-13 memorisation threshold | `memorisation.max_leak_rate: 0.0`: any leaking probe makes the run NO-GO | the strictest reading of "no memorised training text" |
 | LLD 5.4 step 6 CPT full fine-tune | LoRA (`cpt.method: lora`) | fits one A100 within the GPU-hour budget |
 | Architecture shortlist: Qwen 2.5, Llama 3.2 / 3.1, Gemma 2; Capacity Plan pilot sizes ~1.5B, ~3B, ~8B | pilot candidates Qwen2.5-7B-Instruct, Mistral-7B-Instruct-v0.3, Qwen2.5-1.5B-Instruct (`pilot.candidates`) | the CRD rule holds (at least 3 open-weight models, 1B–8B, commercial licence; Mistral is one of its named families). All three are Apache-2.0 and ungated, while Llama 3.2 and Gemma 2 need manual approval on Hugging Face. Qwen2.5-3B was not taken: its licence does not allow commercial use. Two 7B candidates add about 30–45 min of pilot time on the A100 |
-| Training on AWS | training on Hyperstack (A100, on demand); only the bundle crosses to AWS, with an upload-only key | A100 availability and cost; no transaction data is served from Hyperstack, and the VM is deleted after each run |
+| Training on AWS: FR-ML-09 and CRD 16.2 (no data, prompts or weights leave the AWS account); SageMaker training jobs and Pipelines, FSx for Lustre, Spark on EMR Serverless / SageMaker Processing, Great Expectations, Studio notebooks | training on Hyperstack (A100, on demand), started from this machine (`hs.py`) or from the AWS console (retrain Lambda); the VM gets the code and the dataset (from the repository, or from S3 through presigned URLs) and its settings, and only the bundle crosses back to AWS, with an upload-only key | A100 availability and cost; no transaction data is served from Hyperstack, and the VM is deleted after each run |
+| NFR-SEC: secrets only in Secrets Manager | the dataset Lambda receives the database password as an environment variable encrypted with the stack's KMS key; its connection to RDS is encrypted (TLS) without verifying the certificate, as MLflow's | the Lambda runs in the private subnets, which have no route to Secrets Manager; an interface endpoint (~USD 7/month) would allow it. The password never leaves AWS and is not in the code, images or logs |
+| A managed loader for the dataset (Glue, DMS) | one Lambda running `argus_sample_data/ingest.py` (pure-Python driver pg8000) against the existing RDS instance | 471,803 rows load in about a minute; no extra service or cost, and the same script runs by hand against any PostgreSQL |
 | Payment outcomes from the Payment API | the stream simulates them (BLOCK is never attempted; most card-testing attempts fail) | there is no Payment API in this build |
+| Data residency and resilience (S3) | no cross-region replication of any bucket; versioning, Object Lock (audit) and access logs instead | the CRD keeps every record in ap-south-1; a replica in another region would move transaction data out of it |
+| Production protections always on | deletion protection, backups beyond 1 day, final snapshots, Multi-AZ database and restorable secrets are switched by `protect_data` / `db_multi_az` (off in `prod.tfvars` while the stack is tried out) | a trial stack must be destroyable in one command at no extra cost; the bank's production sets both to `true` |
+| Database password through IAM authentication | MLflow and the dataset Lambda use the generated password (Secrets Manager / encrypted Lambda environment) | IAM tokens expire every 15 minutes, which MLflow's connection pool does not renew |
+| NFR-03: 99.95% availability, multi-AZ, no single point of failure; every tier in 3 AZs (Capacity Plan) | the VPC spans 2 AZs; one GPU host in one AZ; one task each for the stream, console and MLflow; the database is single-AZ unless `db_multi_az = true` | test-sized and destroyed after use. A lost host or AZ stops scoring: callers get no answer and the CRD fail-open rule decides. The path is the scale-out in 24.2 |
+| CRD performance gate / Gate 4: a 2-hour load test at 2,800 TPS meeting NFR-01 to NFR-03 with one AZ failed | not run; the load-test client is built (24.1) | one GPU host cannot reach 2,800 TPS; the gate needs the scaled-out production shape (Capacity Plan: 12 L4, 10 CPU nodes, 3 Redis shards for the test) |
+| Explainer GPUs in their own pool (AZ a), scaled on explanation lag | the vLLM explainer shares the one g6.xlarge with the vLLM scorer | one host; the explainer is off the scoring path and falls back to a template when late |
+| Aurora PostgreSQL 16: configuration, registry backend and 30 days of decisions (LLD 3.2) | RDS PostgreSQL 17 for MLflow and `argus_data`; the configuration is the rules file; decisions are kept in S3 only (Firehose `decisions/`, `scoring-audit/`), not in a 30-day table | one small instance is enough for this build; S3 already holds every decision |
+| Private subnets only, no NAT or internet gateway; internal ALB with mTLS; interface endpoints for ECR, KMS, STS, Secrets Manager, Kinesis, CloudWatch | `nat_mode = none`: the tasks and the GPU host sit in public subnets with a public IP, and their security groups accept nothing from the internet. The console's ALB faces the internet behind WAF. Endpoints: S3 (gateway) and SNS only | interface endpoints and a NAT cost money per hour per AZ; `nat_mode = instance` or `gateway` moves everything to private subnets (deploy/README.md) |
+| Observability: OpenTelemetry, Amazon Managed Prometheus and Grafana, X-Ray traces, Athena reports | CloudWatch metrics, alarms and one dashboard; a weekly report Lambda; no tracing | the same signals with fewer services at this size |
+| EKS with Argo CD and Argo Rollouts | GitHub Actions (plan, approval, apply) and ECS rolling deploys; a model rollback switches the served run (MLOPS-07) | no Kubernetes in this build |
+| CRD 7: VKPayments' data (1.2 crore labelled transactions over 14 months, ~135 M tokens of case notes, chargebacks, playbooks and circulars, 8,000 reviewer-written gold explanations, 5,000 reviewer preference pairs) | the synthetic teaching dataset in `argus_sample_data` (100,000 main transactions plus warmup; templated notes; synthetic gold and DPO candidates with no reviewer approval; see its DATA_CARD) | the client data is not available to this build; the pipeline reads the real data unchanged once it is supplied. No metric from it is evidence about real fraud |
+| CRD 13 gates 2, 3 and 5 and the business pilot: 500 explanations blind-rated by three reviewers; red-team and robustness suite (2,000 cases, ±1% amount); 4-week shadow pilot; OBJ-07 to OBJ-09 over 3 months | gate 1 runs on every training run (stage `acceptance`); input sanitisation and the memorisation test are built; the rating, the red-team and robustness suites, the shadow pilot and the business pilot are not run | they need VKPayments reviewers, live traffic and time (24.1) |
+| MLOPS-06: a new version shadows for at least 7 days and must beat the live model before promotion | a shadow run scores beside the live one; promotion needs a `candidate` run (GO on the holdout), but the 7 days and the beat-the-live-model comparison are not enforced | needs live traffic with matured labels |
+| MLOPS-08: reviewer verdicts and corrected explanations captured as new SFT and DPO data | not built | next step 3 in 24.2 |
+| MLOPS-09: 1% of explanations sampled weekly for automated hallucination checks | every explanation is checked when it is made (schema, grounding guard, reason-code consistency; a template replaces it on failure); no weekly sample job | the per-request check already covers 100% of explanations |
+| MLOPS-10 and decision D-03: XGBoost kept warm as a fallback; load shedding to XGBoost (`decision_source = BASELINE`) when the scorer queue waits over 40 ms | XGBoost serves only a HYBRID run (week-8 "no"); an LLM run has no XGBoost fallback; overload answers 503 and the caller fails open | D-03 is a change request the product owner has not approved; without it the contract has no `BASELINE` source |
+| Explanation worker reading an `argus.explain.async` stream (LLD 2.2); scorer and explainer reached over gRPC; TensorRT-LLM / Triton for the scorer (ADR-06) | ALLOW explanations are produced by a background task in the API process and written to the audit log; the scorer and the explainer are vLLM over HTTP | one host; the HLD allows vLLM for the scorer, and a stream adds nothing within one process |
+| Kinesis → Firehose → S3 as Parquet, with Athena tables for audits and the weekly report (LLD 3.3) | Firehose writes gzip JSON lines; the API's own audit log ships as gzip JSON lines (`scoring-audit/`); no Athena tables; the weekly report is a Lambda | fewer moving parts; Athena can read the JSON as it is |
+| Hard rules as a JSON DSL in Aurora with `/admin/v1/rules` (LLD 3.2, 4.4) | hard rules are the block and allow lists plus thresholds per MCC in the rules file, edited through `/admin/v1/thresholds` and `/admin/v1/lists` with two-person approval and a change log | FR-RE-01..05 are met; a rule language was not needed for them |
+| Four environments (dev, training, test, prod) in separate AWS accounts under an Organization with SCPs (region lock, no public endpoints, no console writes in prod) | two environments: `local` (Floci) and `prod` in one account; no Organization or SCPs; training on Hyperstack | one trial account; the same modules take more `environments/*.tfvars` |
+| Security services: IAM Identity Center SSO for every human, EKS Pod Identity, CloudTrail data events on every weight download (NFR-08), GuardDuty, Macie, Kyverno, cosign-signed images, a KMS key per data class, secrets rotated every 30 days | the console uses Cognito with MFA behind the ALB; task and instance roles; one customer-managed KMS key (rotation on) for the stack; no CloudTrail trail, GuardDuty, Macie, image signing or secret rotation | test-sized account; each is an addition to the existing modules, not a redesign |
+| Five repositories (argus-features, argus-api, argus-training, argus-infra, argus-ops) | one repository, one folder per part | one team, one change can cover several parts; the parts still build and test separately |
+| Architecture: "Promote by evidence. Nothing reaches prod without registry approval, 7 days of shadow and product-owner sign-off" | two switches move the live model, both candidate-only: the console's *Promote* / *Activate* (two people: a requester and a second user who approves, both signed in) and the `production` alias set in the MLflow UI (one person with MLflow access; the GPU host promotes it within 5 minutes and tags the version). `ops.py serve` (the command line) needs neither and does not move the alias | the MLflow UI is the registry approval the documents name, and the console is the product-owner sign-off; an MLflow-only path is kept so a reviewer can work in the registry alone. Every path refuses anything but a measured `candidate` (GO on the holdout), so a single person can never put an unmeasured or test run live. To require two people for every promotion, make the console *Promote* the only switch (stop `promote()` in `refresh.sh` acting on alias moves) |
 
 ## 24. Plan
 
@@ -1029,7 +1128,8 @@ There is one production code path. The only other profile is the **test** profil
 ### 24.2 Next steps
 
 1. Run `prod_a100` on Hyperstack and review its verdict.
-2. `ops.py up`, activate the candidate, run the stream, watch the alarms and the drift report, then `down --all`.
+2. `ops.py up`, hand the run over (`hs.py handover <run>`), promote the candidate in the console (Registry →
+   Promote, a second approver), run the stream, watch the alarms and the drift report, then `down --all`.
 3. Wire reviewer verdicts back into SFT and DPO data (MLOPS-08).
 4. Scale-out: EKS with several GPU scoring hosts (after a shared rules store), mTLS, a Redis cluster (16b).
 
@@ -1038,7 +1138,7 @@ There is one production code path. The only other profile is the **test** profil
 | Risk | Mitigation |
 |---|---|
 | LLM does not beat XGBoost | week-8 gate on every run; HYBRID branch ready (XGBoost scores, LLM explains) |
-| A non-candidate model serves payments | one run-status rule; the API, `ops.py`, the platform and the GPU host all refuse anything but a `candidate` in production; the bundle and feature version are checked on load |
+| A non-candidate model serves payments | one run-status rule; the API, `ops.py`, the platform (the AWS console checks the run's synced report itself, before it asks the API) and the GPU host (an MLflow `production` alias on anything else is refused and tagged) all refuse anything but a `candidate` in production; the bundle and feature version are checked on load |
 | Training–serving skew | one feature library for both, the answer-key check in training, a parity test in scoring, the feature version checked on activation |
 | Latency at peak | FP8 scorer on vLLM with micro-batching; explainer off the critical path; 15 ms Redis budget with a degraded path; fail-open on 503 |
 | Redis slow or down | features from the request alone (`FEATURES_DEGRADED`), counted on `/v1/health` and the top bar |
@@ -1064,13 +1164,16 @@ argus_solution/
 |-- docker-compose.yml        every local service; profiles: default | serve | stream | job
 |-- .env.example              template of .env (secrets; .env itself is git-ignored and never committed)
 |
+|-- argus_sample_data/        the dataset: data/ (tables, training files, manifest.json, data card), ingest.py
+|                             (check, S3 upload, verify), ARGUS_data_explorer.xlsx
+|
 |-- training/                 the model training ladder (17 stages)                  -> image argus-training
 |   |-- argus_ft/             pipeline.py (the ladder), schedule.py (stages per GPU, resume), stages/, data +
-|   |                         Supabase sync, bundle, run_status, events
+|   |                         dataset.py (argus_sample_data -> data/), bundle, run_status, events
 |   |-- argus_features/       the feature library: the same code computes features in training and in serving
 |   |-- configs/              base.yaml, prod_a100.yaml (production), smoke.yaml (the test profile)
 |   |-- tests/
-|   |-- data/                 the dataset, downloaded by `sync`                       (git-ignored)
+|   |-- data/                 the dataset prepared by `sync` from argus_sample_data  (git-ignored)
 |   `-- outputs/              one folder per run: training/outputs/<run>/ (models, report.json, bundle.json)
 |       |-- _logs/            train.log and the UI's job logs                         (git-ignored)
 |       `-- _deploy/          hs.py state: the Hyperstack VM of this machine, its SSH host key (git-ignored)
@@ -1088,22 +1191,31 @@ argus_solution/
 |   |-- agent.py              the operations agent: runs the UI's Operations / Settings actions on this machine
 |   |-- ops_actions.json      every UI action and the exact command it runs (Windows and Linux)
 |   |-- ops_catalog.py        validates and renders those actions (shared by the agent and the platform)
-|   |-- ops.py                AWS: check, up, deploy, images, secrets, serve, retrain, users, status, down, audit
+|   |-- ops.py                AWS: check, up, bootstrap, plan, apply, deploy, images, code, dataset, secrets,
+|   |                         handover-env, serve, register, retrain, user, status, down, audit
+|   |-- dataset_bundle.py     builds the dataset Lambda's files before Terraform zips them
 |   |-- common.sh             shared by the shell scripts: profiles, ports, .env helpers
 |   |-- compose/              Linux Docker host: serve.sh, apply.sh, check.sh (wrapper of check.py)
-|   |-- hyperstack/           training VMs: hs.py (API + SSH, from any OS), hyperstack_api.py, and the scripts
-|   |                         that run ON the VM: setup_vm.sh, train.sh, upload.sh, upload_partial.sh,
-|   |                         report_failure.sh, check.sh
-|   |-- terraform/            the AWS stack (*.tf), lambda/ (registrar, retrain + reaper, weekly report),
-|   |                         templates/ (the GPU host's compose file and scripts), bootstrap/ (state bucket, CI role)
-|   |-- local/                AWS without an account: rehearse.py (the real Terraform on Floci), test_floci.py
-|   |                         (the tests' throwaway emulator), dockerclean.py, floci_override.tf
+|   |-- hyperstack/           training VMs: hs.py (API + SSH, from any OS), hyperstack_api.py, bundle.py; Linux
+|   |                         wrappers pipeline.sh, vm.sh, bundle.sh; the scripts that run ON the VM: setup_vm.sh,
+|   |                         train.sh, live_upload.sh, upload.sh, upload_partial.sh, report_failure.sh, check.sh,
+|   |                         handover_cli.sh (the AWS CLI with the upload-only key)
+|   |-- terraform/            the AWS stack: main.tf composes modules/ (network, storage, config, database,
+|   |                         streaming, notifications, edge, registry, gpu_host, functions, services,
+|   |                         monitoring), environments/ (prod.tfvars, local.tfvars), bootstrap/ (state bucket,
+|   |                         CI role); its README explains state, plan -> review -> apply and Checkov
+|   |-- local/                AWS without an account: rehearse.py (the real Terraform on Floci; inside.py is its
+|   |                         view from inside AWS), hyperstack_standin.py and vm/Dockerfile (Hyperstack's API and
+|   |                         a training VM, stood in for `aws-local training` only), test_floci.py (the tests'
+|   |                         throwaway emulator), dockerclean.py, floci_override.tf
 |   |-- images/mlflow/        the MLflow image used on AWS
-|   `-- tests/                the deploy suite (scripts, agent, ops, Lambdas, Terraform rehearsal, check)
+|   `-- tests/                the deploy suite (scripts, agent, ops, Lambdas, the GPU host's promote(), Terraform
+|                             rehearsal, check)
 |
 |-- docs/                     README.md (where the design write-ups live); architecture/ (the deck's icons and
 |                             its build script); explorer/ (the Code Explorer: index.html, spec.json, build.py)
-`-- .github/workflows/        ci.yml (every suite on every push), deploy.yml (main -> AWS via OIDC), destroy.yml
+`-- .github/workflows/        ci.yml (every suite + Checkov on every push), deploy.yml (main -> plan ->
+                              reviewer approval -> apply, via OIDC), destroy.yml
 ```
 
 Outside this repository, in the parent folder `01_argus/` (the separate `argus` repository):
@@ -1120,6 +1232,7 @@ day_wise/                     write-ups; day_wise/part_03/diagrams is mounted fo
 | `.\argus.ps1 build / up / serve / stream / test / check` | `docker-compose.yml`, the five parts, `deploy/check.py` | this machine |
 | `.\argus.ps1 train smoke` | `training/` | this machine's GPU |
 | `python deploy/hyperstack/hs.py pipeline ...` | `deploy/hyperstack/` (+ `training/` copied to the VM) | Hyperstack (driven from here) |
-| `.\argus.ps1 aws-local up` | `deploy/local/`, `deploy/terraform/` | Floci on this machine |
+| `.\argus.ps1 aws-local up` / `training` | `deploy/local/`, `deploy/terraform/` (`training` also `deploy/hyperstack/` and `training/` in the VM stand-in) | Floci on this machine (`training`: this GPU) |
+| `python deploy/hyperstack/hs.py handover <run>` | `training/outputs/<run>/`, `deploy/hyperstack/` | this machine -> S3 (the registrar Lambda takes over) |
 | `python deploy/ops.py up / deploy / ...` | `deploy/ops.py`, `deploy/terraform/` | AWS ap-south-1 |
 | the UI's Operations page | `deploy/agent.py` -> `deploy/ops_actions.json` -> the same commands | this machine |

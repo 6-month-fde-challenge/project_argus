@@ -36,7 +36,7 @@ def check(monkeypatch, tmp_path):
     monkeypatch.setattr(mod, "run", fake_run)
     monkeypatch.setattr(mod, "get", lambda url, timeout=3: None)          # no service answers
     monkeypatch.setattr(mod, "ROOT", tmp_path)
-    for k in ("SUPABASE_URL", "SUPABASE_KEY", "ARGUS_PROFILE", "HF_TOKEN", "SCORING_CONFIG"):
+    for k in ("ARGUS_PROFILE", "HF_TOKEN", "SCORING_CONFIG"):
         monkeypatch.delenv(k, raising=False)
     mod.calls = calls
     return mod
@@ -79,20 +79,21 @@ def test_full_leaves_a_test_emulator_it_did_not_start_alone(check, monkeypatch, 
 
 
 def test_env_keys_are_reported_by_presence_never_by_value(check, tmp_path, capsys):
-    (tmp_path / ".env").write_text("SUPABASE_URL=https://x.supabase.co\nSUPABASE_KEY=very-secret-value\n"
+    (tmp_path / ".env").write_text("HF_TOKEN=hf-very-secret-value\n"
                                    "ARGUS_SCORING_TOKEN=tok-aaaaaaaaaaaaaaaa\nREDIS_PASSWORD=\n", encoding="utf-8")
     rep = check.Report()
     check.env_section(rep, check.read_env(tmp_path / ".env"))
     out = capsys.readouterr().out
-    assert "very-secret-value" not in out and "tok-aaaa" not in out and "x.supabase.co" not in out
-    assert "SUPABASE_KEY set" in out and "REDIS_PASSWORD missing" in out and "ARGUS_SCORING_ADMIN_TOKEN missing" in out
+    assert "very-secret-value" not in out and "tok-aaaa" not in out
+    assert "ARGUS_SCORING_TOKEN set" in out and "HF_TOKEN set" in out
+    assert "REDIS_PASSWORD missing" in out and "ARGUS_SCORING_ADMIN_TOKEN missing" in out
     assert rep.fails == 2
 
 
 def test_the_template_placeholder_is_not_a_key(check, tmp_path):
     rep = check.Report()
-    check.env_section(rep, {"SUPABASE_URL": "https://<project-ref>.supabase.co", "SUPABASE_KEY": "<supabase-key>"})
-    assert rep.fails == 1 + 2 + 3                  # no .env file, the two placeholders, the three generated keys
+    check.env_section(rep, {"ARGUS_SCORING_TOKEN": "<token>"})
+    assert rep.fails == 1 + 3                      # no .env file, the placeholder and the two other generated keys
 
 
 def test_data_runs_and_a_failed_stage_are_reported(check, tmp_path, capsys):
@@ -108,7 +109,8 @@ def test_data_runs_and_a_failed_stage_are_reported(check, tmp_path, capsys):
     check.runs_section(rep)
     out = capsys.readouterr().out
     assert "sft/holdout missing" in out and "argus_x: 2 stages, FAILED at cpt" in out
-    assert rep.fails == 1 + 4                      # holdout + the four table snapshots
+    assert "dataset argus_sample_data/data missing" in out
+    assert rep.fails == 1 + 1 + 4                  # the dataset, sft/holdout and the four table snapshots
 
 
 def test_a_training_vm_left_by_this_machine_is_reported_and_a_day_old_one_fails(check, tmp_path, capsys):

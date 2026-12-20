@@ -17,9 +17,8 @@ $DOCKER info >/dev/null 2>&1 && ok "docker: $($DOCKER --version | cut -d, -f1)" 
 command -v tmux >/dev/null && ok "tmux installed" || fail "tmux missing (setup_vm.sh)"
 
 echo "[.env]"
-for k in SUPABASE_URL SUPABASE_KEY; do
-  [ -n "$(env_get "$k")" ] && ok "$k set" || fail "$k missing (fill .env)"
-done
+[ -f argus_sample_data/data/manifest.json ] && ok "dataset argus_sample_data/data present" \
+  || fail "dataset argus_sample_data/data missing (push the code again: hs.py push)"
 info "profile: ${PROFILE:-$(env_get ARGUS_PROFILE)}  HF_TOKEN $([ -n "$(env_get HF_TOKEN)" ] && echo set || echo unset)"
 [ -n "$(env_get ARGUS_HANDOVER_KEY_ID)" ] && ok "S3 hand-over set (s3://$(env_get ARGUS_MODEL_BUCKET)/handover/)" \
   || info "no S3 hand-over settings: runs stay on this VM until downloaded"

@@ -12,8 +12,24 @@ variable "project" {
 }
 
 variable "environment" {
-  type    = string
-  default = "prod"
+  description = "prod (AWS, environments/prod.tfvars) or local (the Floci rehearsal, environments/local.tfvars): part of every name and of the state key"
+  type        = string
+  default     = "prod"
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{1,15}$", var.environment))
+    error_message = "environment: lower-case letters, digits and '-', 2-16 characters (it is part of every resource name)."
+  }
+}
+
+variable "protect_data" {
+  description = <<-EOT
+    false (default): `ops.py down` removes everything, data included (the cheapest way to try the stack).
+    true (a bank's production): the database gets deletion protection, 7 days of backups and a final snapshot; the
+    load balancer and the Cognito user pool refuse a destroy; buckets and image registries are kept while they hold
+    data; secrets stay restorable for 7 days and the KMS key 30 days. Turn it off deliberately before a teardown.
+  EOT
+  type        = bool
+  default     = false
 }
 
 variable "vpc_cidr" {
@@ -64,6 +80,22 @@ variable "certificate_arn" {
   description = "Optional ACM certificate for domain_name. '' = a self-signed certificate is generated for the load balancer's name"
   type        = string
   default     = ""
+}
+
+variable "waf_enabled" {
+  description = "A WAF in front of the load balancer: AWS managed rules (common exploits, known bad inputs, IP reputation) and a per-IP rate limit (~USD 8/month)"
+  type        = bool
+  default     = true
+}
+
+variable "waf_rate_limit" {
+  description = "Requests per 5 minutes from one IP address before the WAF blocks it for a while"
+  type        = number
+  default     = 2000
+  validation {
+    condition     = var.waf_rate_limit >= 100
+    error_message = "waf_rate_limit: at least 100 (AWS's minimum for a rate-based rule)."
+  }
 }
 
 variable "enable_login" {
@@ -229,9 +261,15 @@ variable "fargate_spot" {
 
 # ---------------------------------------------------------------- MLflow database
 variable "db_instance_class" {
-  description = "RDS PostgreSQL for MLflow's registry: the smallest class is plenty (a few hundred runs)"
+  description = "RDS PostgreSQL (MLflow's registry and the dataset's 14 tables): the smallest class is plenty"
   type        = string
   default     = "db.t4g.micro"
+}
+
+variable "db_multi_az" {
+  description = "A standby database in the second AZ (automatic failover; twice the database cost)"
+  type        = bool
+  default     = false
 }
 
 # ---------------------------------------------------------------- retraining on Hyperstack (F4)

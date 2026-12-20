@@ -8,7 +8,7 @@
     .\argus.ps1 unserve                stop scoring, vLLM scorer and explainer (frees the GPU for training)
     .\argus.ps1 apply <service>...     recreate services after a settings change (.env), like the UI's Settings page
     .\argus.ps1 agent [start|stop|status]  the operations agent: lets the UI's Operations / Settings pages act on this PC
-    .\argus.ps1 sync                   download the dataset from Supabase into training/data (later: only changes)
+    .\argus.ps1 sync                   prepare the dataset (argus_sample_data -> training/data; later: only changes)
     .\argus.ps1 train <profile> [run]  a pipeline run from the CLI (smoke = the test profile, prod_a100, or yours)
     .\argus.ps1 report <run>...        report.md per run + outputs/comparison.md for the runs given
     .\argus.ps1 scenarios              CRD / LLD scenarios with expected outcomes against the running scoring API
@@ -17,8 +17,8 @@
     .\argus.ps1 prefetch <profile>     download every model a profile uses (checks gated access first)
     .\argus.ps1 hyperstack <command>   train on Hyperstack (API-created VM): pipeline | create | status | push | setup |
                                        check | train | logs | upload | download | handover | ssh | delete
-    .\argus.ps1 aws <command>          AWS: check | up | deploy | serve <run> | retrain | user | status | down | audit ...
-    .\argus.ps1 aws-local [up [--keep] [--no-ui]|verify|destroy|down]  rehearse the AWS stack on Floci, then destroy it; with Floci's web console :4566/_floci/ui (deploy/README.md)
+    .\argus.ps1 aws <command>          AWS: check | up | plan | apply | deploy | serve <run> | retrain | user | status | down | audit ...
+    .\argus.ps1 aws-local [up [--keep] [--no-ui]|training|verify|dataset [--force]|destroy|down]  rehearse the AWS stack on Floci (training: a console-started run, after up --keep), then destroy it; with Floci's web console :4566/_floci/ui (deploy/README.md)
     .\argus.ps1 logs [service]         follow logs (platform, frontend, mlflow, scoring, explainer, stream, or a job id)
     .\argus.ps1 status                 containers, images and the latest platform jobs
     .\argus.ps1 check [--full]         health check: GPU, Docker, .env keys, data, images, runs, services (deploy/check.py)
@@ -193,8 +193,8 @@ switch ($Action) {
   }
   "unserve" { Run "docker compose --profile serve stop scoring explainer vllm-scorer" }   # redis keeps the live features
   "sync" {
-    # the dataset from Supabase into training/data (first time: everything; later: only changes)
-    Run "docker compose run --rm --no-deps trainer python -m argus_ft.supabase_data"
+    # the dataset: argus_sample_data (this repository) -> training/data (no network; later: only changes)
+    Run "docker compose run --rm --no-deps trainer python -m argus_ft.dataset"
   }
   "train" {
     if (-not $Arg1) { throw "usage: .\argus.ps1 train <profile> [run_name]" }
@@ -235,7 +235,7 @@ switch ($Action) {
     Run ("python deploy/hyperstack/hs.py " + ((@($Arg1, $Arg2) + $Rest | Where-Object { $_ }) -join " "))
   }
   "aws" {
-    if (-not $Arg1) { throw "usage: .\argus.ps1 aws check|up|deploy|images|code|dataset|secrets|handover-env|serve|register|retrain|user|status|down|audit (python deploy/ops.py --help)" }
+    if (-not $Arg1) { throw "usage: .\argus.ps1 aws check|up|bootstrap|plan|apply|deploy|images|code|dataset|secrets|handover-env|serve|register|retrain|user|status|down|audit (python deploy/ops.py --help)" }
     Run ("python deploy/ops.py " + ((@($Arg1, $Arg2) + $Rest | Where-Object { $_ }) -join " "))
   }
   "aws-local" {
@@ -268,6 +268,7 @@ switch ($Action) {
       Run "docker run --rm $aws -v `"${PWD}/deploy:/deploy:ro`" -v `"${PWD}/training/argus_ft:/training/argus_ft:ro`" argus-platform:test python -m pytest -q -p no:cacheprovider"
       # plain docker run (compose run would leave its project network behind); the code read-only, no .env
       $code = ("argus_ft", "argus_features", "configs", "tests", "pytest.ini" | ForEach-Object { "-v `"${PWD}/training/${_}:/workspace/${_}:ro`"" }) -join " "
+      $code += " -v `"${PWD}/argus_sample_data:/workspace/argus_sample_data:ro`""   # the dataset (argus_ft.dataset tests)
       Run "docker run --rm -e CUDA_VISIBLE_DEVICES= -e PYTHONDONTWRITEBYTECODE=1 $code argus-training:latest sh -c `"pip install -q pytest==9.2.0 && python -m pytest -q -p no:cacheprovider tests`""
       # the checkout's scoring code over the image's copy, so the tests never run stale code
       Run "docker run --rm $aws -v `"${PWD}/scoring_api/argus_api:/workspace/argus_api:ro`" -v `"${PWD}/scoring_api/tests:/workspace/tests:ro`" -v `"${PWD}/training/argus_ft:/workspace/argus_ft:ro`" -v `"${PWD}/training/argus_features:/workspace/argus_features:ro`" -e CUDA_VISIBLE_DEVICES= -e PYTHONDONTWRITEBYTECODE=1 argus-scoring:latest sh -c `"pip install -q pytest==9.2.0 && python -m pytest -q -p no:cacheprovider tests`""

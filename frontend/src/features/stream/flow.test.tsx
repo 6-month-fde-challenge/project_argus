@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { decidedAt, type FlowEvent, layout, pointAt, route, schedule, shardRates, shortSeq, shortShard } from "./flow";
+import { alertPath, bypassPath, decidedAt, draining, type FlowEvent, layout, MIN_GAP_MS, pointAt, route, schedule, shardRates, shortSeq, shortShard, SNS } from "./flow";
 import { PipelineFlow } from "./PipelineFlow";
 
 const S = (shard: string, records = 0, open = true) => ({ shard, open, records, lag_ms: 0, sequence: "4960000000000000123456" });
@@ -20,7 +20,7 @@ describe("pipeline flow geometry", () => {
   it("fits the drawing to what it shows: no empty band with one shard, room for every lane with many", () => {
     const one = layout([S("shardId-000000000000")]);
     expect(one.bins.ALLOW[1] - 20).toBeLessThanOrEqual(15);    // the top bin starts near the top edge
-    expect(one.height - one.bypassY).toBeLessThanOrEqual(40);  // and the bypass label sits near the bottom
+    expect(one.height - (one.sns[1] + SNS.h / 2)).toBeLessThanOrEqual(15);   // and the SNS box sits near the bottom
     const many = layout(Array.from({ length: 12 }, (_, i) => S(`shardId-${String(i).padStart(12, "0")}`)));
     const ys = Object.values(many.lanes);
     expect(Math.min(...ys) - 46).toBeGreaterThanOrEqual(0);    // the lanes box and its title stay inside
@@ -44,6 +44,21 @@ describe("pipeline flow geometry", () => {
     expect(open).not.toContainEqual(l.rules);
     const unknown = route(ev(4, { source_shard: null }), l);
     expect(unknown[1][1]).toBe(l.lanes[l.laneOrder[0]]);
+  });
+
+  it("draws every connector at right angles, so no line cuts across a box or another line", () => {
+    const l = layout([S("shardId-000000000000"), S("shardId-000000000001")]);
+    const straight = (pts: [number, number][]) => pts.slice(1).every((p, i) => p[0] === pts[i][0] || p[1] === pts[i][1]);
+    const from = (r: [number, number][]) => r.slice(r.findIndex((p) => p === l.scorer) + 1);   // after the scorer
+    for (const d of ["ALLOW", "REVIEW", "BLOCK"] as const) {
+      for (const source of ["MODEL", "HARD_RULE", "FAIL_OPEN"]) {
+        expect(straight(from(route(ev(1, { decision: d, decision_source: source }), l)))).toBe(true);
+      }
+    }
+    expect(straight(bypassPath(l))).toBe(true);
+    expect(straight(alertPath(l))).toBe(true);
+    expect(bypassPath(l).at(-1)).toEqual(l.junction);         // the fail-open rule joins the API's answer at one point
+    expect(Math.max(...bypassPath(l).map(([, y]) => y))).toBeLessThan(l.sns[1] - SNS.h / 2);  // and stays above SNS
   });
 
   it("moves at an even speed and knows where the decision is made", () => {
@@ -71,6 +86,13 @@ describe("pipeline flow geometry", () => {
   it("spreads a batch over the poll interval and keeps at most the newest", () => {
     expect(schedule([1, 2, 3, 4], 100, 1000, 3)).toEqual([{ id: 2, start: 100 }, { id: 3, start: 360 }, { id: 4, start: 620 }]);
     expect(schedule([], 0, 1000, 3)).toEqual([]);
+    // a batch of 32 in one poll: still separate dots, never a solid chain
+    const many = schedule(Array.from({ length: 32 }, (_, i) => i), 0, 1000, 8);
+    expect(many).toHaveLength(8);
+    expect(many[1].start - many[0].start).toBeGreaterThanOrEqual(MIN_GAP_MS);
+    expect(draining(false, 13326)).toBe(true);                 // stopped, backlog still being scored
+    expect(draining(true, 13326)).toBe(false);
+    expect(draining(false, 200)).toBe(false);
     expect(shortShard("shardId-000000000003")).toBe("shard 3");
     expect(shortShard("shardId-000000000000")).toBe("shard 0");
     expect(shortSeq("4960000000000000123456")).toBe("…123456");
@@ -117,6 +139,18 @@ describe("PipelineFlow", () => {
     expect(container.querySelectorAll("[data-token]")).toHaveLength(0);
     expect(screen.getByText(/motion reduced/)).toBeInTheDocument();
     window.matchMedia = mm;
+  });
+
+  it("flows while traffic runs, says why dots still move after a stop, and how to start when idle", () => {
+    const { container, rerender } = render(<PipelineFlow {...base} events={[]} />);
+    expect(container.querySelectorAll("[data-flowing]").length).toBeGreaterThan(0);
+    const off = { ...base.producer, running: false };
+    rerender(<PipelineFlow {...base} producer={off} lagMs={13326} events={[]} />);
+    expect(container.querySelectorAll("[data-flowing]")).toHaveLength(0);
+    expect(screen.getByTestId("flow-draining")).toHaveTextContent("13,326 ms behind");
+    rerender(<PipelineFlow {...base} producer={off} lagMs={0} events={[]} />);
+    expect(screen.getByTestId("flow-idle")).toBeInTheDocument();
+    expect(screen.queryByTestId("flow-draining")).toBeNull();
   });
 
   it("lights the fail-open path while the breaker is open", () => {

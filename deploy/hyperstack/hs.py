@@ -31,9 +31,9 @@ Settings (environment, else .env next to docker-compose.yml):
   HYPERSTACK_ENVIRONMENT      argus           HYPERSTACK_KEYPAIR argus-operator
   HYPERSTACK_SSH_KEY          ~/.ssh/id_ed25519 (its .pub is registered as the key pair)
   HYPERSTACK_MAX_HOURS        overrun guard of `pipeline` (prod 30, smoke 3)
-  SUPABASE_URL, SUPABASE_KEY, HF_TOKEN      copied to the VM's .env (nothing else of your .env is)
+  HF_TOKEN                    copied to the VM's .env (optional; nothing else of your .env is)
   ARGUS_MODEL_BUCKET, ARGUS_HANDOVER_KEY_ID, ARGUS_HANDOVER_KEY_SECRET   the AWS hand-over (`python deploy/ops.py
-                              handover-env` prints them); unset: the run is only downloaded to this machine
+                              handover-env --write` puts them in .env); unset: the run is only downloaded to this machine
 """
 from __future__ import annotations
 
@@ -60,10 +60,10 @@ STATE = ROOT / "training" / "outputs" / "_deploy" / "hyperstack_vm.json"
 REMOTE_DIR = "argus_solution"
 RUN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,62}$")
 # what the VM gets from this machine's .env: training only (never the scoring tokens or AWS credentials)
-VM_ENV_KEYS = ("SUPABASE_URL", "SUPABASE_KEY", "HF_TOKEN", "ARGUS_MODEL_BUCKET", "ARGUS_HANDOVER_KEY_ID",
-               "ARGUS_HANDOVER_KEY_SECRET", "AWS_REGION", "PIP_INDEX_URL")
-# the code the VM needs to train: the compose file, the training package, the shared deploy scripts
-PUSH = ("docker-compose.yml", "training", "deploy/common.sh", "deploy/hyperstack")
+VM_ENV_KEYS = ("HF_TOKEN", "ARGUS_MODEL_BUCKET", "ARGUS_HANDOVER_KEY_ID", "ARGUS_HANDOVER_KEY_SECRET", "AWS_REGION",
+               "PIP_INDEX_URL")
+# what the VM needs to train: the compose file, the training package, the shared deploy scripts and the dataset
+PUSH = ("docker-compose.yml", "training", "deploy/common.sh", "deploy/hyperstack", "argus_sample_data/data")
 MAX_HOURS = {"prod": 30, "smoke": 3}    # any other profile: 30
 PROFILES = ("prod", "smoke")             # prod = configs/prod_a100.yaml, smoke = the test profile, or any other
 PROFILE_CONFIG = {"prod": "prod_a100", "smoke": "smoke"}   # profile of training/configs (deploy/common.sh)
@@ -247,7 +247,7 @@ def create(profile: str = "prod", run: str = "", flavor: str = "", keep: bool = 
     # argus-laptop-*: driven from this machine, which deletes it. The AWS reaper (when AWS is up) deletes one only if
     # this machine stopped looking after it: its run reached S3 (or failed) more than a grace period ago, so a laptop
     # that shut down mid-run cannot leave it billing. A run saved nowhere is never deleted (past the time limit the
-    # reaper e-mails instead), nor a VM kept with --keep-vm (terraform/lambda/retrain.py)
+    # reaper e-mails instead), nor a VM kept with --keep-vm (terraform/modules/functions/src/retrain.py)
     run = run or local_run_name(profile)
     name = vm_name(LAPTOP_PREFIX, run or f"{profile}_{time.strftime('%Y%m%d%H%M')}")
     log(f"Create VM {name}: {flavor}, {image}")
@@ -299,17 +299,17 @@ def list_vms(images: bool = False, flavors: bool = False) -> None:
 
 
 def push() -> None:
-    log("Code + training settings -> the VM")
+    log("Code, dataset + training settings -> the VM")
     rsh(f"mkdir -p ~/{REMOTE_DIR} && tar xzf - -C ~/{REMOTE_DIR}", input_=code_tar(ROOT, PUSH))
     lines = [f"{k}={os.environ[k]}" for k in VM_ENV_KEYS if os.environ.get(k)]
-    if not any(line.startswith("SUPABASE_URL=") for line in lines):
-        sys.exit("SUPABASE_URL / SUPABASE_KEY are not set in .env: the VM cannot download the dataset")
     # merged into the VM's .env (its own values, e.g. ARGUS_PROFILE, stay); never printed
     script = ("umask 077; cd ~/{d}; touch .env; f=$(mktemp); cat > \"$f\"; "
               "while IFS= read -r l; do k=${{l%%=*}}; grep -v \"^$k=\" .env > .env.tmp || true; mv .env.tmp .env; "
               "echo \"$l\" >> .env; done < \"$f\"; rm -f \"$f\"; chmod 600 .env").format(d=REMOTE_DIR)
-    rsh(script, input_=("\n".join(lines) + "\n").encode())
-    print(f"  code and {len(lines)} training settings copied (the VM never gets the scoring tokens or AWS credentials)")
+    if lines:  # none at all is fine: the dataset travels with the code, HF_TOKEN is optional
+        rsh(script, input_=("\n".join(lines) + "\n").encode())
+    print(f"  code, dataset and {len(lines)} training settings copied (the VM never gets the scoring tokens or AWS "
+          "credentials)")
 
 
 def setup(profile: str) -> None:
@@ -455,12 +455,18 @@ def excluded_member(name: str, run: str) -> bool:
     return bool(rel) and excluded(rel) and not rel.endswith("bundle.json")
 
 
+UPLOAD_ATTEMPTS, UPLOAD_RETRY_S = 3, 10   # hand-over: tries of each upload command, and the pause between them
+
+
 def aws_cli() -> list[str]:
     if shutil.which("aws"):
         return ["aws"]
     if shutil.which("docker"):
         # AWS_ENDPOINT_URL only when set (an emulator such as Floci; never on AWS): the container sees nothing else
         endpoint = ["-e", "AWS_ENDPOINT_URL"] if os.environ.get("AWS_ENDPOINT_URL") else []
+        # the emulator's Docker network (the local rehearsal: Floci answers as host "aws" there), never on AWS
+        if endpoint and os.environ.get("ARGUS_AWS_CLI_NETWORK"):
+            endpoint += ["--network", os.environ["ARGUS_AWS_CLI_NETWORK"]]
         return ["docker", "run", "--rm", "-e", "AWS_ACCESS_KEY_ID", "-e", "AWS_SECRET_ACCESS_KEY", "-e", "AWS_REGION",
                 *endpoint, "-v", f"{ROOT / 'training' / 'outputs'}:/outputs:ro", "amazon/aws-cli:2.27.50"]
     sys.exit("neither the AWS CLI nor Docker is available for the upload")
@@ -475,7 +481,7 @@ def handover(run: str) -> None:
                               setting("ARGUS_HANDOVER_KEY_SECRET"))
     if not (bucket and key_id and secret):
         sys.exit("ARGUS_MODEL_BUCKET / ARGUS_HANDOVER_KEY_ID / ARGUS_HANDOVER_KEY_SECRET are not set "
-                 "(python deploy/ops.py handover-env prints them)")
+                 "(python deploy/ops.py handover-env --write puts them in .env)")
     m = build_bundle(run_dir)
     print(f"  bundle.json: status {m['status']}, {len(m['files'])} files")
     cli = aws_cli()
@@ -487,10 +493,17 @@ def handover(run: str) -> None:
     dest = f"s3://{bucket}/handover/{run}"
     log(f"this machine -> {dest}/")
     excl = [x for p in EXCLUDE for x in ("--exclude", p)]
+    # a sync sends only what is missing, so a failed one (a dropped connection, a busy machine) is tried again; bundle.json
+    # goes last and only after a whole sync: its S3 event starts the registrar
     for cmd in (cli + ["s3", "sync", src, f"{dest}/", "--only-show-errors", "--no-progress", *excl],
                 cli + ["s3", "cp", f"{src}/bundle.json", f"{dest}/bundle.json", "--only-show-errors", "--no-progress"]):
-        if subprocess.run(cmd, env=env).returncode != 0:
-            sys.exit("upload failed")
+        for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+            if subprocess.run(cmd, env=env).returncode == 0:
+                break
+            if attempt == UPLOAD_ATTEMPTS:
+                sys.exit(f"upload failed ({UPLOAD_ATTEMPTS} attempts): run `hs.py handover {run}` again to resume it")
+            print(f"  upload attempt {attempt} of {UPLOAD_ATTEMPTS} failed: trying again (only what is missing)")
+            time.sleep(UPLOAD_RETRY_S)
     print("  uploaded (bundle.json last): the registrar checks the checksums and registers the run in MLflow")
 
 

@@ -60,6 +60,11 @@ RUNNER="$ROOT/$LOGS/.train_runner.sh"  # what tmux runs: exact argv, any quoting
   [ "$UPLOAD" = "1" ] && printf 'bash deploy/hyperstack/live_upload.sh %q --loop >/dev/null 2>&1 & live=$!\n' "$RUN"
   printf '{ echo %q; %s; } 2>&1 | tee -a %q\n' "> ${CMD[*]}" "$(printf '%q ' "${CMD[@]}")" "$LOG"
   echo 'code=${PIPESTATUS[0]}'
+  # the trainer runs as root and saves some model files owner-only (0600): give the run to this user, or the bundle's
+  # sha256 and the upload cannot read them (Permission denied after a whole training)
+  # shellcheck disable=SC2016
+  printf '[ -d %q ] && %s run --rm -v %q --entrypoint chown argus-training:latest -R %q /o\n' \
+    "training/outputs/$RUN" "$DOCKER" "$ROOT/training/outputs/$RUN:/o" "$(id -u):$(id -g)"
   # the training log goes with the run (bundle, laptop copy, models/<run>/train.log on AWS)
   printf '[ -d %q ] && cp %q %q\n' "training/outputs/$RUN" "$LOG" "training/outputs/$RUN/train.log"
   if [ "$UPLOAD" = "1" ]; then

@@ -1,15 +1,22 @@
-# One-time bootstrap, run by `python deploy/ops.py up` (local state in this folder, git-ignored):
-#   - S3 bucket for the main stack's Terraform state (versioned, encrypted, private)
+# The bootstrap: what must exist before the main stack can be planned. Run by `python deploy/ops.py up` / `bootstrap`.
+#   - the S3 bucket that holds every Terraform state of the project (versioned, encrypted, private, TLS only):
+#       <project>/<environment>/terraform.tfstate   the main stack
+#       <project>/bootstrap/terraform.tfstate       this stack itself: ops.py creates the bucket with a local state
+#                                                   once, then moves the state into it, so any operator machine (and
+#                                                   `down --all`) works from the same state
 #   - GitHub Actions OIDC provider (only if the account has none yet)
-#   - IAM role GitHub Actions assumes to deploy / destroy: only from this repo's main branch or its "production"
-#     environment, and it may manage IAM only for names starting with "<project>-". No AWS keys live in GitHub.
-# Destroy it last: `python deploy/ops.py down --all`.
+#   - the IAM role GitHub Actions assumes to plan and deploy: only from this repository's `production-plan` (builds and
+#     plans) and `production` (applies the reviewed plan) environments, which ops.py restricts to the main branch.
+#     It may use only the AWS services the stack is made of, only in var.region, S3 only for the project's buckets,
+#     and IAM only for names starting with "<project>-". No AWS keys live in GitHub.
+# Destroy it last: `python deploy/ops.py down --all` (moves this state back to a local file first: the bucket goes too).
 
 terraform {
   required_version = ">= 1.10"
   required_providers {
     aws = { source = "hashicorp/aws", version = "~> 6.70" }
   }
+  backend "s3" {} # bucket / key / region from deploy/ops.py (the first run: a local state, moved here right after)
 }
 
 variable "region" {
@@ -49,8 +56,34 @@ locals {
 
 # ---------------------------------------------------------------- state bucket
 resource "aws_s3_bucket" "state" {
+  #checkov:skip=CKV_AWS_144:the CRD keeps everything in ap-south-1: no replication to another region
+  #checkov:skip=CKV2_AWS_62:nothing consumes the state bucket's events
+  #checkov:skip=CKV_AWS_18:access to the state is recorded by CloudTrail (data events) where the account enables it; no log bucket exists before the stack
   bucket        = "${var.project}-tfstate-${local.account}-${var.region}"
   force_destroy = true
+}
+
+# TLS only
+resource "aws_s3_bucket_policy" "state" {
+  bucket = aws_s3_bucket.state.id
+  policy = jsonencode({ Version = "2012-10-17", Statement = [{
+    Sid       = "TlsOnly", Effect = "Deny", Principal = "*", Action = "s3:*",
+    Resource  = [aws_s3_bucket.state.arn, "${aws_s3_bucket.state.arn}/*"],
+    Condition = { Bool = { "aws:SecureTransport" = "false" } }
+  }] })
+}
+
+# every earlier state is kept 90 days (a broken apply can be rolled back to it)
+resource "aws_s3_bucket_lifecycle_configuration" "state" {
+  bucket = aws_s3_bucket.state.id
+  rule {
+    id     = "old-states"
+    status = "Enabled"
+    filter {}
+    noncurrent_version_expiration { noncurrent_days = 90 }
+    abort_incomplete_multipart_upload { days_after_initiation = 2 }
+  }
+  depends_on = [aws_s3_bucket_versioning.state]
 }
 
 resource "aws_s3_bucket_versioning" "state" {
@@ -61,7 +94,8 @@ resource "aws_s3_bucket_versioning" "state" {
 resource "aws_s3_bucket_server_side_encryption_configuration" "state" {
   bucket = aws_s3_bucket.state.id
   rule {
-    apply_server_side_encryption_by_default { sse_algorithm = "AES256" }
+    apply_server_side_encryption_by_default { sse_algorithm = "aws:kms" } # the AWS-managed S3 key
+    bucket_key_enabled = true
   }
 }
 
@@ -90,24 +124,75 @@ resource "aws_iam_role" "github" {
       Principal = { Federated = local.oidc_arn }
       Action    = "sts:AssumeRoleWithWebIdentity"
       Condition = {
-        # only jobs of the `production` environment (deploy.yml, destroy.yml); ops.py restricts that environment to
-        # the main branch, so a workflow on another branch or a pull request can never assume this role
+        # only jobs of the `production-plan` and `production` environments (deploy.yml, destroy.yml); ops.py
+        # restricts both to the main branch, so a workflow on another branch or a pull request can never assume it
         StringEquals = {
           "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
-          "token.actions.githubusercontent.com:sub" = "repo:${var.github_repo}:environment:production"
+        }
+        StringLike = {
+          "token.actions.githubusercontent.com:sub" = [for e in ["production-plan", "production"] : "repo:${var.github_repo}:environment:${e}"]
         }
       }
     }]
   })
 }
 
-resource "aws_iam_role_policy_attachment" "power" {
-  count      = local.ci ? 1 : 0
-  role       = aws_iam_role.github[0].name
-  policy_arn = "arn:aws:iam::aws:policy/PowerUserAccess"
+# What the stack is made of, and nothing else: these services, in var.region only. A next tightening (resource-level
+# ARNs per action) is best generated from real use: IAM Access Analyzer -> "Generate policy" from the role's CloudTrail
+# activity after a few deployments (deploy/README.md, section 9).
+locals {
+  regional_services = [
+    "acm", "cloudwatch", "cognito-idp", "ec2", "ecr", "ecs", "elasticloadbalancing", "firehose", "kinesis", "kms",
+    "lambda", "logs", "rds", "scheduler", "secretsmanager", "servicediscovery", "sns", "ssm", "tag", "wafv2",
+  ]
+}
+
+resource "aws_iam_role_policy" "stack" {
+  #checkov:skip=CKV_AWS_355:the deploy role creates the stack's resources, whose ARNs do not exist before; limited by service and region
+  #checkov:skip=CKV_AWS_290:writes are limited to the stack's services in var.region (S3 to the project's buckets)
+  #checkov:skip=CKV_AWS_289:the role must manage the stack's own resource policies (buckets, topics, keys)
+  #checkov:skip=CKV_AWS_288:reads are needed to plan (refresh) every resource of the stack
+  #checkov:skip=CKV_AWS_286:privilege escalation is prevented by the IAM statements of iam_scoped
+  #checkov:skip=CKV_AWS_287:credentials exposure is limited to the stack's own resources
+  count = local.ci ? 1 : 0
+  name  = "${var.project}-stack-services"
+  role  = aws_iam_role.github[0].id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "StackServicesInRegion"
+        Effect    = "Allow"
+        Action    = [for s in local.regional_services : "${s}:*"]
+        Resource  = "*"
+        Condition = { StringEquals = { "aws:RequestedRegion" = var.region } }
+      },
+      {
+        Sid      = "ProjectBuckets" # the state, data, audit, models and logs buckets: <project>-*
+        Effect   = "Allow"
+        Action   = "s3:*"
+        Resource = ["arn:aws:s3:::${var.project}-*", "arn:aws:s3:::${var.project}-*/*"]
+      },
+      { Sid = "ListBuckets", Effect = "Allow", Action = ["s3:ListAllMyBuckets", "s3:GetBucketLocation"], Resource = "*" },
+      {
+        Sid    = "CloudMapPrivateDns" # Cloud Map creates the private hosted zone <name>.local (Route 53 is global)
+        Effect = "Allow"
+        Action = ["route53:CreateHostedZone", "route53:DeleteHostedZone", "route53:GetHostedZone", "route53:ListHostedZonesByName",
+          "route53:ChangeResourceRecordSets", "route53:ListResourceRecordSets", "route53:GetChange", "route53:UpdateHostedZoneComment",
+        "route53:ChangeTagsForResource", "route53:ListTagsForResource"]
+        Resource = "*"
+      },
+      { Sid = "WhoAmI", Effect = "Allow", Action = ["sts:GetCallerIdentity"], Resource = "*" },
+    ]
+  })
 }
 
 resource "aws_iam_role_policy" "iam_scoped" {
+  #checkov:skip=CKV2_AWS_40:iam:* only on names starting with <project>-, never on the deploy role itself (deny below)
+  #checkov:skip=CKV_AWS_289:only the stack's own roles, policies, instance profile and hand-over user
+  #checkov:skip=CKV_AWS_355:iam:Get*/List* (read) and CreateServiceLinkedRole have no narrower resource
+  #checkov:skip=CKV_AWS_290:IAM reads and service-linked roles cannot be scoped to a name prefix
+  #checkov:skip=CKV_AWS_286:escalation is denied: no change to the deploy role, only the listed managed policies may be attached
   count = local.ci ? 1 : 0
   name  = "${var.project}-iam-scoped"
   role  = aws_iam_role.github[0].id
@@ -144,7 +229,7 @@ resource "aws_iam_role_policy" "iam_scoped" {
           "arn:aws:iam::${local.account}:policy/${var.project}-*",
           "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy",
           "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore",                 # GPU host: Session Manager, Run Command
-          "arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole", # registrar Lambda in the VPC
+          "arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole", # registrar + dataset Lambdas in the VPC
         ] } }
       },
     ]

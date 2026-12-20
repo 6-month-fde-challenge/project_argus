@@ -1,5 +1,5 @@
 """The local AWS rehearsal (deploy/local): the parts that need no Docker, and the static IAM check that keeps the
-stream's AWS calls, the rehearsal's list of them and the task role in deploy/terraform/ecs.tf in step on every CI run."""
+stream's AWS calls, the rehearsal's list of them and the task role in deploy/terraform/modules/services in step on every CI run."""
 from __future__ import annotations
 
 import ast
@@ -48,9 +48,9 @@ def test_every_aws_call_of_the_stream_is_in_the_rehearsal_list():
 
 
 def test_the_task_role_allows_every_call_the_stream_makes():
-    ecs = (DEPLOY / "terraform" / "ecs.tf").read_text(encoding="utf-8")
+    ecs = (DEPLOY / "terraform" / "modules" / "services" / "main.tf").read_text(encoding="utf-8")
     missing = [a for a in calls_made() if f'"{a}"' not in ecs]
-    assert not missing, f"deploy/terraform/ecs.tf task role lacks {missing}"
+    assert not missing, f"deploy/terraform/modules/services task role lacks {missing}"
 
 
 # ------------------------------------------------------------------ the rehearsal's own logic
@@ -106,7 +106,7 @@ def test_down_removes_exactly_the_containers_the_emulator_started_for_the_rehear
     assert env["FLOCI_SERVICES_ECR_REGISTRY_CONTAINER_NAME"].startswith(rehearse.EMULATOR)
     assert env["FLOCI_SERVICES_LAMBDA_CONTAINER_NAME_PREFIX"].startswith(rehearse.EMULATOR)
     assert env["FLOCI_SERVICES_LAMBDA_EPHEMERAL"] == "true"
-    assert rehearse.STACK_PREFIX == f"argus-{rehearse.TF_VARS['environment']}"
+    assert rehearse.STACK_PREFIX == f"argus-{local_tfvars()['environment']}"
 
 
 def test_the_local_stream_sends_every_aws_client_to_floci_never_to_real_aws():
@@ -132,6 +132,12 @@ def test_the_rehearsal_targets_the_compose_network_of_this_checkout():
 
 # Terraform resource-type prefix -> the provider endpoint it calls. A new kind of resource fails this test until it is
 # mapped here and given an endpoint in floci_override.tf (otherwise the rehearsal would call real AWS for it).
+def local_tfvars() -> dict[str, str]:
+    """deploy/terraform/environments/local.tfvars: the rehearsal's values (simple `name = value` lines)."""
+    text = (DEPLOY / "terraform" / "environments" / "local.tfvars").read_text(encoding="utf-8")
+    return {m[0]: m[1].strip('"') for m in re.findall(r"^(\w+)\s*=\s*(\S+)", text, re.M)}
+
+
 TYPE_TO_ENDPOINT = {
     "aws_cloudwatch_log": "logs", "aws_cloudwatch": "cloudwatch", "aws_ecr": "ecr", "aws_ecs": "ecs", "aws_iam": "iam",
     "aws_kinesis_firehose": "firehose", "aws_kinesis": "kinesis", "aws_lb": "elbv2", "aws_s3": "s3", "aws_sns": "sns",
@@ -141,6 +147,8 @@ TYPE_TO_ENDPOINT = {
     "aws_route": "ec2", "aws_eip": "ec2", "aws_nat_gateway": "ec2", "aws_instance": "ec2",
     "aws_acm": "acm", "aws_cognito": "cognitoidp", "aws_db": "rds", "aws_lambda": "lambda", "aws_scheduler": "scheduler",
     "aws_secretsmanager": "secretsmanager", "aws_service_discovery": "servicediscovery",
+    "aws_flow_log": "ec2", "aws_default_security_group": "ec2", "aws_wafv2": "wafv2",
+    "aws_elb_service_account": None,  # a fixed table in the provider: no API call
 }
 
 
@@ -150,17 +158,18 @@ def test_the_rehearsal_applies_the_streams_capacity_settings(monkeypatch, tmp_pa
     for k in rehearse.CAPACITY_VARS:
         monkeypatch.delenv(f"TF_VAR_{k}", raising=False)
     monkeypatch.setattr(rehearse, "ROOT", tmp_path)
-    (tmp_path / ".env").write_text("TF_VAR_kinesis_shards=4\nTF_VAR_gpu_host_enabled=true\nSUPABASE_KEY=x\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("TF_VAR_kinesis_shards=4\nTF_VAR_gpu_host_enabled=true\nHF_TOKEN=x\n", encoding="utf-8")
     monkeypatch.setenv("TF_VAR_kinesis_mode", "PROVISIONED")
     args = rehearse.tf_var_args()
     assert "kinesis_shards=4" in args and "kinesis_mode=PROVISIONED" in args
-    assert "gpu_host_enabled=false" in args and "gpu_host_enabled=true" not in args
-    assert not any("SUPABASE" in a for a in args) and not any(a.startswith("stream_batch_size") for a in args)
+    assert args[0] == "-var-file=environments/local.tfvars" and "gpu_host_enabled=true" not in args
+    assert not any("HF_TOKEN" in a for a in args) and not any(a.startswith("stream_batch_size") for a in args)
 
 
 def test_the_rehearsal_replaces_the_gpu_host_with_the_local_api_and_applies_everything_else():
-    assert rehearse.TF_VARS["gpu_host_enabled"] == "false"
-    assert rehearse.TF_VARS["scoring_url_override"] == "http://scoring:8080"
+    values = local_tfvars()
+    assert values["gpu_host_enabled"] == "false" and values["scoring_url_override"] == "http://scoring:8080"
+    assert values["enable_login"] == "false" and values["protect_data"] == "false"
     src = (DEPLOY / "local" / "rehearse.py").read_text(encoding="utf-8")
     assert "-target" not in src and "EMULATOR_SKIPS" not in src       # Floci creates every resource type we use
 
@@ -170,22 +179,25 @@ def test_the_override_sends_every_resource_to_the_emulator_and_keeps_state_out_o
     assert 'path = "/work/state/terraform.tfstate"' in tf
     endpoints = set(re.findall(r"^\s+([a-z0-9]+)\s+= \"http://aws:4566\"", tf, re.M))
     types = set(re.findall(r'^(?:resource|data) "(aws_[a-z0-9_]+)"', "\n".join(
-        p.read_text(encoding="utf-8") for p in (DEPLOY / "terraform").glob("*.tf")), re.M))
+        p.read_text(encoding="utf-8") for p in (DEPLOY / "terraform").rglob("*.tf")
+        if ".terraform" not in p.parts and "bootstrap" not in p.parts), re.M))
     for t in sorted(types):
         prefix = max((p for p in TYPE_TO_ENDPOINT if t.startswith(p)), key=len, default=None)
         assert prefix, f"{t}: map it in TYPE_TO_ENDPOINT and add its endpoint to deploy/local/floci_override.tf"
         assert TYPE_TO_ENDPOINT[prefix] in endpoints | {None}, f"{t}: no emulator endpoint {TYPE_TO_ENDPOINT[prefix]}"
 
 
-@pytest.mark.parametrize("value,ok", [("up", True), ("verify", True), ("down", True), ("rm -rf", False), ("", False)])
+@pytest.mark.parametrize("value,ok", [("up", True), ("training", True), ("verify", True), ("dataset", True),
+                                      ("down", True), ("rm -rf", False),
+                                      ("", False)])
 def test_operations_action_accepts_only_the_rehearsal_commands(value, ok):
     import sys
     sys.path.insert(0, str(DEPLOY))
     import ops_catalog
     actions = ops_catalog.load(ROOT)
     if ok:
-        assert ops_catalog.validate(actions, "aws_local", {"command": value}, ROOT) == {"command": value,
-                                                                                 "keep": False, "no_ui": False}
+        assert ops_catalog.validate(actions, "aws_local", {"command": value}, ROOT) == {
+            "command": value, "keep": False, "no_ui": False, "force": False}
     else:
         with pytest.raises(ops_catalog.ActionError):
             ops_catalog.validate(actions, "aws_local", {"command": value}, ROOT)
@@ -265,7 +277,7 @@ def test_a_test_run_removes_its_test_images_and_clean_removes_every_emulator_ima
 
 
 def test_the_emulator_image_list_follows_the_stack():
-    runtimes = set(re.findall(r'runtime\s*=\s*"python(3\.\d+)"', (DEPLOY / "terraform" / "lambda.tf").read_text(encoding="utf-8")))
+    runtimes = set(re.findall(r'runtime\s*=\s*"python(3\.\d+)"', (DEPLOY / "terraform" / "modules" / "functions" / "main.tf").read_text(encoding="utf-8")))
     assert runtimes and {f"public.ecr.aws/lambda/python:{v}" for v in runtimes} <= set(test_floci.EMULATOR_IMAGES)
     assert f"image: {test_floci.IMAGE}" in (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     assert test_floci.IMAGE in test_floci.EMULATOR_IMAGES
@@ -467,10 +479,11 @@ def test_mlflow_fits_the_memory_its_task_is_given():
     """MLflow 3 starts 4 web workers plus a background job runner and 3 job consumers (~2.4 GB measured): the ECS task
     has 1024 MB, so it would be killed and restarted in a loop. Both the task and the local service cap the workers
     and turn the (unused) job runner off."""
-    ecs = (DEPLOY / "terraform" / "ecs.tf").read_text(encoding="utf-8")
+    ecs = (DEPLOY / "terraform" / "modules" / "services" / "main.tf").read_text(encoding="utf-8")
     task = ecs[ecs.index('name         = "mlflow"'):ecs.index('resource "aws_ecs_service" "mlflow"')]
-    assert '{ name = "MLFLOW_SERVER_ENABLE_JOB_EXECUTION", value = "false" }' in task
-    assert "--workers ${var.mlflow_workers}" in task
+    assert '{ name = "MLFLOW_SERVER_ENABLE_JOB_EXECUTION", value = "false" },' in task
+    assert "--workers ${var.sizes.mlflow.workers}" in task
+    assert "workers = var.mlflow_workers" in (DEPLOY / "terraform" / "main.tf").read_text(encoding="utf-8")
     variables = (DEPLOY / "terraform" / "variables.tf").read_text(encoding="utf-8")
     default = lambda name: int(re.search(rf'variable "{name}" {{[^}}]*?default\s*=\s*(\d+)', variables, re.S).group(1))  # noqa: E731
     assert 250 + 200 * default("mlflow_workers") <= default("mlflow_memory")   # server + workers, ~200 MB each (measured)
@@ -584,9 +597,10 @@ def test_the_rehearsal_creates_the_compose_network_as_compose_would_and_removes_
 
 def _flow(monkeypatch, verify_code=0, destroy_code=0):
     steps = []
-    for name in ("preflight", "apply_stack"):
+    for name in ("preflight", "apply_stack", "seed_dataset", "ingest_three_times"):
         monkeypatch.setattr(rehearse, name, lambda n=name: steps.append(n))
     monkeypatch.setattr(rehearse, "start_emulator", lambda **k: steps.extend(["start_emulator", ("start_emulator", k)]))
+    monkeypatch.setattr(rehearse, "handover_flow", lambda run: steps.append("handover_flow") or {"run": run})
     monkeypatch.setattr(rehearse, "run_stream", lambda: steps.append("run_stream") or {})
     monkeypatch.setattr(rehearse, "traffic", lambda *a: steps.append("traffic"))
     monkeypatch.setattr(rehearse, "verify", lambda: steps.append("verify") or verify_code)
@@ -602,6 +616,10 @@ def test_a_rehearsal_ends_with_terraform_destroy_and_fails_when_the_destroy_leav
     with pytest.raises(SystemExit) as e:
         rehearse.main(["up"])
     assert steps[-3:] == ["verify", "destroy", "down"] and e.value.code == 0
+    # the dataset is put into S3 and loaded into RDS (load, keep, re-ingest) before the stream and the checks run
+    assert steps.index("apply_stack") < steps.index("seed_dataset") < steps.index("ingest_three_times") < steps.index("verify")
+    # the hand-over (flow S4a) after the dataset, before the stream (whose decisions must come from the handed-over run)
+    assert steps.index("ingest_three_times") < steps.index("handover_flow") < steps.index("run_stream")
     for verify_code, destroy_code in ((0, 1), (1, 0)):
         steps = _flow(monkeypatch, verify_code, destroy_code)
         with pytest.raises(SystemExit) as e:
@@ -628,7 +646,7 @@ def test_destroy_runs_as_ops_down_does_and_stops_when_the_audit_bucket_cannot_be
     order = [c[0] if c[0] != "inside" else c[1] for c in calls if c[0] in ("inside", "terraform")]
     assert order == ["predestroy", "terraform", "gone"]
     tf = next(c for c in calls if c[0] == "terraform")
-    assert tf[1:4] == ("destroy", "-auto-approve", "-input=false") and "environment=local" in tf
+    assert tf[1:4] == ("destroy", "-auto-approve", "-input=false") and "-var-file=environments/local.tfvars" in tf
 
     calls.clear()
     codes["predestroy"] = 1
@@ -655,7 +673,7 @@ def test_the_ui_offers_every_rehearsal_command():
 def test_destroy_leaves_no_log_group_terraform_does_not_own():
     """The destroy check excuses Floci's RDS ".../error" log group because AWS creates none: the database exports no
     logs. Exporting them would make AWS create log groups outside Terraform's state, left billing after `down`."""
-    tf = "\n".join(p.read_text(encoding="utf-8") for p in (DEPLOY / "terraform").glob("*.tf"))
+    tf = "\n".join(p.read_text(encoding="utf-8") for p in (DEPLOY / "terraform").rglob("*.tf") if ".terraform" not in p.parts)
     assert "enabled_cloudwatch_logs_exports" not in tf
     src = (DEPLOY / "local" / "inside.py").read_text(encoding="utf-8")
     quirk = src[src.index("EMULATOR_LEFTOVERS"):].split("\n", 1)[0]
@@ -705,3 +723,246 @@ def test_a_secret_never_reaches_the_command_line_or_the_log(monkeypatch, capsys)
     rehearse.docker("run", "-e", f"CONTROL_API_KEY={secret}", "img")                # an echo of KEY=value: masked
     assert secret not in capsys.readouterr().out
     assert rehearse.shown("AWS_REGION=ap-south-1") == "AWS_REGION=ap-south-1"           # the rest is shown as it is
+
+
+# ------------------------------------------------------------------ the hand-over flow (laptop run -> AWS serving)
+def test_the_rehearsal_runs_the_gpu_hosts_own_model_sync_command():
+    """The emulated GPU host must pull models/ with refresh.sh's exact command, so a change there is rehearsed too."""
+    cmd = rehearse.model_sync_command()
+    assert cmd.startswith('awsr s3 sync "s3://$BUCKET/models/" outputs/') and cmd.endswith('|| log "model sync failed"')
+    assert "--delete" in cmd and '--exclude "_*"' in cmd          # the scoring state (outputs/_scoring) is never touched
+    assert cmd in rehearse.REFRESH_TEMPLATE.read_text(encoding="utf-8")
+
+
+def test_a_template_without_the_model_sync_stops_the_rehearsal(tmp_path):
+    t = tmp_path / "refresh.sh.tftpl"
+    t.write_text("#!/bin/bash\necho nothing to sync\n")
+    with pytest.raises(SystemExit):
+        rehearse.model_sync_command(t)
+
+
+@pytest.mark.parametrize("status, live", [("candidate", True), ("test", False), ("rejected", False),
+                                          ("unverified", False)])
+def test_the_activation_check_uses_ops_rule_only_a_candidate_goes_live(status, live):
+    res = rehearse.activation("laptop_smoke", status)
+    assert res["ok"] is True                                       # the rule decided as it must
+    assert ("may go live" in res["detail"]) is live and ("refused" in res["detail"]) is not live
+
+
+def test_a_run_whose_status_is_unknown_fails_the_activation_check():
+    assert rehearse.activation("laptop_smoke", None)["ok"] is False   # nothing pulled: never a pass
+
+
+def test_the_handover_sends_the_served_run_unless_one_is_named(monkeypatch):
+    monkeypatch.setenv("RUN_NAME", "laptop_smoke")
+    assert rehearse.handover_run() == "laptop_smoke"
+    assert rehearse.handover_run("argus_prod_a100") == "argus_prod_a100"
+
+
+def test_a_missing_run_is_recorded_as_a_failure_not_skipped(monkeypatch):
+    stored = {}
+    monkeypatch.setattr(rehearse, "store", lambda name, data: stored.update({name: data}))
+    monkeypatch.setattr(rehearse, "start_mlflow", lambda: pytest.fail("nothing may start without a run"))
+    out = rehearse.handover_flow("no_such_run_xyz")
+    assert out["run"] == "" and "no finished run" in out["error"] and stored["handover.json"] == out
+
+
+def test_the_handover_uses_the_cli_image_hs_py_runs_and_clean_and_down_remove_it():
+    hs = (DEPLOY / "hyperstack" / "hs.py").read_text(encoding="utf-8")
+    assert f'"{rehearse.HANDOVER_CLI_IMAGE}"' in hs
+    floci = (DEPLOY / "local" / "test_floci.py").read_text(encoding="utf-8")
+    assert "rehearse.MLFLOW_IMAGE" in floci and "rehearse.HANDOVER_CLI_IMAGE" in floci
+
+
+def test_rehearsal_down_also_removes_the_mlflow_task_and_the_gpu_hosts_volume(monkeypatch):
+    d = DockerState({rehearse.MLFLOW: [], "argus-aws-local": []},
+                    volumes={rehearse.GPU_VOLUME, "argus-aws-local", "argus-tf-plugins"})
+    monkeypatch.setattr(rehearse, "docker", lambda *a, **k: d(*a))
+    monkeypatch.setattr(rehearse, "leftovers", lambda: [])
+    rehearse.down()
+    assert not d.containers and d.volumes == {"argus-tf-plugins"}
+
+
+# ------------------------------------------------------------------ training started from the console (`training`)
+@pytest.fixture
+def standin(tmp_path, monkeypatch):
+    """deploy/local/hyperstack_standin.py, served in this process on a free port, with its state in tmp_path."""
+    import importlib.util
+    import threading
+    from http.server import ThreadingHTTPServer
+    spec = importlib.util.spec_from_file_location("hyperstack_standin", DEPLOY / "local" / "hyperstack_standin.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "STATE", tmp_path)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), mod.Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}/v1", tmp_path
+    server.shutdown()
+
+
+def test_the_hyperstack_stand_in_answers_the_client_the_retrain_lambda_uses(standin):
+    """The rehearsal's Hyperstack is the real client (deploy/hyperstack/hyperstack_api.py) against the stand-in: the
+    calls the retrain Lambda makes to start, list, reap and stop a VM, and the cloud-init it hands over is kept."""
+    import sys
+    sys.path.insert(0, str(DEPLOY / "hyperstack"))
+    from hyperstack_api import Hyperstack, HyperstackError
+    url, state = standin
+    api = Hyperstack("rehearsal-stand-in", url)
+    api.ensure_environment("argus", "CANADA-1")
+    api.ensure_environment("argus", "CANADA-1")                       # idempotent, as on Hyperstack
+    assert [f["name"] for f in api.flavors("CANADA-1")] == ["n3-A100x1", "n3-A100x2"]
+    vm = api.create_vm("argus-train-aws-smoke", "argus", "n3-A100x1", "img", "argus",
+                       user_data="#!/bin/bash\necho boot\n", labels=["argus", "run=aws_smoke", "profile=smoke"])
+    assert vm["status"] == "ACTIVE" and api.vm(vm["id"])["name"] == "argus-train-aws-smoke"
+    assert [v["name"] for v in api.vms("argus-train")] == ["argus-train-aws-smoke"] and api.vms("argus-laptop") == []
+    assert (state / f"vm-{vm['id']}.user_data").read_text() == "#!/bin/bash\necho boot\n"
+    assert api.delete_vm(vm["id"]) is True and api.delete_vm(vm["id"]) is False and api.vms() == []
+    with pytest.raises(HyperstackError, match="401"):                  # no api_key header: refused, as Hyperstack does
+        _no_key(url)
+
+
+def _no_key(url):
+    import urllib.error
+    import urllib.request
+    from hyperstack_api import HyperstackError
+    try:
+        urllib.request.urlopen(f"{url}/core/virtual-machines", timeout=5)
+    except urllib.error.HTTPError as e:
+        raise HyperstackError(f"HTTP {e.code}") from None
+
+
+def test_the_retrain_lambda_reads_its_vm_fields_from_the_stand_in(standin, monkeypatch):
+    """The fields the console's status and the reaper read (labels, created_at, flavor) come back as the Lambda
+    parses them."""
+    import importlib.util
+    import sys
+    url, _ = standin
+    sys.path.insert(0, str(DEPLOY / "hyperstack"))
+    from hyperstack_api import Hyperstack
+    vm = Hyperstack("k", url).create_vm("argus-train-aws-smoke", "argus", "n3-A100x2", "img", "argus",
+                                         labels=["argus", "run=aws_smoke", "profile=smoke", "flavor=n3-A100x2"])
+    for k, v in {"MODEL_BUCKET": "m", "DATA_BUCKET": "d", "DATASET_KEY": "dataset/x.tar.gz", "TRAINING_SECRET": "s",
+                 "CODE_PARAM": "/argus/code", "AWS_REGION": "ap-south-1", "AWS_DEFAULT_REGION": "ap-south-1",
+                 "HYPERSTACK": '{"region": "CANADA-1", "flavor": "n3-A100x1", "image": "img", "environment": "argus",'
+                               ' "keypair": "argus"}'}.items():
+        monkeypatch.setenv(k, v)
+    spec = importlib.util.spec_from_file_location(
+        "retrain_standin", DEPLOY / "terraform" / "modules" / "functions" / "src" / "retrain.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    d = mod._describe(Hyperstack("k", url).vm(vm["id"]))
+    assert (d["run_name"], d["profile"], d["flavor"]) == ("aws_smoke", "smoke", "n3-A100x2")
+    assert mod._created(Hyperstack("k", url).vm(vm["id"])) is not None
+
+
+def test_the_vm_runs_the_lambdas_cloud_init_unchanged_but_for_its_folder():
+    """The stand-in VM may only move the cloud-init's folder (to where this machine's Docker sees it): every other
+    line - the downloads, setup_vm.sh, train.sh - is the Lambda's own."""
+    src = (DEPLOY / "local" / "rehearse.py").read_text(encoding="utf-8")
+    boot = src[src.index("def boot_vm"):src.index("def console_promotions")]
+    assert boot.count(".replace(") == 1 and 'user_data.replace("/home/ubuntu/argus", home)' in boot
+    retrain = (DEPLOY / "terraform" / "modules" / "functions" / "src" / "retrain.py").read_text(encoding="utf-8")
+    assert "mkdir -p /home/ubuntu/argus && cd /home/ubuntu/argus" in retrain
+
+
+def test_the_vm_stand_in_is_what_the_hyperstack_image_brings_and_keeps_only_the_emulator_settings():
+    dockerfile = (DEPLOY / "local" / "vm" / "Dockerfile").read_text(encoding="utf-8")
+    variables = (DEPLOY / "terraform" / "variables.tf").read_text(encoding="utf-8")
+    assert "Ubuntu Server 22.04" in variables and "FROM ubuntu:jammy-" in dockerfile    # the same release
+    assert "nvidia-container-toolkit=${NVIDIA_TOOLKIT}" in dockerfile                  # setup_vm.sh checks it is there
+    assert all(":" in i and not i.endswith(":latest") for i in rehearse.VM_BASE_IMAGES)  # pinned
+    assert 'env_keep += "AWS_ENDPOINT_URL ARGUS_AWS_CLI_NETWORK"' in dockerfile
+
+
+def test_rehearsal_down_also_removes_what_training_started(monkeypatch):
+    names = [rehearse.VM, rehearse.HYPERSTACK, rehearse.CONSOLE_WEB, rehearse.CONSOLE, rehearse.CONSOLE_SYNC]
+    vols = {rehearse.VM_VOLUME, rehearse.HYPERSTACK_VOLUME, *rehearse.CONSOLE_VOLUMES}
+    d = DockerState({**{n: [] for n in names}, "argus-aws-local": []},
+                    volumes=vols | {"argus-aws-local", "argus-tf-plugins"})
+    monkeypatch.setattr(rehearse, "docker", lambda *a, **k: d(*a))
+    monkeypatch.setattr(rehearse, "leftovers", lambda: [])
+    rehearse.down()
+    assert not d.containers and d.volumes == {"argus-tf-plugins"}
+
+
+def test_destroy_stops_the_training_flows_containers_first():
+    src = (DEPLOY / "local" / "rehearse.py").read_text(encoding="utf-8")
+    body = src[src.index("def destroy"):src.index("def inside_cmd")]
+    assert all(n in body for n in ("VM", "HYPERSTACK", "CONSOLE_WEB", "CONSOLE", "CONSOLE_SYNC"))
+
+
+def test_the_emulator_keeps_s3_objects_on_disk_not_in_memory():
+    """Bug: Floci keeps S3 objects in memory by default; the hand-over of a ~3 GB run next to a served model got the
+    emulator OOM-killed on a small Docker VM (exit 137) and every later step failed. With or without the web console."""
+    for ui in (True, False):
+        assert rehearse.emulator_env(ui)["FLOCI_STORAGE_SERVICES_S3_MODE"] == "persistent"
+
+
+def test_mlflow_call_posts_without_query_parameters(monkeypatch):
+    """Bug: a local `import urllib.parse` made `urllib` local to mlflow_call, so every call without params (setting
+    the production alias) raised UnboundLocalError and the rehearsal stopped at the MLflow approval."""
+    import io
+    seen = []
+
+    def urlopen(req, timeout=None):
+        seen.append((req.full_url, req.get_method(), req.data))
+        return io.BytesIO(b"{}")
+    monkeypatch.setattr(rehearse.urllib.request, "urlopen", urlopen)
+    assert rehearse.mlflow_call("registered-models/alias", {"name": "argus-fraud", "alias": "production",
+                                                            "version": "1"}) == {}
+    assert rehearse.mlflow_call("model-versions/search", params={"filter": "name='argus-fraud'"}) == {}
+    assert seen[0][1] == "POST" and seen[0][0].endswith("/registered-models/alias") and b"production" in seen[0][2]
+    assert seen[1][1] == "GET" and "filter=name%3D%27argus-fraud%27" in seen[1][0]
+
+
+def test_the_vm_stand_in_has_the_docker_group_setup_vm_adds_ubuntu_to():
+    """Bug: the stand-in copied the Docker CLI in but had no `docker` group (the VM image's Docker package creates
+    it), so setup_vm.sh's `usermod -aG docker` failed and the console-started training stopped at step 2."""
+    dockerfile = (ROOT / "deploy" / "local" / "vm" / "Dockerfile").read_text(encoding="utf-8")
+    assert "groupadd -f docker" in dockerfile
+    assert "usermod -aG docker" in (ROOT / "deploy" / "hyperstack" / "setup_vm.sh").read_text(encoding="utf-8")
+
+
+def test_each_training_starts_the_hyperstack_stand_in_with_no_vms(monkeypatch):
+    """Bug: the stand-in's state volume outlived an attempt, so its VM (container already gone) stayed "running" and
+    the next `training` was refused (one training VM at a time). The state is removed before the stand-in starts."""
+    calls: list[tuple] = []
+    monkeypatch.setattr(rehearse, "docker", lambda *a, **k: calls.append(a) or "")
+    rehearse.start_hyperstack_standin()
+    vol = [c[:2] for c in calls if c[0] == "volume"]
+    assert vol == [("volume", "rm"), ("volume", "create")]
+    assert calls.index(next(c for c in calls if c[:2] == ("volume", "rm"))) < calls.index(next(c for c in calls if c[0] == "run"))
+
+
+def _inside_function(name: str) -> dict:
+    tree = ast.parse((DEPLOY / "local" / "inside.py").read_text(encoding="utf-8"))
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
+    ns: dict = {}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), "inside.py", "exec"), ns)
+    return ns
+
+
+def test_the_console_promotion_check_compares_mlflow_with_before_the_buttons_not_with_no_alias():
+    """`training` failed although every button was refused: `up`'s approval check had already set `production`."""
+    refuse = _inside_function("promotions_refused")["promotions_refused"]
+    calls = [{"via": "Registry Promote", "run": "laptop_smoke", "status": "test", "http": 409},
+             {"via": "Scoring Activate", "run": "aws_smoke", "status": "test", "http": 409}]
+    assert refuse(calls, "none", {"production": "1"}, {"production": "1"})
+    assert not refuse(calls, "none", {"production": "1"}, {"production": "2"})        # a button moved the alias
+    assert not refuse(calls, "none", {}, {"production": "2"})
+    assert not refuse(calls, "aws_smoke", {}, {})                                     # SSM went live
+    assert not refuse([dict(calls[0], http=200)], "none", {}, {})
+    assert not refuse(calls, "none", {}, {"error": "unreachable"})
+    assert not refuse([], "none", {}, {})
+
+
+def test_the_holdout_replay_check_reads_the_whole_rehearsal_not_the_last_hour():
+    """`training` checks the stream an hour or more after it ran: a 60-minute window saw no source at all."""
+    src = (DEPLOY / "local" / "inside.py").read_text(encoding="utf-8")
+    assert 'params={"minutes": SUMMARY_WINDOW_MIN}' in src and '"minutes": 60}' not in src
+    tree = ast.parse(src)
+    value = next(n.value for n in tree.body if isinstance(n, ast.Assign)
+                 and any(getattr(t, "id", "") == "SUMMARY_WINDOW_MIN" for t in n.targets))
+    assert eval(compile(ast.Expression(value), "inside.py", "eval")) == 60 * 24 * 7   # the API's le= limit
+    api = (DEPLOY.parent / "stream" / "argus_stream" / "api.py").read_text(encoding="utf-8")
+    assert "le=60 * 24 * 7" in api

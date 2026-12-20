@@ -6,8 +6,9 @@
 #   docker compose --profile stream up -d                        # + Kinesis emulator and the stream scorer :8003
 #   docker compose run --rm trainer python -m argus_ft.pipeline --config configs/smoke.yaml   # a run from the CLI
 #
-# Secrets (SUPABASE_URL / SUPABASE_KEY, optional HF_TOKEN, and the required ARGUS_SCORING_TOKEN /
-# ARGUS_SCORING_ADMIN_TOKEN: argus.ps1 and setup_vm.sh generate them when missing) come from .env in this folder (copy .env.example to .env).
+# Secrets (optional HF_TOKEN, and the required ARGUS_SCORING_TOKEN / ARGUS_SCORING_ADMIN_TOKEN: argus.ps1 and
+# setup_vm.sh generate them when missing) come from .env in this folder (copy .env.example to .env). The dataset is
+# argus_sample_data/ in this repository (mounted read-only; `.\argus.ps1 sync` prepares training/data from it).
 # Host ports: ARGUS_UI_PORT 3000, ARGUS_API_PORT 8090, ARGUS_MLFLOW_PORT 5000, ARGUS_SCORING_PORT 8080,
 # ARGUS_EXPLAINER_PORT 8000, ARGUS_STREAM_PORT 8003 (set any of them in .env when a port is taken). Containers always
 # talk to each other on the fixed internal ports by service name (platform:8090, scoring:8080, ...).
@@ -32,6 +33,7 @@ x-training-volumes: &training-volumes
   - ./training/configs:/workspace/configs
   - ./training/argus_ft:/workspace/argus_ft
   - ./training/argus_features:/workspace/argus_features   # the feature library (training + live scoring)
+  - ./argus_sample_data:/workspace/argus_sample_data:ro    # the dataset (argus_ft.dataset prepares data/ from it)
 
 services:
   # ------------------------------------------------------------------ UI (React SPA + nginx, /api -> platform)

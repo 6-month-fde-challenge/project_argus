@@ -78,7 +78,9 @@ jobs:
           terraform_version: "1.14.0"
       - run: terraform fmt -check -recursive deploy/terraform
       - run: terraform -chdir=deploy/terraform init -backend=false -input=false && terraform -chdir=deploy/terraform validate
-      - run: terraform -chdir=deploy/terraform/bootstrap init -input=false && terraform -chdir=deploy/terraform/bootstrap validate
+      - run: terraform -chdir=deploy/terraform/bootstrap init -backend=false -input=false && terraform -chdir=deploy/terraform/bootstrap validate
+      - name: Checkov (security and best-practice checks; every deliberate exception carries its reason in the code)
+        run: docker run --rm -v "$PWD/deploy/terraform:/tf:ro" bridgecrew/checkov:3.4.15 -d /tf --framework terraform --quiet --compact
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

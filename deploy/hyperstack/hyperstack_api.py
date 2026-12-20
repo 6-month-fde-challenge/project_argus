@@ -1,6 +1,6 @@
 """A small client for the Hyperstack (Infrahub) API v1, standard library only.
 
-Used by deploy/hyperstack/hs.py on your machine, and packaged into the AWS retrain Lambda (deploy/terraform/lambda),
+Used by deploy/hyperstack/hs.py on your machine, and packaged into the AWS retrain Lambda (deploy/terraform/modules/functions/src),
 so both create, find and delete the training VM the same way. Docs: https://docs.hyperstack.cloud/docs/api-reference
 Authentication: the `api_key` header (HYPERSTACK_API_KEY). Nothing here prints the key.
 """

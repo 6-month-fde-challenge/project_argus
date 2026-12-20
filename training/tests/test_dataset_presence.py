@@ -1,7 +1,7 @@
 """A fresh machine has no dataset: training must download it even when started with --no-sync (the UI default)."""
 import pandas as pd
 
-from argus_ft.supabase_data import REQUIRED, TABLES, _snapshot_ok, have_dataset
+from argus_ft.dataset import REQUIRED, TABLES, _snapshot_ok, have_dataset
 
 
 def _snapshot(path, table, drop=()):

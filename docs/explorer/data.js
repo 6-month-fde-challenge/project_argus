@@ -38,13 +38,6 @@ window.ARGUS_CODEMAP = {
  ],
  "externals": [
   {
-   "id": "supabase",
-   "name": "Supabase",
-   "sub": "dataset bucket + tables",
-   "x": 45,
-   "y": 100
-  },
-  {
    "id": "github",
    "name": "GitHub Actions",
    "sub": "ci.yml · deploy.yml",
@@ -80,7 +73,7 @@ window.ARGUS_CODEMAP = {
   [
    "root",
    "training",
-   "train · sync · prefetch"
+   "dataset · train · prefetch"
   ],
   [
    "deploy",
@@ -93,9 +86,9 @@ window.ARGUS_CODEMAP = {
    "push code · train in tmux"
   ],
   [
-   "supabase",
-   "training",
-   "dataset"
+   "root",
+   "deploy",
+   "the dataset → S3 → RDS"
   ],
   [
    "training",
@@ -110,7 +103,7 @@ window.ARGUS_CODEMAP = {
   [
    "github",
    "deploy",
-   "deploy.yml → ops.py deploy"
+   "deploy.yml → plan → approve → apply"
   ],
   [
    "payments",
@@ -125,7 +118,7 @@ window.ARGUS_CODEMAP = {
   [
    "platform",
    "scoring_api",
-   "HTTP, tokens server-side"
+   "HTTP, tokens server-side; Promote / Activate"
   ],
   [
    "platform",
@@ -153,12 +146,12 @@ window.ARGUS_CODEMAP = {
     {
      "label": "docker-compose.yml: the trainer service (profile job)",
      "path": "docker-compose.yml",
-     "line": 215
+     "line": 217
     },
     {
-     "label": "deploy.yml: push to main deploys",
+     "label": "deploy.yml: push to main → plan → approve → apply",
      "path": ".github/workflows/deploy.yml",
-     "line": 58
+     "line": 60
     }
    ],
    "groups": [
@@ -212,19 +205,19 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "trainer",
-         "line": 215
+         "line": 217
         },
         {
          "label": "scoring",
-         "line": 96
+         "line": 98
         },
         {
          "label": "stream",
-         "line": 184
+         "line": 186
         },
         {
          "label": "platform",
-         "line": 48
+         "line": 50
         }
        ]
       },
@@ -237,23 +230,99 @@ window.ARGUS_CODEMAP = {
      ]
     },
     {
+     "name": "The dataset (argus_sample_data)",
+     "summary": "The data every run trains on, and how it is ingested: files checked → S3 → the RDS database argus_data.",
+     "files": [
+      {
+       "path": "argus_sample_data/ingest.py",
+       "purpose": "The one ingest script. File steps: check, pack, upload, verify. Database steps (the SQL file): create, load, lockdown, checks, report, reset.",
+       "glob": false,
+       "fns": [
+        {
+         "label": "check",
+         "line": 134
+        },
+        {
+         "label": "upload",
+         "line": 238
+        },
+        {
+         "label": "Source (folder or S3)",
+         "line": 313
+        },
+        {
+         "label": "load (COPY)",
+         "line": 390
+        },
+        {
+         "label": "database (the whole ingest)",
+         "line": 444
+        },
+        {
+         "label": "report",
+         "line": 420
+        }
+       ]
+      },
+      {
+       "path": "argus_sample_data/sql/argus_dataset.sql",
+       "purpose": "Every SQL statement, in sections: create (14 tables, indexes, the model_features view, ingest_runs), lockdown, checks, balance, reset.",
+       "glob": false,
+       "fns": [
+        {
+         "label": "create",
+         "line": 22
+        },
+        {
+         "label": "lockdown",
+         "line": 242
+        },
+        {
+         "label": "checks",
+         "line": 257
+        },
+        {
+         "label": "reset",
+         "line": 283
+        }
+       ]
+      },
+      {
+       "path": "argus_sample_data/requirements.txt",
+       "purpose": "The pinned PostgreSQL driver (pg8000) the dataset Lambda carries.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "argus_sample_data/README.md",
+       "purpose": "The dataset, the tables and the ingest, step by step.",
+       "glob": false,
+       "fns": []
+      }
+     ]
+    },
+    {
      "name": "CI/CD",
      "summary": "What GitHub runs on a push.",
      "files": [
       {
        "path": ".github/workflows/ci.yml",
-       "purpose": "Every test suite against a throwaway Floci, plus Terraform, shellcheck and compose checks.",
+       "purpose": "Every test suite against a throwaway Floci, plus Terraform fmt/validate, Checkov, shellcheck and compose checks.",
        "glob": false,
        "fns": []
       },
       {
        "path": ".github/workflows/deploy.yml",
-       "purpose": "Push to main → tests → ops.py deploy (once ops.py up has set AWS_ROLE_ARN).",
+       "purpose": "Push to main → tests → plan (images, saved plan, Checkov) → a reviewer approves → apply that plan (once ops.py up has set AWS_ROLE_ARN).",
        "glob": false,
        "fns": [
         {
-         "label": "deploy step",
-         "line": 58
+         "label": "plan step",
+         "line": 60
+        },
+        {
+         "label": "apply step",
+         "line": 111
         }
        ]
       },
@@ -489,9 +558,18 @@ window.ARGUS_CODEMAP = {
       },
       {
        "path": "frontend/src/features/registry/RegistryPage.tsx",
-       "purpose": "MLflow tracking and registry.",
+       "purpose": "MLflow tracking and registry: Promote on a version (with the approval in production); on AWS the hand-overs waiting for the registrar, with Register again.",
        "glob": false,
-       "fns": []
+       "fns": [
+        {
+         "label": "PromoteButton",
+         "line": 19
+        },
+        {
+         "label": "Handovers",
+         "line": 56
+        }
+       ]
       },
       {
        "path": "frontend/src/features/profiles/ProfilesPage.tsx",
@@ -530,7 +608,7 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "component",
-         "line": 71
+         "line": 99
         }
        ]
       },
@@ -541,11 +619,11 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "layout",
-         "line": 37
+         "line": 45
         },
         {
          "label": "route",
-         "line": 64
+         "line": 97
         }
        ]
       },
@@ -601,6 +679,17 @@ window.ARGUS_CODEMAP = {
        "purpose": "The dataset: splits and sizes.",
        "glob": false,
        "fns": []
+      },
+      {
+       "path": "frontend/src/features/data/DatabaseCard.tsx",
+       "purpose": "The dataset database: rows per table, checks, the ingest log; Ingest / Re-ingest on AWS.",
+       "glob": false,
+       "fns": [
+        {
+         "label": "DatabaseCard",
+         "line": 90
+        }
+       ]
       },
       {
        "path": "frontend/src/features/docs/DocsPage.tsx",
@@ -961,9 +1050,22 @@ window.ARGUS_CODEMAP = {
       },
       {
        "path": "platform/app/features/registry/router.py",
-       "purpose": "MLflow tracking and registry for the UI.",
+       "purpose": "MLflow tracking and registry for the UI; Promote a version (MLflow's production alias, through the one activation path); on AWS the hand-overs waiting for the registrar and Register again.",
        "glob": false,
-       "fns": []
+       "fns": [
+        {
+         "label": "promote",
+         "line": 51
+        },
+        {
+         "label": "handovers",
+         "line": 98
+        },
+        {
+         "label": "register_again",
+         "line": 106
+        }
+       ]
       }
      ]
     },
@@ -973,9 +1075,22 @@ window.ARGUS_CODEMAP = {
      "files": [
       {
        "path": "platform/app/features/scoring/router.py",
-       "purpose": "The Fraud Model API through the platform (tokens stay server-side).",
+       "purpose": "The Fraud Model API through the platform (tokens stay server-side). activate_run is the one way a run goes live: approval, the candidate rule on AWS, the API, the GPU host (SSM), then the production alias.",
        "glob": false,
-       "fns": []
+       "fns": [
+        {
+         "label": "activate_run",
+         "line": 64
+        },
+        {
+         "label": "candidate only (AWS)",
+         "line": 103
+        },
+        {
+         "label": "mark_production",
+         "line": 79
+        }
+       ]
       },
       {
        "path": "platform/app/features/scoring/samples.py",
@@ -1061,9 +1176,18 @@ window.ARGUS_CODEMAP = {
       },
       {
        "path": "platform/app/features/knowledge/router.py",
-       "purpose": "Dataset overview, client documents, diagrams.",
+       "purpose": "Dataset overview, the database report and re-ingest, client documents, diagrams.",
        "glob": false,
-       "fns": []
+       "fns": [
+        {
+         "label": "database",
+         "line": 75
+        },
+        {
+         "label": "ingest",
+         "line": 88
+        }
+       ]
       }
      ]
     },
@@ -1161,9 +1285,14 @@ window.ARGUS_CODEMAP = {
       },
       {
        "path": "platform/app/infra/aws_serving.py",
-       "purpose": "SSM active-run parameter and the GPU host's install command.",
+       "purpose": "SSM active-run parameter and the GPU host's install command (SSM SendCommand: refresh.sh models).",
        "glob": false,
-       "fns": []
+       "fns": [
+        {
+         "label": "set_active_run",
+         "line": 19
+        }
+       ]
       },
       {
        "path": "platform/app/infra/fs.py",
@@ -1216,6 +1345,18 @@ window.ARGUS_CODEMAP = {
       {
        "path": "platform/tests/test_api.py",
        "purpose": "Every router: happy path and edge cases.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "platform/tests/test_dataset_db.py",
+       "purpose": "The Dataset page's database report and re-ingest (a stand-in dataset Lambda on Floci).",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "platform/tests/test_registry_handover.py",
+       "purpose": "Hand-overs waiting for the registrar and Register again (Floci S3 + Lambda).",
        "glob": false,
        "fns": []
       },
@@ -1297,12 +1438,12 @@ window.ARGUS_CODEMAP = {
     {
      "label": "hs.py pipeline(): a whole Hyperstack run",
      "path": "deploy/hyperstack/hs.py",
-     "line": 509
+     "line": 522
     },
     {
-     "label": "ops.py deploy(): code to AWS",
+     "label": "ops.py deploy(): plan + apply",
      "path": "deploy/ops.py",
-     "line": 569
+     "line": 735
     },
     {
      "label": "agent.py: runs the UI's actions",
@@ -1312,7 +1453,7 @@ window.ARGUS_CODEMAP = {
     {
      "label": "rehearse.py: AWS on your laptop (Floci)",
      "path": "deploy/local/rehearse.py",
-     "line": 277
+     "line": 339
     }
    ],
    "groups": [
@@ -1327,11 +1468,11 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "main",
-         "line": 577
+         "line": 590
         },
         {
          "label": "pipeline",
-         "line": 509
+         "line": 522
         },
         {
          "label": "create",
@@ -1359,7 +1500,7 @@ window.ARGUS_CODEMAP = {
         },
         {
          "label": "delete",
-         "line": 497
+         "line": 510
         },
         {
          "label": "files pushed",
@@ -1435,11 +1576,11 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "build trainer",
-         "line": 71
+         "line": 70
         },
         {
          "label": "prefetch models",
-         "line": 76
+         "line": 75
         }
        ]
       },
@@ -1454,7 +1595,7 @@ window.ARGUS_CODEMAP = {
         },
         {
          "label": "tmux",
-         "line": 80
+         "line": 85
         }
        ]
       },
@@ -1512,36 +1653,71 @@ window.ARGUS_CODEMAP = {
      "files": [
       {
        "path": "deploy/ops.py",
-       "purpose": "AWS command line: up, check, bootstrap, deploy, images, code, secrets, serve, register, retrain, user, status, down, audit.",
+       "purpose": "AWS command line: up, check, bootstrap, deploy, plan, apply, images, code, dataset, secrets, serve, register, retrain, user, status, down, audit.",
        "glob": false,
        "fns": [
         {
          "label": "bootstrap",
-         "line": 402
+         "line": 467
+        },
+        {
+         "label": "plan",
+         "line": 668
+        },
+        {
+         "label": "apply",
+         "line": 706
         },
         {
          "label": "deploy",
-         "line": 569
+         "line": 735
         },
         {
          "label": "build_push (ECR)",
-         "line": 444
+         "line": 529
         },
         {
          "label": "upload_code",
-         "line": 457
+         "line": 548
         },
         {
          "label": "run_refusal",
-         "line": 207
+         "line": 224
         },
         {
          "label": "serve",
-         "line": 628
+         "line": 774
+        },
+        {
+         "label": "register",
+         "line": 822
         },
         {
          "label": "retrain",
-         "line": 684
+         "line": 837
+        },
+        {
+         "label": "secrets",
+         "line": 631
+        },
+        {
+         "label": "seed_dataset (S3)",
+         "line": 569
+        },
+        {
+         "label": "load_database (Lambda)",
+         "line": 592
+        }
+       ]
+      },
+      {
+       "path": "deploy/dataset_bundle.py",
+       "purpose": "Builds the dataset Lambda's folder: handler, ingest.py, the SQL file, the pinned driver.",
+       "glob": false,
+       "fns": [
+        {
+         "label": "build",
+         "line": 62
         }
        ]
       },
@@ -1631,77 +1807,26 @@ window.ARGUS_CODEMAP = {
     },
     {
      "name": "AWS infrastructure (Terraform)",
-     "summary": "The whole AWS stack, as code.",
+     "summary": "The whole AWS stack as code: a thin root that composes 12 modules, one values file per environment.",
      "files": [
       {
-       "path": "deploy/terraform/versions.tf",
-       "purpose": "Pinned providers, S3 backend.",
+       "path": "deploy/terraform/main.tf",
+       "purpose": "The composition: the 12 modules in order, each given what it needs.",
        "glob": false,
-       "fns": []
+       "fns": [
+        {
+         "label": "network",
+         "line": 21
+        },
+        {
+         "label": "services",
+         "line": 183
+        }
+       ]
       },
       {
        "path": "deploy/terraform/variables.tf",
-       "purpose": "Every setting of the stack.",
-       "glob": false,
-       "fns": []
-      },
-      {
-       "path": "deploy/terraform/network.tf",
-       "purpose": "VPC, subnets, NAT, endpoints, security groups.",
-       "glob": false,
-       "fns": []
-      },
-      {
-       "path": "deploy/terraform/alb.tf",
-       "purpose": "HTTPS load balancer and the Cognito login (the only public entry).",
-       "glob": false,
-       "fns": []
-      },
-      {
-       "path": "deploy/terraform/ecs.tf",
-       "purpose": "ECR, SSM parameters, Fargate services (console, MLflow, stream), roles.",
-       "glob": false,
-       "fns": []
-      },
-      {
-       "path": "deploy/terraform/gpu.tf",
-       "purpose": "The g6.xlarge GPU host (Fraud Model API, vLLM, Redis).",
-       "glob": false,
-       "fns": []
-      },
-      {
-       "path": "deploy/terraform/kinesis.tf",
-       "purpose": "Transactions and decisions streams; Firehose to the audit bucket.",
-       "glob": false,
-       "fns": []
-      },
-      {
-       "path": "deploy/terraform/lambda.tf",
-       "purpose": "Registrar, retrain and weekly-report Lambdas; schedules; S3 trigger.",
-       "glob": false,
-       "fns": []
-      },
-      {
-       "path": "deploy/terraform/monitoring.tf",
-       "purpose": "SNS topics, alarms, dashboard.",
-       "glob": false,
-       "fns": []
-      },
-      {
-       "path": "deploy/terraform/rds.tf",
-       "purpose": "PostgreSQL for MLflow.",
-       "glob": false,
-       "fns": []
-      },
-      {
-       "path": "deploy/terraform/secrets.tf",
-       "purpose": "Secrets Manager: app secrets and training secrets.",
-       "glob": false,
-       "fns": []
-      },
-      {
-       "path": "deploy/terraform/storage.tf",
-       "purpose": "KMS, the four buckets, the upload-only hand-over user.",
+       "purpose": "Every setting of the stack, with descriptions and validation.",
        "glob": false,
        "fns": []
       },
@@ -1712,37 +1837,32 @@ window.ARGUS_CODEMAP = {
        "fns": []
       },
       {
+       "path": "deploy/terraform/versions.tf",
+       "purpose": "Pinned Terraform and providers; the S3 state backend.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "deploy/terraform/providers.tf",
+       "purpose": "The AWS provider and the tags every resource gets.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "deploy/terraform/environments/prod.tfvars",
+       "purpose": "Production's values (reviewed in git).",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "deploy/terraform/environments/local.tfvars",
+       "purpose": "The local rehearsal's values (Floci).",
+       "glob": false,
+       "fns": []
+      },
+      {
        "path": "deploy/terraform/bootstrap/main.tf",
-       "purpose": "State bucket and the GitHub deploy role.",
-       "glob": false,
-       "fns": []
-      },
-      {
-       "path": "deploy/terraform/templates/gpu_user_data.sh.tftpl",
-       "purpose": "GPU host first boot: compose file, refresh script, systemd timers.",
-       "glob": false,
-       "fns": []
-      },
-      {
-       "path": "deploy/terraform/templates/gpu_compose.yml.tftpl",
-       "purpose": "The GPU host's services.",
-       "glob": false,
-       "fns": []
-      },
-      {
-       "path": "deploy/terraform/templates/gpu_refresh.sh.tftpl",
-       "purpose": "refresh.sh: images, models, the active run, every 5 min.",
-       "glob": false,
-       "fns": [
-        {
-         "label": "apply_run",
-         "line": 74
-        }
-       ]
-      },
-      {
-       "path": "deploy/terraform/templates/outputs_sync.sh",
-       "purpose": "The console's sidecar: run reports from S3 every 60 s.",
+       "purpose": "State bucket and the scoped GitHub deploy role (plan and apply environments).",
        "glob": false,
        "fns": []
       },
@@ -1755,11 +1875,176 @@ window.ARGUS_CODEMAP = {
      ]
     },
     {
+     "name": "Terraform modules",
+     "summary": "One module per concern: main.tf, variables.tf, outputs.tf each.",
+     "files": [
+      {
+       "path": "deploy/terraform/modules/network/",
+       "purpose": "VPC, subnets, flow logs, NAT, endpoints, security groups and the rules between them (gpu-mlflow: the GPU host reads MLflow's production alias).",
+       "glob": true,
+       "fns": []
+      },
+      {
+       "path": "deploy/terraform/modules/storage/",
+       "purpose": "KMS key, the four buckets (access logs, lifecycles, Object Lock), the upload-only hand-over user.",
+       "glob": true,
+       "fns": []
+      },
+      {
+       "path": "deploy/terraform/modules/config/",
+       "purpose": "Secrets Manager (app and training secrets), the SSM parameters.",
+       "glob": true,
+       "fns": []
+      },
+      {
+       "path": "deploy/terraform/modules/database/",
+       "purpose": "PostgreSQL: the MLflow database and the dataset database argus_data.",
+       "glob": true,
+       "fns": []
+      },
+      {
+       "path": "deploy/terraform/modules/streaming/",
+       "purpose": "Transactions and decisions streams; Firehose to the audit bucket.",
+       "glob": true,
+       "fns": []
+      },
+      {
+       "path": "deploy/terraform/modules/notifications/",
+       "purpose": "SNS topics: alerts and operator actions.",
+       "glob": true,
+       "fns": []
+      },
+      {
+       "path": "deploy/terraform/modules/edge/",
+       "purpose": "WAF, HTTPS load balancer, certificate, Cognito login (the only public entry).",
+       "glob": true,
+       "fns": []
+      },
+      {
+       "path": "deploy/terraform/modules/registry/",
+       "purpose": "ECR repositories (immutable tags, scanned on push).",
+       "glob": true,
+       "fns": []
+      },
+      {
+       "path": "deploy/terraform/modules/gpu_host/main.tf",
+       "purpose": "The g6.xlarge GPU host (Fraud Model API, vLLM, Redis); its role writes only the active-run parameter (MLflow promotion).",
+       "glob": false,
+       "fns": [
+        {
+         "label": "ssm:PutParameter",
+         "line": 55
+        }
+       ]
+      },
+      {
+       "path": "deploy/terraform/modules/gpu_host/variables.tf",
+       "purpose": "The GPU host's inputs.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "deploy/terraform/modules/gpu_host/outputs.tf",
+       "purpose": "Instance id, address, log group.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "deploy/terraform/modules/gpu_host/templates/gpu_user_data.sh.tftpl",
+       "purpose": "GPU host first boot: compose file, refresh script, systemd timers.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "deploy/terraform/modules/gpu_host/templates/gpu_compose.yml.tftpl",
+       "purpose": "The GPU host's services.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "deploy/terraform/modules/gpu_host/templates/gpu_refresh.sh.tftpl",
+       "purpose": "refresh.sh, every 5 min: images, models, MLflow's production alias (promote: a candidate only, tagged on the version), the active run.",
+       "glob": false,
+       "fns": [
+        {
+         "label": "sync_s3",
+         "line": 95
+        },
+        {
+         "label": "promote",
+         "line": 106
+        },
+        {
+         "label": "apply_run",
+         "line": 145
+        }
+       ]
+      },
+      {
+       "path": "deploy/terraform/modules/functions/main.tf",
+       "purpose": "Registrar, retrain, weekly-report and dataset Lambdas; schedules; S3 trigger.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "deploy/terraform/modules/functions/variables.tf",
+       "purpose": "The functions' inputs.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "deploy/terraform/modules/functions/outputs.tf",
+       "purpose": "Function names and ARNs.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "deploy/terraform/modules/services/main.tf",
+       "purpose": "ECS Fargate services (console, MLflow, stream), task roles, Cloud Map. The console may invoke the retrain, dataset and registrar Lambdas and move the active run (SSM).",
+       "glob": false,
+       "fns": [
+        {
+         "label": "ARGUS_REGISTRAR_FUNCTION",
+         "line": 278
+        },
+        {
+         "label": "ssm:SendCommand",
+         "line": 79
+        }
+       ]
+      },
+      {
+       "path": "deploy/terraform/modules/services/variables.tf",
+       "purpose": "The services' inputs.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "deploy/terraform/modules/services/outputs.tf",
+       "purpose": "Cluster, services, log groups.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "deploy/terraform/modules/services/templates/outputs_sync.sh",
+       "purpose": "The console's sidecar: run reports from S3 every 60 s.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "deploy/terraform/modules/monitoring/",
+       "purpose": "CloudWatch alarms and the dashboard.",
+       "glob": true,
+       "fns": []
+      }
+     ]
+    },
+    {
      "name": "AWS Lambdas",
      "summary": "Code that runs inside AWS on events and schedules.",
      "files": [
       {
-       "path": "deploy/terraform/lambda/registrar.py",
+       "path": "deploy/terraform/modules/functions/src/registrar.py",
        "purpose": "A bundle arrives: verify sha256 → copy → register in MLflow → notify.",
        "glob": false,
        "fns": [
@@ -1778,29 +2063,40 @@ window.ARGUS_CODEMAP = {
        ]
       },
       {
-       "path": "deploy/terraform/lambda/retrain.py",
+       "path": "deploy/terraform/modules/functions/src/retrain.py",
        "purpose": "Start, list, stop and reap Hyperstack training VMs.",
        "glob": false,
        "fns": [
         {
          "label": "handler",
-         "line": 384
+         "line": 396
         },
         {
          "label": "start",
-         "line": 245
+         "line": 253
         },
         {
          "label": "reap",
-         "line": 371
+         "line": 383
         }
        ]
       },
       {
-       "path": "deploy/terraform/lambda/weekly_report.py",
+       "path": "deploy/terraform/modules/functions/src/weekly_report.py",
        "purpose": "The weekly performance e-mail from CloudWatch (MLOPS-03).",
        "glob": false,
        "fns": []
+      },
+      {
+       "path": "deploy/terraform/modules/functions/src/dataset.py",
+       "purpose": "Ingest (or re-ingest) the dataset from S3 into RDS argus_data; report it.",
+       "glob": false,
+       "fns": [
+        {
+         "label": "handler",
+         "line": 30
+        }
+       ]
       }
      ]
     },
@@ -1810,36 +2106,52 @@ window.ARGUS_CODEMAP = {
      "files": [
       {
        "path": "deploy/local/rehearse.py",
-       "purpose": "Terraform on Floci, the stream, ~20 checks, destroy, down.",
+       "purpose": "Terraform on Floci, the dataset into RDS, the hand-over and MLflow approval (S4a), the stream, training from the console (training, S4b), every check, destroy, down.",
        "glob": false,
        "fns": [
         {
          "label": "start_emulator",
-         "line": 242
+         "line": 304
         },
         {
          "label": "apply_stack",
-         "line": 277
+         "line": 339
+        },
+        {
+         "label": "handover_flow",
+         "line": 445
+        },
+        {
+         "label": "mlflow_promotion",
+         "line": 537
         },
         {
          "label": "run_stream",
-         "line": 302
+         "line": 580
         },
         {
          "label": "traffic",
-         "line": 325
+         "line": 598
+        },
+        {
+         "label": "training_flow",
+         "line": 773
+        },
+        {
+         "label": "console_promotions",
+         "line": 751
         },
         {
          "label": "verify",
-         "line": 341
+         "line": 866
         },
         {
          "label": "destroy",
-         "line": 346
+         "line": 871
         },
         {
          "label": "down",
-         "line": 370
+         "line": 896
         }
        ]
       },
@@ -1850,7 +2162,7 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "verify",
-         "line": 143
+         "line": 501
         }
        ]
       },
@@ -1869,6 +2181,18 @@ window.ARGUS_CODEMAP = {
       {
        "path": "deploy/local/dockerclean.py",
        "purpose": "Removes containers together with their volumes.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "deploy/local/hyperstack_standin.py",
+       "purpose": "A stand-in for Hyperstack's API (rehearse.py training): Hyperstack is never called.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "deploy/local/vm/Dockerfile",
+       "purpose": "The stand-in training VM: runs the retrain Lambda's cloud-init unchanged on this GPU.",
        "glob": false,
        "fns": []
       }
@@ -1893,6 +2217,12 @@ window.ARGUS_CODEMAP = {
       {
        "path": "deploy/tests/test_ops.py",
        "purpose": "ops.py: settings, allow-list, serve refusals, AWS commands.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "deploy/tests/test_terraform.py",
+       "purpose": "The stack's shape: modules, environment values, S3 state, plan → review → apply, scoped deploy role.",
        "glob": false,
        "fns": []
       },
@@ -1933,6 +2263,12 @@ window.ARGUS_CODEMAP = {
        "fns": []
       },
       {
+       "path": "deploy/tests/test_promote.py",
+       "purpose": "The GPU host's MLflow approval (production alias -> active run), against Floci SSM.",
+       "glob": false,
+       "fns": []
+      },
+      {
        "path": "deploy/tests/test_scripts.py",
        "purpose": "Every shell script run for real under bash.",
        "glob": false,
@@ -1941,6 +2277,18 @@ window.ARGUS_CODEMAP = {
       {
        "path": "deploy/tests/test_explorer.py",
        "purpose": "This explorer stays complete and its code links stay valid.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "deploy/tests/test_dataset_lambda.py",
+       "purpose": "The SQL file, the bundle, and the dataset Lambda against Floci RDS: load, keep, re-ingest, refusals.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "deploy/tests/test_one_data_source.py",
+       "purpose": "Guard: the repository names one data source only.",
        "glob": false,
        "fns": []
       }
@@ -2344,17 +2692,17 @@ window.ARGUS_CODEMAP = {
      "summary": "Download, load and build.",
      "files": [
       {
-       "path": "training/argus_ft/supabase_data.py",
-       "purpose": "Downloads the dataset: bucket → data/raw, tables → data/db.",
+       "path": "training/argus_ft/dataset.py",
+       "purpose": "Prepares the dataset from argus_sample_data: files → data/raw, tables → data/db.",
        "glob": false,
        "fns": [
         {
          "label": "sync",
-         "line": 141
+         "line": 193
         },
         {
          "label": "fetch_tables",
-         "line": 123
+         "line": 166
         }
        ]
       },
@@ -2544,8 +2892,14 @@ window.ARGUS_CODEMAP = {
        "fns": []
       },
       {
+       "path": "training/tests/test_dataset.py",
+       "purpose": "argus_sample_data → data/raw and data/db: the same files and tables, fingerprinted.",
+       "glob": false,
+       "fns": []
+      },
+      {
        "path": "training/tests/test_dataset_presence.py",
-       "purpose": "A fresh machine downloads the dataset even with --no-sync.",
+       "purpose": "A fresh machine prepares the dataset even with --no-sync.",
        "glob": false,
        "fns": []
       },
@@ -2770,6 +3124,12 @@ window.ARGUS_CODEMAP = {
        "fns": []
       },
       {
+       "path": "scoring_api/argus_api/audit_archive.py",
+       "purpose": "Ships the audit log's new lines to the S3 audit bucket (every 5 min on the GPU host).",
+       "glob": false,
+       "fns": []
+      },
+      {
        "path": "scoring_api/argus_api/drift.py",
        "purpose": "Daily PSI against the run's reference; to CloudWatch.",
        "glob": false,
@@ -2844,6 +3204,12 @@ window.ARGUS_CODEMAP = {
       {
        "path": "scoring_api/tests/test_drift_publish.py",
        "purpose": "Drift metrics reach CloudWatch (on Floci).",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "scoring_api/tests/test_audit_archive.py",
+       "purpose": "Audit lines shipped once each, across rotations.",
        "glob": false,
        "fns": []
       }
@@ -3061,8 +3427,8 @@ window.ARGUS_CODEMAP = {
      "name": "A100 VM"
     },
     {
-     "id": "supa",
-     "name": "Supabase"
+     "id": "hf",
+     "name": "Hugging Face"
     },
     {
      "id": "s3",
@@ -3080,7 +3446,7 @@ window.ARGUS_CODEMAP = {
      "title": "Start: refuse if a local run of that name exists",
      "detail": "pipeline() reads the run name from the profile and stops before any VM is created if training/outputs/<run> exists.",
      "path": "deploy/hyperstack/hs.py",
-     "line": 509
+     "line": 522
     },
     {
      "from": "you",
@@ -3102,7 +3468,7 @@ window.ARGUS_CODEMAP = {
      "from": "you",
      "to": "vm",
      "title": "Push the code",
-     "detail": "A tarball of docker-compose.yml, training/ and deploy/hyperstack, plus only the listed .env keys.",
+     "detail": "A tarball of docker-compose.yml, training/, deploy/hyperstack and the dataset (argus_sample_data/data), plus only the listed .env keys.",
      "path": "deploy/hyperstack/hs.py",
      "line": 66
     },
@@ -3120,15 +3486,15 @@ window.ARGUS_CODEMAP = {
      "title": "Set up the VM",
      "detail": "setup_vm.sh: Docker and NVIDIA checks, then builds the trainer image.",
      "path": "deploy/hyperstack/setup_vm.sh",
-     "line": 71
+     "line": 70
     },
     {
      "from": "vm",
-     "to": "supa",
-     "title": "Download data and models",
-     "detail": "The dataset from Supabase, then every model the profile uses, so GPU time is not spent downloading.",
+     "to": "hf",
+     "title": "Prepare data, download models",
+     "detail": "The dataset (pushed with the code) prepared into training/data, then every model the profile uses, so GPU time is not spent downloading.",
      "path": "deploy/hyperstack/setup_vm.sh",
-     "line": 76
+     "line": 75
     },
     {
      "from": "you",
@@ -3176,7 +3542,15 @@ window.ARGUS_CODEMAP = {
      "title": "Delete the VM",
      "detail": "Billing stops. Kept only with --keep-vm, or if the run could be neither uploaded nor downloaded.",
      "path": "deploy/hyperstack/hs.py",
-     "line": 497
+     "line": 510
+    },
+    {
+     "from": "out",
+     "to": "s3",
+     "title": "Hand over later (S4a)",
+     "detail": "A run trained before the AWS stack existed: hs.py handover <run> sends the laptop copy with the upload-only key, bundle.json last. The registrar takes it from there; everything after is in the AWS console.",
+     "path": "deploy/hyperstack/hs.py",
+     "line": 475
     }
    ]
   },
@@ -3194,8 +3568,8 @@ window.ARGUS_CODEMAP = {
      "name": "config.py"
     },
     {
-     "id": "supa",
-     "name": "Supabase"
+     "id": "kit",
+     "name": "argus_sample_data"
     },
     {
      "id": "stage",
@@ -3221,9 +3595,9 @@ window.ARGUS_CODEMAP = {
     },
     {
      "from": "cli",
-     "to": "supa",
-     "title": "Download the dataset",
-     "detail": "Skipped with --no-sync, except on a fresh machine with no data.",
+     "to": "kit",
+     "title": "Prepare the dataset",
+     "detail": "Checked against the manifest and converted into data/raw and data/db; skipped with --no-sync, except on a fresh machine with no data.",
      "path": "training/argus_ft/pipeline.py",
      "line": 154
     },
@@ -3526,7 +3900,7 @@ window.ARGUS_CODEMAP = {
   {
    "id": "aws",
    "title": "Shipping to AWS and putting a model live",
-   "trigger": "git push main · ops.py deploy · ops.py serve <run>",
+   "trigger": "git push main · ops.py deploy · console: Registry → Promote (or the production alias in MLflow, or ops.py serve <run>)",
    "actors": [
     {
      "id": "gh",
@@ -3545,6 +3919,14 @@ window.ARGUS_CODEMAP = {
      "name": "registrar Lambda"
     },
     {
+     "id": "con",
+     "name": "AWS console"
+    },
+    {
+     "id": "mlf",
+     "name": "MLflow"
+    },
+    {
      "id": "gpu",
      "name": "GPU host"
     }
@@ -3554,9 +3936,9 @@ window.ARGUS_CODEMAP = {
      "from": "gh",
      "to": "ops",
      "title": "Push to main",
-     "detail": "deploy.yml runs every test, then ops.py deploy.",
+     "detail": "deploy.yml runs every test, plans (images, saved plan, Checkov), waits for a reviewer, then applies that plan.",
      "path": ".github/workflows/deploy.yml",
-     "line": 58
+     "line": 60
     },
     {
      "from": "ops",
@@ -3564,62 +3946,102 @@ window.ARGUS_CODEMAP = {
      "title": "Images and code",
      "detail": "Four images to ECR; the code tarball to S3 (the GPU host builds the API from it).",
      "path": "deploy/ops.py",
-     "line": 457
+     "line": 548
     },
     {
      "from": "ops",
      "to": "aws",
      "title": "terraform apply",
-     "detail": "The whole stack, then wait until the services are stable.",
+     "detail": "The whole stack, then the code, the dataset, the training secret (.env's Hyperstack key); wait until the services are stable.",
      "path": "deploy/ops.py",
-     "line": 569
+     "line": 735
     },
     {
      "from": "aws",
      "to": "reg",
      "title": "A model bundle lands",
-     "detail": "When bundle.json reaches handover/<run>/, the registrar Lambda starts.",
-     "path": "deploy/terraform/lambda/registrar.py",
+     "detail": "When bundle.json reaches handover/<run>/ (the VM's upload, or hs.py handover from a laptop copy), its S3 event starts the registrar Lambda.",
+     "path": "deploy/terraform/modules/functions/src/registrar.py",
      "line": 139
     },
     {
      "from": "reg",
-     "to": "aws",
+     "to": "mlf",
      "title": "Verify, copy, register",
-     "detail": "Every sha256 checked, copied to models/<run>/, registered in MLflow. Any mismatch: nothing copied.",
-     "path": "deploy/terraform/lambda/registrar.py",
+     "detail": "Every sha256 checked, copied to models/<run>/, registered in MLflow as a version of argus-fraud (tags run, status), e-mailed. Any mismatch: nothing copied.",
+     "path": "deploy/terraform/modules/functions/src/registrar.py",
      "line": 111
     },
     {
-     "from": "ops",
-     "to": "ops",
+     "from": "con",
+     "to": "reg",
+     "title": "Register again",
+     "detail": "A hand-over the registrar rejected stays listed (Registry → Hand-overs waiting for the registrar); Register again invokes the same Lambda asynchronously (ops.py register does the same).",
+     "path": "platform/app/features/registry/router.py",
+     "line": 106
+    },
+    {
+     "from": "con",
+     "to": "con",
+     "title": "Promote (two people)",
+     "detail": "Registry → Promote on a version: in production a second signed-in user approves on the Approvals page. The version's run tag names the run.",
+     "path": "platform/app/features/registry/router.py",
+     "line": 51
+    },
+    {
+     "from": "con",
+     "to": "con",
      "title": "Only a candidate",
-     "detail": "ops.py serve refuses test, unverified and rejected runs.",
-     "path": "deploy/ops.py",
-     "line": 207
+     "detail": "On AWS the console judges the run from its synced report before it asks the Fraud Model API: test, unverified and rejected runs get 409.",
+     "path": "platform/app/features/scoring/router.py",
+     "line": 103
+    },
+    {
+     "from": "con",
+     "to": "gpu",
+     "title": "Record it, install it",
+     "detail": "The SSM active-run parameter; when the GPU host does not have the run yet, SSM SendCommand runs refresh.sh models there (202 installing).",
+     "path": "platform/app/infra/aws_serving.py",
+     "line": 19
+    },
+    {
+     "from": "con",
+     "to": "mlf",
+     "title": "The production alias",
+     "detail": "The version that now serves gets MLflow's production alias (best effort: the run is live either way). Scoring → Activate moves it too.",
+     "path": "platform/app/features/scoring/router.py",
+     "line": 79
+    },
+    {
+     "from": "mlf",
+     "to": "gpu",
+     "title": "Or: the alias set in MLflow",
+     "detail": "refresh.sh's promote() reads the production alias every 5 min: a candidate's run becomes the active run (ssm put-parameter), anything else is refused; the version is tagged promotion. Once per alias move.",
+     "path": "deploy/terraform/modules/gpu_host/templates/gpu_refresh.sh.tftpl",
+     "line": 106
     },
     {
      "from": "ops",
      "to": "gpu",
-     "title": "Put it live",
-     "detail": "SSM active-run parameter, then the GPU host refreshes through SSM Run Command.",
+     "title": "Or: the command line",
+     "detail": "ops.py serve <run>: the same candidate rule (run_refusal), the SSM parameter and refresh.sh through SSM, then waits for health. It does not move the MLflow alias.",
      "path": "deploy/ops.py",
-     "line": 628
+     "line": 774
     },
     {
      "from": "gpu",
      "to": "gpu",
      "title": "Refresh",
-     "detail": "Syncs the run from S3 and starts scoring, Redis and vLLM. A timer runs this every 5 min.",
-     "path": "deploy/terraform/templates/gpu_refresh.sh.tftpl",
-     "line": 74
+     "detail": "Syncs the run from S3 and starts scoring, Redis and vLLM. A timer runs this every 5 min, and the active run survives a restart.",
+     "path": "deploy/terraform/modules/gpu_host/templates/gpu_refresh.sh.tftpl",
+     "line": 145
     }
    ]
   },
   {
    "id": "awstrain",
-   "title": "Training from the AWS console",
-   "trigger": "AWS console: Launch → Train on Hyperstack (or the monthly schedule)",
+   "title": "Training from the AWS console (S4b)",
+   "trigger": "AWS console: Launch → Train on Hyperstack (or ops.py retrain start, or the monthly schedule)",
    "actors": [
     {
      "id": "page",
@@ -3644,6 +4066,10 @@ window.ARGUS_CODEMAP = {
     {
      "id": "s3",
      "name": "S3 models bucket"
+    },
+    {
+     "id": "reg",
+     "name": "registrar Lambda"
     }
    ],
    "steps": [
@@ -3669,31 +4095,47 @@ window.ARGUS_CODEMAP = {
      "title": "Invoke start",
      "detail": "The console never holds the Hyperstack key.",
      "path": "platform/app/features/training_vm/router.py",
-     "line": 89
+     "line": 97
     },
     {
      "from": "lam",
      "to": "hsapi",
      "title": "Create the VM",
-     "detail": "Profile, quoted overrides, a flavor from the Terraform allowlist, resume only with a kept partial.tar; presigned code, env and run in cloud-init.",
-     "path": "deploy/terraform/lambda/retrain.py",
-     "line": 245
+     "detail": "Profile, quoted overrides, a flavor from the Terraform allowlist, resume only with a kept partial.tar; presigned code, dataset and .env (the upload-only key, never the Hyperstack key) in cloud-init.",
+     "path": "deploy/terraform/modules/functions/src/retrain.py",
+     "line": 253
     },
     {
      "from": "vm",
      "to": "s3",
      "title": "Train and hand over",
-     "detail": "bundle.json on success (the registrar registers it); partial.tar and FAILED on failure.",
+     "detail": "Progress to handover/<run>/live/ every minute (shown on Runs); bundle.json on success; partial.tar and FAILED on failure.",
      "path": "deploy/hyperstack/train.sh",
-     "line": 71
+     "line": 76
+    },
+    {
+     "from": "s3",
+     "to": "reg",
+     "title": "Registered by itself",
+     "detail": "bundle.json's S3 event starts the registrar: sha256 of every file, models/<run>/, MLflow argus-fraud, e-mail.",
+     "path": "deploy/terraform/modules/functions/src/registrar.py",
+     "line": 139
+    },
+    {
+     "from": "page",
+     "to": "plat",
+     "title": "Promote it",
+     "detail": "Registry → Promote (a second user approves in production): the same path as every promotion, a candidate only (see Shipping to AWS).",
+     "path": "frontend/src/features/registry/RegistryPage.tsx",
+     "line": 19
     },
     {
      "from": "lam",
      "to": "hsapi",
      "title": "Reap",
      "detail": "Every 30 min: finished, failed or overrun VMs; laptop VMs once their run is safe in S3 and the grace period passed (never a kept VM or an unsaved run).",
-     "path": "deploy/terraform/lambda/retrain.py",
-     "line": 371
+     "path": "deploy/terraform/modules/functions/src/retrain.py",
+     "line": 383
     }
    ]
   },
@@ -3777,7 +4219,7 @@ window.ARGUS_CODEMAP = {
   {
    "id": "rehearsal",
    "title": "The local AWS rehearsal (Floci)",
-   "trigger": ".\\argus.ps1 aws-local up",
+   "trigger": ".\\argus.ps1 aws-local up [--keep] · aws-local training · verify · destroy · down",
    "actors": [
     {
      "id": "you",
@@ -3792,8 +4234,20 @@ window.ARGUS_CODEMAP = {
      "name": "Terraform"
     },
     {
+     "id": "mlf",
+     "name": "MLflow task"
+    },
+    {
      "id": "stream",
      "name": "stream task"
+    },
+    {
+     "id": "con",
+     "name": "console task"
+    },
+    {
+     "id": "vm",
+     "name": "VM stand-in"
     },
     {
      "id": "checks",
@@ -3807,7 +4261,7 @@ window.ARGUS_CODEMAP = {
      "title": "Start the emulator",
      "detail": "floci/floci on 127.0.0.1:4566, with its web console on :4500.",
      "path": "deploy/local/rehearse.py",
-     "line": 242
+     "line": 304
     },
     {
      "from": "you",
@@ -3815,7 +4269,7 @@ window.ARGUS_CODEMAP = {
      "title": "Apply the real Terraform",
      "detail": "The same deploy/terraform, with every endpoint pointed at Floci; a second plan must change nothing.",
      "path": "deploy/local/rehearse.py",
-     "line": 277
+     "line": 339
     },
     {
      "from": "tf",
@@ -3827,11 +4281,35 @@ window.ARGUS_CODEMAP = {
     },
     {
      "from": "you",
+     "to": "floci",
+     "title": "The dataset into the database",
+     "detail": "ingest.py puts the dataset into the data bucket; the dataset Lambda loads it into Floci's RDS three times (load, keep, re-ingest).",
+     "path": "deploy/local/rehearse.py",
+     "line": 401
+    },
+    {
+     "from": "you",
+     "to": "floci",
+     "title": "Hand-over (S4a)",
+     "detail": "hs.py handover sends a laptop run with the upload-only key; its S3 event starts the registrar Lambda by itself (MLflow runs from its task definition); the GPU host's own model sync and bundle check run on the copy.",
+     "path": "deploy/local/rehearse.py",
+     "line": 445
+    },
+    {
+     "from": "you",
+     "to": "mlf",
+     "title": "MLflow approval",
+     "detail": "The production alias on the run's version, then refresh.sh's own promote() twice: the first pass acts (a test run is refused and tagged), the second does nothing.",
+     "path": "deploy/local/rehearse.py",
+     "line": 537
+    },
+    {
+     "from": "you",
      "to": "stream",
      "title": "Run the stream",
      "detail": "The stream task as ECS would run it, against the emulator.",
      "path": "deploy/local/rehearse.py",
-     "line": 302
+     "line": 580
     },
     {
      "from": "you",
@@ -3839,23 +4317,144 @@ window.ARGUS_CODEMAP = {
      "title": "Traffic",
      "detail": "Real payments, a blocklisted device and an attack wave.",
      "path": "deploy/local/rehearse.py",
-     "line": 325
+     "line": 598
     },
     {
      "from": "checks",
      "to": "floci",
      "title": "Verify",
-     "detail": "About twenty checks: alarms, Lambdas, Kinesis, SNS alert, CloudWatch metrics, IAM.",
+     "detail": "Every check must PASS: the stack, alarms, Lambdas, the dataset in S3 and RDS, the hand-over and approval, Kinesis, the SNS alert, CloudWatch metrics, IAM (and, after training, the console's training).",
      "path": "deploy/local/inside.py",
-     "line": 143
+     "line": 501
+    },
+    {
+     "from": "you",
+     "to": "con",
+     "title": "Training from the console (S4b)",
+     "detail": "rehearse.py training, after up --keep and unserve: the console task's Train on Hyperstack → the retrain Lambda → a stand-in for Hyperstack's API (Hyperstack is never called).",
+     "path": "deploy/local/rehearse.py",
+     "line": 773
+    },
+    {
+     "from": "con",
+     "to": "vm",
+     "title": "The VM runs cloud-init",
+     "detail": "A stand-in container (Ubuntu 22.04, Docker, NVIDIA toolkit) runs the Lambda's cloud-init unchanged: setup_vm.sh, train.sh (smoke, on this GPU), upload.sh → the registrar → MLflow.",
+     "path": "deploy/local/rehearse.py",
+     "line": 690
+    },
+    {
+     "from": "con",
+     "to": "mlf",
+     "title": "Promote and Activate refused",
+     "detail": "The console's Promote and Activate, called as its buttons call them: both test runs refused, neither SSM nor the alias moves. Then the reaper deletes the VM.",
+     "path": "deploy/local/rehearse.py",
+     "line": 751
     },
     {
      "from": "you",
      "to": "tf",
      "title": "Destroy and clean up",
-     "detail": "terraform destroy, check nothing is left, then remove containers, networks and volumes.",
+     "detail": "terraform destroy, check nothing is left, then remove containers, networks, volumes and images.",
      "path": "deploy/local/rehearse.py",
-     "line": 346
+     "line": 871
+    }
+   ]
+  },
+  {
+   "id": "dataset",
+   "title": "Ingesting the dataset (S3 → RDS)",
+   "trigger": "ops.py up / deploy · ops.py dataset [--force] · AWS console: Dataset → Ingest / Re-ingest",
+   "actors": [
+    {
+     "id": "ops",
+     "name": "ops.py"
+    },
+    {
+     "id": "ing",
+     "name": "ingest.py"
+    },
+    {
+     "id": "s3",
+     "name": "S3 data bucket"
+    },
+    {
+     "id": "lam",
+     "name": "dataset Lambda"
+    },
+    {
+     "id": "db",
+     "name": "RDS argus_data"
+    },
+    {
+     "id": "page",
+     "name": "Dataset page"
+    }
+   ],
+   "steps": [
+    {
+     "from": "ops",
+     "to": "ing",
+     "title": "Check the files",
+     "detail": "Every file against the manifest's sha256, every shard's row count, the data-quality rules. Nothing is uploaded if one fails.",
+     "path": "argus_sample_data/ingest.py",
+     "line": 134
+    },
+    {
+     "from": "ing",
+     "to": "s3",
+     "title": "Upload",
+     "detail": "dataset/<version>/data/..., the archive, then dataset/current.json last; verify reads it all back.",
+     "path": "argus_sample_data/ingest.py",
+     "line": 238
+    },
+    {
+     "from": "ops",
+     "to": "lam",
+     "title": "Invoke the ingest",
+     "detail": "{action: ingest, force}; waits for the report (up to 15 min).",
+     "path": "deploy/ops.py",
+     "line": 592
+    },
+    {
+     "from": "lam",
+     "to": "db",
+     "title": "Create the database and tables",
+     "detail": "CREATE DATABASE argus_data if missing, then the create section of the SQL file (IF NOT EXISTS).",
+     "path": "deploy/terraform/modules/functions/src/dataset.py",
+     "line": 30
+    },
+    {
+     "from": "lam",
+     "to": "s3",
+     "title": "Read current.json and the shards",
+     "detail": "The version to load; a new version (or --force) first runs the reset section.",
+     "path": "argus_sample_data/ingest.py",
+     "line": 313
+    },
+    {
+     "from": "lam",
+     "to": "db",
+     "title": "Load every table",
+     "detail": "COPY each CSV shard into a staging table, then INSERT ... ON CONFLICT DO NOTHING: rows already there are kept.",
+     "path": "argus_sample_data/ingest.py",
+     "line": 390
+    },
+    {
+     "from": "lam",
+     "to": "db",
+     "title": "Lock down, check, log",
+     "detail": "Read-only role argus_reader; the data-quality checks; rows per table against the manifest; one row in ingest_runs.",
+     "path": "argus_sample_data/ingest.py",
+     "line": 444
+    },
+    {
+     "from": "page",
+     "to": "lam",
+     "title": "See it, re-ingest it",
+     "detail": "The Dataset page reads the report live; mlops can ingest or re-ingest (a reason is recorded in the change log).",
+     "path": "frontend/src/features/data/DatabaseCard.tsx",
+     "line": 90
     }
    ]
   }

@@ -1,0 +1,8 @@
+# The database steps of ingest.py (create, load, lockdown, checks, report, reset, database): the PostgreSQL driver.
+# Pure Python, so the same files run on any machine and inside the dataset Lambda (ops.py bundles them into its zip).
+# The file steps (check, pack, upload, verify) need nothing but Python and the AWS CLI.
+pg8000==1.31.8
+scramp==1.5.0
+asn1crypto==1.5.1
+python-dateutil==2.9.0.post0   # < 3: the version boto3 (botocore) needs too, also inside the Lambda
+six==1.17.0

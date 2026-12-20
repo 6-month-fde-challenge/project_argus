@@ -8,9 +8,10 @@
 #
 #  1. checks: NVIDIA GPU, free disk
 #  2. Docker Engine + compose plugin + NVIDIA Container Toolkit (skipped when present), tmux, curl
-#  3. .env: SUPABASE_URL / SUPABASE_KEY must be filled (HF_TOKEN for prod); the S3 hand-over settings are optional
+#  3. .env (HF_TOKEN optional; the S3 hand-over settings are optional) and the dataset argus_sample_data/data present
 #  4. the training image
-#  5. data from Supabase, and every model of the profile pre-downloaded (gated access checked first),
+#  5. the dataset prepared (argus_sample_data -> training/data), and every model of the profile pre-downloaded (gated
+#     access checked first),
 #     so paid GPU time is never spent downloading
 set -euo pipefail
 source "$(dirname "$0")/../common.sh"
@@ -55,10 +56,8 @@ ok "$($DOCKER --version | cut -d, -f1), $($DOCKER compose version --short) and G
 step "3/5 .env"
 [ -f .env ] || { touch .env; chmod 600 .env; }
 [ -O .env ] || $SUDO chown "$USER": .env
-if [ -z "$(env_get SUPABASE_URL)" ] || env_get SUPABASE_URL | grep -q "<project-ref>"; then
-  die "fill SUPABASE_URL and SUPABASE_KEY in $ROOT/.env (nano .env), then re-run"
-fi
-[ -n "$(env_get SUPABASE_KEY)" ] || die "SUPABASE_KEY is empty in $ROOT/.env"
+[ -f argus_sample_data/data/manifest.json ] \
+  || die "no dataset in $ROOT/argus_sample_data/data (hs.py pushes it with the code; a console-started VM downloads it)"
 [ -n "$(env_get ARGUS_PROFILE)" ] || env_set ARGUS_PROFILE "$PROFILE"
 if [ -n "$(env_get ARGUS_MODEL_BUCKET)" ] && [ -n "$(env_get ARGUS_HANDOVER_KEY_ID)" ]; then
   ok "S3 hand-over set (s3://$(env_get ARGUS_MODEL_BUCKET)/handover/): finished runs are uploaded to AWS"
@@ -72,7 +71,7 @@ compose build trainer
 ok "image: $($DOCKER images --filter reference='argus-training' --format '{{.Repository}}:{{.Tag}} {{.Size}}' | head -1)"
 
 step "5/5 data and model weights"
-compose run --rm --no-deps -T trainer python -c "from argus_ft.supabase_data import fetch_tables, sync; sync('data/raw'); fetch_tables('data/db')"
+compose run --rm --no-deps -T trainer python -m argus_ft.dataset
 compose run --rm --no-deps -T trainer python -m argus_ft.prefetch --config "configs/$CFG.yaml"
 ok "data in training/data, models in training/.hf_cache"
 

@@ -136,13 +136,14 @@
       "windows": ["argus.ps1", "stream", "stop"]
     },
     "aws_local": {
-      "label": "Rehearse the AWS stack locally", "group": "Stream", "approval": null, "timeout_min": 30,
-      "description": "Applies the real Terraform stack to an AWS emulator (Floci, no account), runs the stream task from its task definition, pushes traffic, checks the result, then runs terraform destroy and checks nothing is left (deploy/local/rehearse.py). 'down' removes the emulator. Floci's web console comes with it: browse the emulated AWS (S3, Kinesis, Lambda, CloudWatch, ...) at http://127.0.0.1:4566/_floci/ui ('down' removes its container too). Tick 'keep' to leave the stack up for inspection; tick 'no web console' to leave the console out.",
-      "params": {"command": {"type": "choice", "required": true, "label": "command", "options": ["up", "verify", "destroy", "down"], "default": "up"},
+      "label": "Rehearse the AWS stack locally", "group": "Stream", "approval": null, "timeout_min": 300,
+      "description": "Applies the real Terraform stack to an AWS emulator (Floci, no account), runs the stream task from its task definition, pushes traffic, checks the result, then runs terraform destroy and checks nothing is left (deploy/local/rehearse.py). 'down' removes the emulator. Floci's web console comes with it: browse the emulated AWS (S3, Kinesis, Lambda, CloudWatch, ...) at http://127.0.0.1:4566/_floci/ui ('down' removes its container too). 'training' (after 'up' with keep, and 'Stop serving' first: it needs the GPU) starts a smoke training from the emulated AWS console as its Train on Hyperstack button does: the retrain Lambda, a stand-in for Hyperstack's API, a stand-in VM running the Lambda's own cloud-init on this GPU, its upload, the registrar, MLflow, then the console's Promote and Activate and the reaper (about 1 to 2 hours). 'dataset' (after 'up' with keep) puts the dataset into the emulated data bucket and database again, as 'Dataset to AWS' does on AWS. Tick 'keep' to leave the stack up for inspection; tick 'no web console' to leave the console out.",
+      "params": {"command": {"type": "choice", "required": true, "label": "command", "options": ["up", "training", "verify", "dataset", "destroy", "down"], "default": "up"},
                  "keep": {"type": "bool", "label": "keep the stack (no destroy), for inspection"},
-                 "no_ui": {"type": "bool", "label": "no web console (it is on by default: http://127.0.0.1:4566/_floci/ui)"}},
-      "linux": ["python3", "deploy/local/rehearse.py", "{command}", "{keep?--keep}", "{no_ui?--no-ui}"],
-      "windows": ["argus.ps1", "aws-local", "{command}", "{keep?--keep}", "{no_ui?--no-ui}"]
+                 "no_ui": {"type": "bool", "label": "no web console (it is on by default: http://127.0.0.1:4566/_floci/ui)"},
+                 "force": {"type": "bool", "label": "dataset: re-ingest (reload every table)"}},
+      "linux": ["python3", "deploy/local/rehearse.py", "{command}", "{keep?--keep}", "{no_ui?--no-ui}", "{force?--force}"],
+      "windows": ["argus.ps1", "aws-local", "{command}", "{keep?--keep}", "{no_ui?--no-ui}", "{force?--force}"]
     },
     "local_clean": {
       "label": "Clean up local AWS testing", "group": "Stream", "approval": null, "timeout_min": 15,
@@ -167,10 +168,17 @@
     },
     "aws_secrets": {
       "label": "Training secrets to AWS", "group": "AWS", "approval": null, "timeout_min": 5,
-      "description": "Copies the training settings of .env (Supabase, HF token, Hyperstack key, SSH public key) and the hand-over key to Secrets Manager, for scheduled training VMs. Values are never shown.",
+      "description": "Copies the training settings of .env (HF token, Hyperstack key, SSH public key) and the hand-over key to Secrets Manager, for scheduled training VMs. Values are never shown.",
       "params": {},
       "linux": ["python3", "deploy/ops.py", "secrets"],
       "windows": ["python", "deploy/ops.py", "secrets"]
+    },
+    "aws_dataset": {
+      "label": "Dataset to AWS", "group": "AWS", "approval": null, "timeout_min": 30,
+      "description": "The dataset to AWS (python deploy/ops.py dataset): checks argus_sample_data (checksums, row counts, data-quality rules), puts it into the data bucket (the dataset, the archive training VMs and the GPU host use, the stream's holdout), then the dataset Lambda loads it into the database (RDS PostgreSQL, argus_data: argus_sample_data/sql/argus_dataset.sql) and reports rows per table and the data-quality checks. Rows already there are kept; a new dataset version reloads. Tick 're-ingest' to upload again and reload every table. Every deploy does the same by itself.",
+      "params": {"force": {"type": "bool", "label": "re-ingest: upload again and reload every table"}},
+      "linux": ["python3", "deploy/ops.py", "dataset", "{force?--force}"],
+      "windows": ["python", "deploy/ops.py", "dataset", "{force?--force}"]
     },
     "aws_handover_env": {
       "label": "Hand-over key into .env", "group": "AWS", "approval": null, "timeout_min": 5,
@@ -180,11 +188,25 @@
       "windows": ["python", "deploy/ops.py", "handover-env", "--write"]
     },
     "sync_data": {
-      "label": "Sync the dataset", "group": "Data and models", "approval": null, "timeout_min": 60,
-      "description": "Downloads dataset changes from Supabase (training files and the feature / label tables).",
+      "label": "Prepare the dataset", "group": "Data and models", "approval": null, "timeout_min": 60,
+      "description": "Prepares training/data from argus_sample_data in this repository (training files and the feature / label table snapshots); later only changes. No network.",
       "params": {},
-      "linux": ["docker", "compose", "run", "--rm", "--no-deps", "-T", "trainer", "python", "-m", "argus_ft.supabase_data"],
+      "linux": ["docker", "compose", "run", "--rm", "--no-deps", "-T", "trainer", "python", "-m", "argus_ft.dataset"],
       "windows": ["argus.ps1", "sync"]
+    },
+    "dataset_check": {
+      "label": "Check the dataset", "group": "Data and models", "approval": null, "timeout_min": 10,
+      "description": "Checks argus_sample_data offline (python argus_sample_data/ingest.py check): every file against the manifest's sha256, every table shard's row count, and the data-quality rules (money, label delay, features from the future, accounts, corpus and preference-pair splits), then prints the class balance of each split. Changes nothing.",
+      "params": {},
+      "linux": ["python3", "argus_sample_data/ingest.py", "check"],
+      "windows": ["python", "argus_sample_data/ingest.py", "check"]
+    },
+    "aws_local_dataset": {
+      "label": "Dataset to the local AWS stack", "group": "Data and models", "approval": null, "timeout_min": 30,
+      "description": "The same as 'Dataset to AWS', against the AWS stack rehearsed on Floci (kept with 'Rehearse the AWS stack locally' + keep): the dataset into the emulated data bucket, then the dataset Lambda loads it into the emulated RDS PostgreSQL (argus_data) and reports. Tick 're-ingest' to reload every table.",
+      "params": {"force": {"type": "bool", "label": "re-ingest: reload every table"}},
+      "linux": ["python3", "deploy/local/rehearse.py", "dataset", "{force?--force}"],
+      "windows": ["argus.ps1", "aws-local", "dataset", "{force?--force}"]
     },
     "prefetch": {
       "label": "Download a profile's models", "group": "Data and models", "approval": null, "timeout_min": null,

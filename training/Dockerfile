@@ -9,7 +9,10 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /workspace
 
-COPY requirements.txt .
+COPY requirements.txt constraints.txt ./
+# every pip install (here, and in the scoring image built on this one) takes the tested versions of every package,
+# transitive ones included (constraints.txt)
+ENV PIP_CONSTRAINT=/workspace/constraints.txt
 RUN pip install --retries 10 --timeout 120 -r requirements.txt
 
 # spaCy NER models for Presidio (redact stage): lg for production, sm for the smoke profile. Pinned to spaCy 3.8.

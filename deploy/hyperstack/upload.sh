@@ -5,7 +5,7 @@
 #   bash deploy/hyperstack/upload.sh argus_prod_a100
 #
 # Credentials: ARGUS_HANDOVER_KEY_ID / ARGUS_HANDOVER_KEY_SECRET in .env - the upload-only key Terraform creates
-# (`python deploy/ops.py handover-env` prints the lines). It may only write under handover/: it can neither read
+# (`python deploy/ops.py handover-env --write` puts them in .env). It may only write under handover/: it can neither read
 # nor delete anything. The files go first and bundle.json last, so the registrar Lambda only ever sees a complete
 # bundle; it checks every sha256, copies the bundle to models/<run>/ and registers it in MLflow.
 set -euo pipefail

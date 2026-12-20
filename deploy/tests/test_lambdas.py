@@ -1,4 +1,4 @@
-"""The Lambda functions (deploy/terraform/lambda) against Floci: real S3, SNS, SSM, Secrets Manager and CloudWatch
+"""The Lambda functions (deploy/terraform/modules/functions/src) against Floci: real S3, SNS, SSM, Secrets Manager and CloudWatch
 calls (fixture `floci`, conftest.py). The registrar's checksum gate and copy order, the retrain function's refusals
 and VM naming (the Hyperstack API is a stand-in: it is not AWS), the weekly report, and one function deployed to and
 invoked on Floci's Lambda service."""
@@ -9,14 +9,20 @@ import importlib.util
 import io
 import json
 import os
+import re
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
-LAMBDA = Path(__file__).resolve().parents[1] / "terraform" / "lambda"
+LAMBDA = Path(__file__).resolve().parents[1] / "terraform" / "modules" / "functions" / "src"
 DEPLOY = Path(__file__).resolve().parents[1]
+
+
+def module(name: str) -> str:
+    """deploy/terraform/modules/<name>/main.tf"""
+    return (DEPLOY / "terraform" / "modules" / name / "main.tf").read_text(encoding="utf-8")
 HYPERSTACK = DEPLOY / "hyperstack"
 
 
@@ -49,12 +55,14 @@ class Recorder:
 
 @pytest.fixture
 def aws(floci, monkeypatch):
-    """A models bucket, an alerts topic (read through SQS), the training secret and the code parameter."""
-    bucket = floci.bucket("argus-models")
+    """A models bucket, a data bucket with the dataset archive, an alerts topic (read through SQS), the training secret
+    and the code parameter."""
+    bucket, data = floci.bucket("argus-models"), floci.bucket("argus-data")
+    floci.put(data, "dataset/argus-sample-data.tar.gz", b"tgz")
     topic, queue = floci.topic()
     sm, ssm = floci.client("secretsmanager"), floci.client("ssm")
     secret = sm.create_secret(Name=floci.name("argus-training"), SecretString=json.dumps({
-        "HYPERSTACK_API_KEY": "hs-key", "SUPABASE_URL": "u", "SUPABASE_KEY": "k", "HF_TOKEN": "h",
+        "HYPERSTACK_API_KEY": "hs-key", "HF_TOKEN": "h",
         "ARGUS_HANDOVER_KEY_ID": "id", "ARGUS_HANDOVER_KEY_SECRET": "sec"}))["ARN"]
     param = "/" + floci.name("argus") + "/code"
     ssm.put_parameter(Name=param, Value="code/argus-abc.tar.gz", Type="String")
@@ -62,12 +70,13 @@ def aws(floci, monkeypatch):
     floci.on_cleanup(lambda: sm.delete_secret(SecretId=secret, ForceDeleteWithoutRecovery=True))
     floci.on_cleanup(lambda: ssm.delete_parameter(Name=param))
     for k, v in {"MODEL_BUCKET": bucket, "TRAINING_SECRET": secret, "CODE_PARAM": param, "ALERTS_TOPIC": topic,
+                 "DATA_BUCKET": data, "DATASET_KEY": "dataset/argus-sample-data.tar.gz",
                  "MLFLOW_URL": "",
                  "HYPERSTACK": json.dumps({"region": "CANADA-1", "flavor": "n3-A100x1", "flavors": ["n3-A100x2"], "image": "img",
                                            "environment": "argus", "keypair": "argus-operator"})}.items():
         monkeypatch.setenv(k, v)
     monkeypatch.syspath_prepend(str(HYPERSTACK))
-    floci.models, floci.queue = bucket, queue
+    floci.models, floci.data, floci.queue = bucket, data, queue
     return floci
 
 
@@ -134,8 +143,11 @@ class FakeHyperstack:
     vms_now: list = []
     created: list = []
 
-    def __init__(self, key):
+    base = ""
+
+    def __init__(self, key, base):
         assert key == "hs-key"
+        FakeHyperstack.base = base
 
     def vms(self, prefix=""):
         return [v for v in FakeHyperstack.vms_now if v["name"].startswith(prefix)]
@@ -163,6 +175,18 @@ def retrain(aws, monkeypatch):
     return mod
 
 
+def test_retrain_talks_to_the_real_hyperstack_api_unless_the_rehearsal_says_otherwise(retrain, monkeypatch):
+    """HYPERSTACK_API_URL is the local rehearsal's (its stand-in); Terraform never sets it."""
+    from hyperstack_api import API
+    retrain._api({"HYPERSTACK_API_KEY": "hs-key"})
+    assert FakeHyperstack.base == API == "https://infrahub-api.nexgencloud.com/v1"
+    monkeypatch.setenv("HYPERSTACK_API_URL", "http://hyperstack:8080/v1")
+    retrain._api({"HYPERSTACK_API_KEY": "hs-key"})
+    assert FakeHyperstack.base == "http://hyperstack:8080/v1"
+    tf = (DEPLOY / "terraform").rglob("*.tf")
+    assert not any("HYPERSTACK_API_URL" in f.read_text(encoding="utf-8") for f in tf)
+
+
 START = {"action": "start", "profile": "prod", "run_name": "argus_202612", "requested_by": "test-requester",
          "approved_by": "test-approver", "reason": "monthly refresh"}
 
@@ -177,6 +201,38 @@ def test_retrain_start_creates_one_vm_with_presigned_code_and_env_never_the_api_
     env = aws.body(aws.models, "retrain/argus_202612/env").decode()             # read from the training secret
     assert "ARGUS_HANDOVER_KEY_SECRET=sec" in env and "HYPERSTACK_API_KEY" not in env
     assert "run=argus_202612" in FakeHyperstack.created[0]["labels"]
+
+
+def test_the_vm_downloads_the_dataset_archive_through_a_presigned_url(retrain, aws):
+    """The dataset comes from the data bucket (argus_sample_data, uploaded by ops.py deploy): no key on the VM."""
+    assert retrain.handler(dict(START), None)["ok"]
+    ud = FakeHyperstack.created[0]["user_data"]
+    line = next(x for x in ud.splitlines() if "argus-sample-data.tar.gz" in x)
+    assert aws.data in line and "X-Amz-Signature" in line and "tar xz -C argus_sample_data" in line
+    assert ud.index("argus-sample-data.tar.gz") < ud.index("setup_vm.sh")       # the data is there before setup
+    assert "test -f argus_sample_data/data/manifest.json" in ud
+    env = aws.body(aws.models, "retrain/argus_202612/env").decode()
+    assert sorted(line.split("=")[0] for line in env.splitlines()) == sorted(
+        ["HF_TOKEN", "ARGUS_HANDOVER_KEY_ID", "ARGUS_HANDOVER_KEY_SECRET", "ARGUS_MODEL_BUCKET", "AWS_REGION",
+         "ARGUS_PROFILE"])                                                      # no data credentials of any kind
+
+
+def test_no_vm_starts_before_the_dataset_is_in_s3(retrain, aws):
+    aws.client("s3").delete_object(Bucket=aws.data, Key="dataset/argus-sample-data.tar.gz")
+    out = retrain.handler(dict(START), None)
+    assert not out["ok"] and "no dataset" in out["error"] and "ops.py dataset" in out["error"]
+    assert not FakeHyperstack.created
+
+
+def test_the_archive_key_is_one_value_everywhere(monkeypatch):
+    """Terraform local.dataset_key (the Lambda and the GPU host) = what argus_sample_data/ingest.py uploads."""
+    monkeypatch.syspath_prepend(str(DEPLOY.parent / "argus_sample_data"))
+    import ingest
+    assert f'dataset_key = "{ingest.ARCHIVE_KEY}"' in module("storage")
+    root = (DEPLOY / "terraform" / "main.tf").read_text(encoding="utf-8")
+    assert root.count("dataset_key") >= 2 and re.search(r"dataset_key\s+= module\.storage\.dataset_key", root)
+    assert "DATASET_KEY        = var.dataset_key" in module("functions")
+    assert "dataset_key = var.dataset_key" in module("gpu_host")
 
 
 @pytest.mark.parametrize("change,error", [({"profile": "prod_a100"}, "profile"), ({"run_name": "Bad"}, "run_name"),
@@ -267,11 +323,11 @@ def test_the_reaper_never_touches_a_vm_an_operator_machine_drives(retrain, aws):
 
 
 def test_stop_and_the_reaper_delete_every_version_of_the_vm_env_copy(retrain, aws):
-    """retrain/<run>/env holds the VM's Supabase key and upload key. `stop` left it behind, and in the versioned bucket a
-    plain delete only hides it."""
+    """retrain/<run>/env holds the VM's upload key. `stop` left it behind, and in the versioned bucket a plain delete
+    only hides it."""
     aws.client("s3").put_bucket_versioning(Bucket=aws.models, VersioningConfiguration={"Status": "Enabled"})
     assert retrain.handler(dict(START), None)["ok"]
-    aws.put(aws.models, "retrain/argus_202612/env", b"SUPABASE_KEY=second-version\n")
+    aws.put(aws.models, "retrain/argus_202612/env", b"ARGUS_HANDOVER_KEY_SECRET=second-version\n")
     FakeHyperstack.vms_now = [{"id": 7, "name": "argus-train-argus-202612", "status": "ACTIVE", "created_at": _ago(1)}]
     assert retrain.handler({"action": "stop", "vm_id": 7, "requested_by": "test-requester"}, None)["ok"]
     listed = aws.client("s3").list_object_versions(Bucket=aws.models, Prefix="retrain/")
@@ -279,16 +335,18 @@ def test_stop_and_the_reaper_delete_every_version_of_the_vm_env_copy(retrain, aw
 
 
 def test_s3_reads_never_cover_the_whole_models_bucket_and_retrain_env_expires():
-    ecs = (DEPLOY / "terraform" / "ecs.tf").read_text(encoding="utf-8")
+    ecs = module("services")
     block = ecs[ecs.index("  models_read = ["):ecs.index("  task_policies = {")]
-    assert 'arn}/*"' not in block and '["models", "code", "data"]' in block
-    storage = (DEPLOY / "terraform" / "storage.tf").read_text(encoding="utf-8")
+    assert 'arn}/*"' not in block and '["models", "code"]' in block
+    stream = ecs[ecs.index("    stream = ["):ecs.index("    console = concat(")]
+    assert 'data_bucket.arn}/holdout/*"' in stream and 'data_bucket.arn}/*"' not in stream   # the replay data, not the dataset
+    storage = module("storage")
     rule = storage[storage.index('id     = "retrain-env"'):]
     assert 'prefix = "retrain/"' in rule[:300] and "expiration { days = 1 }" in rule[:300]
 
 
 def test_the_registrar_is_triggered_by_bundle_json_only_never_by_failed():
-    tf = (DEPLOY / "terraform" / "lambda.tf").read_text(encoding="utf-8")
+    tf = module("functions")
     block = tf[tf.index('resource "aws_s3_bucket_notification"'):]
     assert 'filter_prefix       = "handover/"' in block and 'filter_suffix       = "/bundle.json"' in block
 

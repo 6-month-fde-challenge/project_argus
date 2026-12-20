@@ -2,8 +2,9 @@
 
 Stand-in for Kinesis -> S3 Parquet. Prompts are stored only as a SHA-256 hash plus the feature vector (LLD 6.2).
 The file rotates at `max_bytes` (audit-<timestamp>.jsonl next to it); lookups search the current file, then the
-rotated ones newest first. A corrupt line is skipped, never fatal. The 5-year archive (NFR-11) is S3 via Firehose
-on AWS (deploy/terraform/storage.tf), not this file. Callers run reads in a worker thread (they scan files).
+rotated ones newest first. A corrupt line is skipped, never fatal. On AWS the 5-year archive (NFR-11) is the audit
+bucket: the stream's decisions through Firehose (decisions/), and this file itself, whose new lines the GPU host ships
+every 5 minutes (argus_api.audit_archive -> scoring-audit/). Callers run reads in a worker thread (they scan files).
 """
 from __future__ import annotations
 

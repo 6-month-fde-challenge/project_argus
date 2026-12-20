@@ -17,6 +17,8 @@ handover_cli() {
   else
     # AWS_ENDPOINT_URL only when set (an emulator such as Floci; never on AWS)
     ENDPOINT=(); [ -z "${AWS_ENDPOINT_URL:-}" ] || ENDPOINT=(-e "AWS_ENDPOINT_URL=$AWS_ENDPOINT_URL")
+    # and the emulator's Docker network (the local rehearsal: Floci answers as host "aws" there), never on AWS
+    [ -z "${AWS_ENDPOINT_URL:-}" ] || [ -z "${ARGUS_AWS_CLI_NETWORK:-}" ] || ENDPOINT+=(--network "$ARGUS_AWS_CLI_NETWORK")
     awscli() { $DOCKER run --rm -e AWS_ACCESS_KEY_ID="$KEY_ID" -e AWS_SECRET_ACCESS_KEY="$KEY_SECRET" -e AWS_REGION="$REGION" \
                  "${ENDPOINT[@]}" -v "$ROOT/$HANDOVER_DIR:/bundle:ro" amazon/aws-cli:2.27.50 "$@"; }
     SRC="/bundle"

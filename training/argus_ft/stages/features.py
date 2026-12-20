@@ -32,7 +32,7 @@ from argus_features.schema import ms_to_datetime, to_ms
 from argus_features.state import HISTORY_MAX
 
 from .. import data as D
-from ..supabase_data import fetch_tables
+from ..dataset import fetch_tables
 
 SPLITS = ("train", "validation", "holdout")
 EXAMPLES = 5  # mismatch examples kept per column in the report

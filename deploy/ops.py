@@ -5,13 +5,20 @@ Actions). Needs: aws, terraform, docker (+ gh for CI wiring).
     python deploy/ops.py check                    read-only: tools, AWS identity, settings, name clashes, quotas
     python deploy/ops.py up                       everything: check -> bootstrap (state bucket, CI role, GitHub settings)
                                                   -> deploy -> secrets -> the URLs
-    python deploy/ops.py deploy [--tag T]         images (stream, platform, frontend, mlflow) -> ECR, the code tarball
-                                                  and the datasets -> S3, terraform apply, wait (what CI runs)
+    python deploy/ops.py deploy [--tag T]         plan, then apply that plan (both below, in one go)
+    python deploy/ops.py plan [--tag T] [--out F] the registries (ECR), the 4 images (stream, platform, frontend, mlflow)
+                                                  -> ECR, then `terraform plan` saved to F (deploy/terraform/tfplan)
+                                                  and F.json (what Checkov scans); nothing else changes
+    python deploy/ops.py apply [--plan F]         apply exactly the saved plan, then the code tarball and the dataset
+                                                  -> S3, the dataset into the database, wait (CI: after the review)
     python deploy/ops.py images [--tag T]         only build + push the 4 images
     python deploy/ops.py code                     only upload the code tarball (the GPU host rebuilds scoring from it)
-    python deploy/ops.py dataset                  (re)copy the holdout (stream producer) and the serving data (GPU host)
-    python deploy/ops.py secrets                  .env -> Secrets Manager <name>/training (Supabase, HF, Hyperstack,
-                                                  hand-over key, SSH public key): what scheduled training VMs need
+    python deploy/ops.py dataset [--force]        argus_sample_data -> the data bucket (check, upload, verify: the
+                                                  dataset, its archive, the holdout), then the dataset Lambda loads it
+                                                  into the database (RDS argus_data) and reports; --force: upload again
+                                                  and reload every table (a re-ingest). Part of deploy.
+    python deploy/ops.py secrets                  .env -> Secrets Manager <name>/training (HF, Hyperstack, hand-over key,
+                                                  SSH public key): what scheduled training VMs need
     python deploy/ops.py handover-env [--write]   the 4 hand-over lines for the training .env (--write: into .env)
     python deploy/ops.py serve <run>              make <run> the GPU host's active run (refuses test / rejected runs)
     python deploy/ops.py register <run>           re-run the registrar for handover/<run>/ (verify, copy, MLflow)
@@ -24,10 +31,13 @@ Actions). Needs: aws, terraform, docker (+ gh for CI wiring).
                                                   first) [--all: + the bootstrap state bucket and CI role, last]
     python deploy/ops.py audit                    any AWS resource still tagged Project=<project>
 
-Settings come from the environment or the git-ignored .env next to docker-compose.yml:
+Settings: deploy/terraform/environments/<ENVIRONMENT>.tfvars (reviewed in git) holds an environment's values. The
+environment or the git-ignored .env next to docker-compose.yml adds:
   AWS_REGION (ap-south-1), PROJECT (argus), ENVIRONMENT (prod), GITHUB_REPO (owner/repo, default: the git remote)
   TF_VAR_allowed_cidrs   who may open the console (JSON list; default: this machine's public IP /32)
-  TF_VAR_<name>          any Terraform variable, e.g. TF_VAR_alert_email=me@example.com, TF_VAR_gpu_host_enabled=false
+  TF_VAR_<name>          overrides one value of the .tfvars, e.g. TF_VAR_alert_email=me@example.com
+State: s3://<project>-tfstate-<account>-<region>/<project>/<environment>/terraform.tfstate (locked while in use); the
+bootstrap's own state is <project>/bootstrap/terraform.tfstate in the same bucket.
 """
 from __future__ import annotations
 
@@ -47,8 +57,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]            # argus_solution/
 INFRA, BOOT = ROOT / "deploy" / "terraform", ROOT / "deploy" / "terraform" / "bootstrap"
-DATA = ROOT / "training" / "data"
-HOLDOUT = DATA / "raw" / "parquet" / "transactions" / "holdout"
+PLAN = INFRA / "tfplan"                               # the saved plan (git-ignored; CI passes it from plan to apply)
+# exists only while the bootstrap state is a local file: before the state bucket exists, and during `down --all`
+BOOT_LOCAL = BOOT / "backend_override.tf"
+KIT = ROOT / "argus_sample_data"                      # the dataset (argus_sample_data/ingest.py puts it into S3)
+HOLDOUT = KIT / "data" / "parquet" / "transactions" / "holdout"
+# the last dataset report (the dataset Lambda's), for the Dataset page of the UI on this machine
+REPORTS = ROOT / "training" / "outputs" / "_dataset"
 # ECR repo <name>/<key> <- build context (+ Dockerfile). Scoring and training are NOT pushed: the GPU host builds them
 # from the code tarball (no 13 GB upload from a laptop).
 IMAGES = {"stream": ROOT / "stream", "platform": ROOT / "platform", "frontend": ROOT / "frontend",
@@ -57,10 +72,12 @@ IMAGES = {"stream": ROOT / "stream", "platform": ROOT / "platform", "frontend": 
 CONFIGS_KEY = "code/configs/"   # s3://<models>/code/configs/<profile>.yaml (upload_code)
 CODE = ("docker-compose.yml", "training", "scoring_api", "deploy/common.sh", "deploy/hyperstack")
 # .env keys copied to Secrets Manager <name>/training (values never printed)
-TRAINING_KEYS = ("SUPABASE_URL", "SUPABASE_KEY", "HF_TOKEN", "HYPERSTACK_API_KEY", "PIP_INDEX_URL")
+TRAINING_KEYS = ("HF_TOKEN", "HYPERSTACK_API_KEY", "PIP_INDEX_URL")
 GROUPS = ("analyst", "approver", "support", "mlops")
 RUN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,62}$")
 sys.path.insert(0, str(ROOT / "deploy" / "hyperstack"))
+sys.path.insert(0, str(KIT))
+sys.path.insert(0, str(ROOT / "deploy"))
 
 
 def log(msg: str) -> None:
@@ -152,7 +169,7 @@ class Ctx:
     def state_bucket(self) -> str:
         return os.getenv("TF_STATE_BUCKET") or f"{self.project}-tfstate-{self.account}-{self.region}"
 
-    def bucket(self, kind: str) -> str:   # data | audit | models | logs (storage.tf)
+    def bucket(self, kind: str) -> str:   # data | audit | models | logs (modules/storage)
         return f"{self.name}-{kind}-{self.account}"
 
 
@@ -281,9 +298,10 @@ def check(c: Ctx) -> bool:
         (warn.append if "0.0.0.0/0" in cidrs else good)(f"console reachable from {', '.join(cidrs)}")
     present = [k for k in TRAINING_KEYS if os.getenv(k)]
     good(f".env training settings present: {', '.join(present) or 'none'} (python deploy/ops.py secrets copies them)")
-    if not any(DATA.glob("db/*.parquet")):
-        warn.append("training/data has no dataset on this machine: the GPU host gets no serving data until "
-                    "`python deploy/ops.py dataset` runs after a dataset sync (argus.ps1 sync / prefetch)")
+    import ingest  # argus_sample_data/ingest.py
+    kit_problems = ingest.check(deep=False)
+    (bad.append(f"argus_sample_data is incomplete ({kit_problems[0]}): restore it from git") if kit_problems
+     else good("argus_sample_data complete (files and row counts as in its manifest)"))
     if os.getenv("TF_VAR_gpu_host_enabled", "true").lower() == "false":
         warn.append("TF_VAR_gpu_host_enabled=false: no Fraud Model API on AWS (every payment fail-open)")
 
@@ -341,10 +359,30 @@ def check(c: Ctx) -> bool:
 
 
 # ------------------------------------------------------------------ terraform helpers
+def backend_config(c: Ctx, key: str) -> list[str]:
+    """The S3 backend: one bucket per account and region, one key per stack, a lock file next to the state."""
+    return [f"-backend-config=bucket={c.state_bucket}", f"-backend-config=key={c.project}/{key}/terraform.tfstate",
+            f"-backend-config=region={c.region}", "-backend-config=encrypt=true", "-backend-config=use_lockfile=true"]
+
+
 def tf_init(c: Ctx) -> None:
-    run(["terraform", f"-chdir={INFRA}", "init", "-input=false", "-reconfigure",
-         f"-backend-config=bucket={c.state_bucket}", f"-backend-config=key={c.project}/{c.env}/terraform.tfstate",
-         f"-backend-config=region={c.region}", "-backend-config=encrypt=true", "-backend-config=use_lockfile=true"])
+    import dataset_bundle  # the dataset Lambda's folder: Terraform zips it (plan, apply and destroy read it)
+    dataset_bundle.build(quiet=True)
+    run(["terraform", f"-chdir={INFRA}", "init", "-input=false", "-reconfigure", *backend_config(c, c.env)])
+
+
+def tf_vars(c: Ctx, tag: str | None = None) -> list[str]:
+    """The environment's values file, then this machine's settings. A command-line -var wins over the file (a TF_VAR_*
+    environment variable alone would lose to it), so TF_VAR_* of the environment or .env still override one value."""
+    values = INFRA / "environments" / f"{c.env}.tfvars"
+    if not values.exists():
+        sys.exit(f"{values.relative_to(ROOT)} not found: copy environments/prod.tfvars for the environment '{c.env}'")
+    over = {**saved_tf_vars(), "region": c.region, "project": c.project, "environment": c.env}
+    if os.getenv("TF_VAR_allowed_cidrs"):
+        over["allowed_cidrs"] = os.environ["TF_VAR_allowed_cidrs"]
+    if tag:
+        over["image_tag"] = tag
+    return [f"-var-file=environments/{c.env}.tfvars"] + [f"-var={k}={v}" for k, v in sorted(over.items())]
 
 
 def tf_outputs() -> dict:
@@ -398,14 +436,44 @@ def owns_oidc() -> bool:
     return "aws_iam_openid_connect_provider.github" in (r.stdout or "")
 
 
+def bucket_exists(name: str) -> bool:
+    return subprocess.run(["aws", "s3api", "head-bucket", "--bucket", name], capture_output=True).returncode == 0
+
+
+def boot_backend(c: Ctx, remote: bool) -> None:
+    """Where the bootstrap's state lives. In the state bucket (remote), like the main stack's, so every operator machine
+    works from the same state; a local file only before that bucket exists and while `down --all` destroys it. Moving
+    between the two copies the state (-migrate-state); a local file left by an older version is moved into the bucket."""
+    if remote:
+        BOOT_LOCAL.unlink(missing_ok=True)
+        config = backend_config(c, "bootstrap")
+    else:
+        BOOT_LOCAL.write_text('terraform {\n  backend "local" {} # written by deploy/ops.py (git-ignored)\n}\n',
+                              encoding="utf-8", newline="\n")
+        config = []
+    run(["terraform", f"-chdir={BOOT}", "init", "-input=false", "-migrate-state", "-force-copy", *config])
+    if remote and "aws_s3_bucket.state" in run(["terraform", f"-chdir={BOOT}", "state", "list"], capture=True,
+                                               check=False, quiet=True):
+        for f in ("terraform.tfstate", "terraform.tfstate.backup"):  # copied into the bucket: no second copy
+            (BOOT / f).unlink(missing_ok=True)
+
+
+def boot_vars(c: Ctx, create_oidc: bool) -> list[str]:
+    return [f"-var=project={c.project}", f"-var=region={c.region}", f"-var=github_repo={c.repo}",
+            f"-var=create_oidc_provider={'true' if create_oidc else 'false'}"]
+
+
 # ------------------------------------------------------------------ bootstrap + GitHub
 def bootstrap(c: Ctx) -> dict:
     log("Bootstrap: Terraform state bucket + GitHub Actions OIDC deploy role")
+    remote = bucket_exists(c.state_bucket)
+    boot_backend(c, remote)
     providers = run(["aws", "iam", "list-open-id-connect-providers", "--output", "json"], capture=True, quiet=True)
     create = owns_oidc() or "token.actions.githubusercontent.com" not in providers  # never take over someone else's
-    run(["terraform", f"-chdir={BOOT}", "init", "-input=false"])
-    run(["terraform", f"-chdir={BOOT}", "apply", "-auto-approve", "-input=false",
-         f"-var=github_repo={c.repo}", f"-var=create_oidc_provider={'true' if create else 'false'}"])
+    run(["terraform", f"-chdir={BOOT}", "apply", "-auto-approve", "-input=false", *boot_vars(c, create)])
+    if not remote:
+        log(f"The bootstrap's state -> s3://{c.state_bucket}/{c.project}/bootstrap/ (the bucket it just created)")
+        boot_backend(c, True)
     out = {k: v["value"] for k, v in json.loads(run(["terraform", f"-chdir={BOOT}", "output", "-json"],
                                                     capture=True, quiet=True)).items()}
     if out.get("github_role_arn"):
@@ -415,17 +483,29 @@ def bootstrap(c: Ctx) -> dict:
     return out
 
 
+# the deploy role trusts only these GitHub environments: one plans (builds images, saves the plan), one applies it
+CI_ENVIRONMENTS = {"production-plan": False, "production": True}   # name -> needs a reviewer's approval
+
+
 def protect_environment(c: Ctx) -> None:
-    """The deploy role trusts only the `production` environment: allow that environment on main only."""
+    """Both environments deploy from main only; `production` also waits for a reviewer (the operator who ran `up`),
+    who approves the plan the `production-plan` job printed. Required reviewers need a public repository or a paid
+    GitHub plan: without them the apply runs right after the plan."""
     if not c.repo or not shutil.which("gh"):
-        print("  gh not available: restrict the `production` environment to the main branch by hand "
-              "(Settings -> Environments -> production -> Deployment branches)")
+        print("  gh not available: in Settings -> Environments, restrict `production-plan` and `production` to the "
+              "main branch, and add a required reviewer to `production`")
         return
-    log(f"GitHub repo {c.repo}: environment `production` deploys from main only")
-    run(["gh", "api", "-X", "PUT", f"repos/{c.repo}/environments/production", "--input", "-"], check=False,
-        input_=json.dumps({"deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True}}))
-    run(["gh", "api", "-X", "POST", f"repos/{c.repo}/environments/production/deployment-branch-policies",
-         "-f", "name=main", "-f", "type=branch"], check=False, quiet=True, capture=True)  # exists already: fine
+    me = run(["gh", "api", "user", "--jq", ".id"], capture=True, check=False, quiet=True)
+    for env, reviewed in CI_ENVIRONMENTS.items():
+        log(f"GitHub repo {c.repo}: environment `{env}` deploys from main only"
+            + (", after a reviewer approves" if reviewed else ""))
+        body = {"deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True}}
+        if reviewed and me.isdigit():
+            body["reviewers"] = [{"type": "User", "id": int(me)}]
+        run(["gh", "api", "-X", "PUT", f"repos/{c.repo}/environments/{env}", "--input", "-"], check=False,
+            input_=json.dumps(body), capture=True, quiet=True)
+        run(["gh", "api", "-X", "POST", f"repos/{c.repo}/environments/{env}/deployment-branch-policies",
+             "-f", "name=main", "-f", "type=branch"], check=False, quiet=True, capture=True)  # exists already: fine
 
 
 def sync_github(c: Ctx, extra: dict | None = None) -> None:
@@ -441,17 +521,28 @@ def sync_github(c: Ctx, extra: dict | None = None) -> None:
 
 
 # ------------------------------------------------------------------ images, code, datasets, secrets
+def image_exists(c: Ctx, name: str, tag: str) -> bool:
+    return subprocess.run(["aws", "ecr", "describe-images", "--repository-name", f"{c.name}/{name}", "--image-ids",
+                           f"imageTag={tag}"], capture_output=True).returncode == 0
+
+
 def build_push(c: Ctx, tag: str, names=tuple(IMAGES)) -> None:
+    """Each image once per tag: the registries are immutable (a tag is always the same image, the services name it),
+    so a tag already pushed is kept, never pushed over. No `latest`: nothing runs an image by a moving name."""
     log(f"Build + push {', '.join(names)} to {c.registry}/{c.name}/*:{tag}")
+    todo = [n for n in names if not image_exists(c, n, tag)]
+    for name in sorted(set(names) - set(todo)):
+        print(f"  {name}:{tag} is in ECR already (immutable tags): kept")
+    if not todo:
+        return
     password = run(["aws", "ecr", "get-login-password", "--region", c.region], capture=True, quiet=True)
     run(["docker", "login", "--username", "AWS", "--password-stdin", c.registry], input_=password)
-    for name in names:
-        url = f"{c.registry}/{c.name}/{name}"
+    for name in todo:
+        url = f"{c.registry}/{c.name}/{name}:{tag}"
         args = ["--build-arg", f"PIP_INDEX_URL={os.environ['PIP_INDEX_URL']}"] if os.getenv("PIP_INDEX_URL") else []
-        run(["docker", "build", "--platform", "linux/amd64", *args, "-t", f"{url}:{tag}", "-t", f"{url}:latest",
-             IMAGES[name]])
-        run(["docker", "push", f"{url}:{tag}"])
-        run(["docker", "push", f"{url}:latest"])
+        run(["docker", "build", "--platform", "linux/amd64", *args, "-t", url, IMAGES[name]])
+        run(["docker", "push", url])
+        run(["docker", "image", "rm", url], check=False, quiet=True, capture=True)  # pushed: no local copy left
 
 
 def upload_code(c: Ctx, tag: str) -> str:
@@ -475,48 +566,54 @@ def upload_code(c: Ctx, tag: str) -> str:
     return key
 
 
-def supabase_holdout(dest: Path) -> bool:
-    """Download parquet/transactions/holdout/ from the Supabase bucket (the same files the trainer syncs)."""
-    url, key = os.getenv("SUPABASE_URL", "").rstrip("/"), os.getenv("SUPABASE_KEY", "")
-    if not url or not key:
-        return False
-    auth = {"apikey": key, "Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-    prefix = "parquet/transactions/holdout/"
-    status, body = http(f"{url}/storage/v1/object/list/argus-data", "POST", auth,
-                        json.dumps({"prefix": prefix, "limit": 1000}).encode(), timeout=60)
-    if status != 200:
-        print(f"  Supabase list failed ({status})")
-        return False
-    dest.mkdir(parents=True, exist_ok=True)
-    for obj in (o for o in json.loads(body) if o["name"].endswith(".parquet")):
-        req = urllib.request.Request(f"{url}/storage/v1/object/argus-data/{prefix}{obj['name']}", headers=auth)
-        with urllib.request.urlopen(req, timeout=300) as r:
-            (dest / obj["name"]).write_bytes(r.read())
-    return any(dest.glob("*.parquet"))
-
-
 def seed_dataset(c: Ctx, force: bool = False) -> None:
-    """The labelled holdout -> s3://<data bucket>/holdout/ (the stream producer replays it), and the serving data
-    (training/data: feature snapshot, prompts, rules) -> s3://<models>/data/ (the GPU host's Fraud Model API)."""
+    """argus_sample_data -> the data bucket: the dataset under dataset/<version>/ and its archive (what a training VM
+    and the GPU host unpack), checked before and verified after (argus_sample_data/ingest.py), and the labelled holdout
+    under holdout/ (the stream producer replays it). Without force, a dataset already complete in S3 is left as it is."""
+    import ingest  # argus_sample_data/ingest.py (standard library)
     data_bucket = c.bucket("data")
+    if force or ingest.verify(data_bucket):
+        log(f"Dataset argus_sample_data -> s3://{data_bucket}/dataset/")
+        ingest.upload(data_bucket)
+        problems = ingest.verify(data_bucket)
+        if problems:
+            sys.exit("the dataset in S3 does not match argus_sample_data:\n  " + "\n  ".join(problems[:20]))
+    else:
+        print(f"  dataset: s3://{data_bucket}/{ingest.prefix()} complete")
     # --no-paginate: the raw response (the CLI's paginator drops KeyCount, which made it always look empty)
     have = subprocess.run(["aws", "s3api", "list-objects-v2", "--bucket", data_bucket, "--prefix", "holdout/",
                            "--max-keys", "1", "--no-paginate", "--query", "KeyCount", "--output", "text"],
                           capture_output=True, text=True)
     if force or have.returncode != 0 or have.stdout.strip() in ("", "0", "None"):
-        if any(HOLDOUT.glob("*.parquet")) or supabase_holdout(HOLDOUT):
-            log(f"Holdout -> s3://{data_bucket}/holdout/")
-            run(["aws", "s3", "sync", HOLDOUT, f"s3://{data_bucket}/holdout/", "--only-show-errors"])
-        else:
-            print("  holdout: none locally and no SUPABASE_URL / SUPABASE_KEY -> the producer sends synthetic traffic")
-    if any(DATA.glob("db/*.parquet")):
-        log(f"Serving data training/data -> s3://{c.bucket('models')}/data/")
-        run(["aws", "s3", "sync", DATA, f"s3://{c.bucket('models')}/data/", "--only-show-errors",
-             "--exclude", "*.tmp", "--exclude", "*.lock", "--exclude", ".cache/*"])
-    else:
-        print("  serving data: training/data/db is empty on this machine -> sync the dataset first "
-              "(argus.ps1 sync, or docker compose run --rm trainer python -m argus_ft.supabase_data), then "
-              "python deploy/ops.py dataset")
+        log(f"Holdout -> s3://{data_bucket}/holdout/")
+        run(["aws", "s3", "sync", HOLDOUT, f"s3://{data_bucket}/holdout/", "--only-show-errors"])
+
+
+def load_database(out: dict, force: bool = False, target: str = "aws") -> dict:
+    """The dataset Lambda: the data bucket's dataset -> the database argus_data (sql/argus_dataset.sql: create ->
+    load -> lockdown -> report). Without force, rows already there are kept (a new dataset version resets first);
+    force reloads every table. Prints the report, keeps it for the UI (training/outputs/_dataset/<target>.json) and
+    stops when the database does not match the dataset."""
+    import ingest
+    log(f"Dataset -> the database ({out.get('dataset_database', 'argus_data')}) through {out['dataset_function']}"
+        + (" (reload)" if force else ""))
+    rep = invoke(out["dataset_function"], {"action": "ingest", "force": force}, timeout_s=960) or {}
+    keep_report(rep, target)
+    for line in rep.get("log", []):
+        print("  " + line)
+    if "tables" in rep:
+        ingest.print_report(rep)
+    if not rep.get("ok"):
+        sys.exit("the dataset Lambda did not load the dataset: "
+                 f"{rep.get('error') or rep.get('errorMessage') or 'see the report above'}")
+    return rep
+
+
+def keep_report(rep: dict, target: str) -> None:
+    """The last report per target (aws | floci) for the UI on this machine."""
+    REPORTS.mkdir(parents=True, exist_ok=True)
+    rep = {**rep, "target": target, "received_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    (REPORTS / f"{target}.json").write_text(json.dumps(rep, indent=1), encoding="utf-8")
 
 
 def ssh_public_key() -> str:
@@ -537,7 +634,9 @@ def secrets(c: Ctx, out: dict | None = None) -> None:
     arn = out["training_secret_arn"]
     current = aws_json("secretsmanager", "get-secret-value", "--secret-id", arn, "--query", "SecretString",
                        check=False) or "{}"
-    values = json.loads(current) if isinstance(current, str) else {}
+    kept = json.loads(current) if isinstance(current, str) else {}
+    # only the keys this code writes: a key an earlier version wrote (and nothing reads any more) is dropped
+    values = {k: kept[k] for k in (*TRAINING_KEYS, "HYPERSTACK_SSH_PUBLIC_KEY") if kept.get(k)}
     values.update({k: os.environ[k] for k in TRAINING_KEYS if os.getenv(k)})
     values["ARGUS_HANDOVER_KEY_ID"] = out["handover_key_id"]
     values["ARGUS_HANDOVER_KEY_SECRET"] = tf_output_raw("handover_key_secret")
@@ -548,7 +647,7 @@ def secrets(c: Ctx, out: dict | None = None) -> None:
         f.write_text(json.dumps(values), encoding="utf-8")
         run(["aws", "secretsmanager", "put-secret-value", "--secret-id", arn, "--secret-string", f"file://{f}"],
             quiet=True, capture=True)
-    missing = [k for k in ("SUPABASE_URL", "SUPABASE_KEY", "HF_TOKEN", "HYPERSTACK_API_KEY") if not values.get(k)]
+    missing = [k for k in ("HYPERSTACK_API_KEY",) if not values.get(k)]
     print(f"  {out['training_secret_arn'].split(':')[-1]}: {len(values)} keys"
           + (f" (missing: {', '.join(missing)}: scheduled training needs them)" if missing else ""))
 
@@ -560,26 +659,67 @@ def handover_env(c: Ctx, write: bool) -> None:
     if write:
         env_set(ROOT / ".env", lines)
         print(f"  .env: {', '.join(lines)} set (deploy/hyperstack/hs.py copies them to the training VM)")
-    else:
-        print("# the training VM's upload-only S3 key (python deploy/ops.py handover-env --write puts them in .env)")
-        print("\n".join(f"{k}={v}" for k, v in lines.items()))
+    else:   # never the secret on a screen or in a log (CLAUDE.md): --write puts it straight into .env
+        print("# the training VM's upload-only S3 key: python deploy/ops.py handover-env --write puts them in .env")
+        print("\n".join(f"{k}={'<hidden: use --write>' if k.endswith('SECRET') else v}" for k, v in lines.items()))
 
 
-# ------------------------------------------------------------------ deploy
-def deploy(c: Ctx, tag: str, wait: bool = True) -> dict:
+# ------------------------------------------------------------------ deploy: plan -> (review) -> apply
+def plan(c: Ctx, tag: str, plan_file: Path = PLAN) -> dict:
+    """Everything a plan needs, then the plan itself, saved. The registries come first (one targeted apply, a no-op
+    once they exist) because the services name images that must be in ECR. Writes plan_file and plan_file.json (the
+    plan as JSON: what Checkov scans and the summary reads). Returns the counts of the planned changes."""
     preflight()
     os.environ["TF_VAR_allowed_cidrs"] = json.dumps(allowed_cidrs())
     tf_init(c)
-    log("Registries, buckets and parameters first (images and code must exist before the services)")
-    run(["terraform", f"-chdir={INFRA}", "apply", "-auto-approve", "-input=false", "-target=aws_ecr_repository.this",
-         "-target=aws_s3_bucket.this", "-target=aws_s3_bucket_server_side_encryption_configuration.this",
-         "-target=aws_ssm_parameter.serving_code", "-target=aws_ssm_parameter.active_run"])
+    log("The image registries (ECR) first: the services name images that must exist")
+    run(["terraform", f"-chdir={INFRA}", "apply", "-auto-approve", "-input=false", "-target=module.registry",
+         *tf_vars(c, tag)])
     build_push(c, tag)
+    log(f"terraform plan -> {plan_file.relative_to(ROOT)}")
+    run(["terraform", f"-chdir={INFRA}", "plan", "-input=false", f"-out={plan_file}", *tf_vars(c, tag)])
+    shown = run(["terraform", f"-chdir={INFRA}", "show", "-json", plan_file], capture=True, quiet=True)
+    plan_file.with_suffix(".json").write_text(shown, encoding="utf-8")
+    counts = plan_counts(json.loads(shown))
+    print("  plan: " + ", ".join(f"{n} to {k}" for k, n in counts.items()))
+    return counts
+
+
+def plan_counts(plan_json: dict) -> dict:
+    """{'add': n, 'change': n, 'replace': n, 'destroy': n} from `terraform show -json <plan>`."""
+    counts = {"add": 0, "change": 0, "replace": 0, "destroy": 0}
+    for rc in plan_json.get("resource_changes", []):
+        actions = rc.get("change", {}).get("actions", [])
+        key = "replace" if {"create", "delete"} <= set(actions) else \
+            {"create": "add", "update": "change", "delete": "destroy"}.get(actions[0] if actions else "", "")
+        if key:
+            counts[key] += 1
+    return counts
+
+
+def plan_tag(plan_file: Path) -> str:
+    """The image tag a saved plan deploys: the code tarball uploaded after it must be the same version."""
+    shown = run(["terraform", f"-chdir={INFRA}", "show", "-json", plan_file], capture=True, quiet=True)
+    return json.loads(shown).get("variables", {}).get("image_tag", {}).get("value", "")
+
+
+def apply(c: Ctx, plan_file: Path = PLAN, wait: bool = True) -> dict:
+    """Exactly the saved plan (Terraform refuses it if the state changed since), then what lives outside Terraform:
+    the code tarball and the dataset (S3), the dataset in the database, the training secret."""
+    preflight(need_docker=False)
+    if not plan_file.exists():
+        sys.exit(f"no saved plan at {plan_file}: python deploy/ops.py plan")
+    tf_init(c)
+    tag = plan_tag(plan_file)
+    log("terraform apply (the saved plan: VPC, WAF + ALB + Cognito, ECS, RDS, GPU host, Kinesis, Firehose, Lambda, "
+        "CloudWatch)")
+    run(["terraform", f"-chdir={INFRA}", "apply", "-input=false", plan_file])
+    for f in (plan_file, plan_file.with_suffix(".json")):   # applied: a saved plan cannot be applied twice
+        f.unlink(missing_ok=True)
+    out = tf_outputs()
     upload_code(c, tag)
     seed_dataset(c)
-    log("terraform apply (VPC, ALB + Cognito, ECS, RDS, GPU host, Kinesis, Firehose, Lambda, CloudWatch)")
-    run(["terraform", f"-chdir={INFRA}", "apply", "-auto-approve", "-input=false", f"-var=image_tag={tag}"])
-    out = tf_outputs()
+    load_database(out)
     if os.getenv("GITHUB_ACTIONS") != "true":
         secrets(c, out)
     if wait and out.get("services"):
@@ -590,6 +730,12 @@ def deploy(c: Ctx, tag: str, wait: bool = True) -> dict:
     summary(out)
     sync_github(c)
     return out
+
+
+def deploy(c: Ctx, tag: str, wait: bool = True) -> dict:
+    """Plan, then apply that plan: what an operator runs by hand (CI runs the two apart, with a review between)."""
+    plan(c, tag)
+    return apply(c, wait=wait)
 
 
 def summary(out: dict) -> None:
@@ -652,17 +798,24 @@ def serve(c: Ctx, run_name: str) -> None:
         sys.exit("serve refused: the active run was reset to none")
 
 
-def invoke(function: str, payload: dict, check: bool = True) -> dict | None:
+def invoke(function: str, payload: dict, check: bool = True, timeout_s: int = 60) -> dict | None:
     """`aws lambda invoke` -> the function's JSON result (None when the call failed and check is False). The payload
-    goes in as a file (fileb://): the same with AWS CLI v1 and v2, and no JSON quoting on the command line."""
+    goes in as a file (fileb://): the same with AWS CLI v1 and v2, and no JSON quoting on the command line. A long call
+    (the dataset Lambda) gets a read timeout past its own, and no retry: a retried invoke would run it twice."""
     with tempfile.TemporaryDirectory() as tmp:
         p, f = Path(tmp) / "in.json", Path(tmp) / "out.json"
         p.write_text(json.dumps(payload), encoding="utf-8")
-        cmd = ["aws", "lambda", "invoke", "--function-name", function, "--payload", f"fileb://{p}", str(f)]
-        if check:
+        cmd = ["aws", "lambda", "invoke", "--function-name", function, "--payload", f"fileb://{p}", str(f),
+               "--cli-read-timeout", str(timeout_s)]
+        env = {**os.environ, "AWS_MAX_ATTEMPTS": "1"} if timeout_s > 60 else None
+        if timeout_s <= 60 and check:
             run(cmd, quiet=True, capture=True)
-        elif subprocess.run(cmd, capture_output=True).returncode != 0:
-            return None
+        else:
+            done = subprocess.run(cmd, capture_output=True, text=True, env=env)
+            if done.returncode != 0:
+                if check:
+                    sys.exit(f"aws lambda invoke {function} failed: {done.stderr.strip()[-600:]}")
+                return None
         return json.loads(f.read_text(encoding="utf-8"))
 
 
@@ -790,24 +943,30 @@ def down(c: Ctx, all_: bool = False, yes: bool = False) -> None:
                          f"archive, database, secrets{' and the bootstrap stack' if all_ else ''}? "
                          "Type the name to confirm: ").strip() != c.name:
         sys.exit("aborted")
-    if subprocess.run(["aws", "s3api", "head-bucket", "--bucket", c.state_bucket], capture_output=True).returncode == 0:
+    remote = bucket_exists(c.state_bucket)
+    if remote:
         tf_init(c)
         out = tf_outputs()
+        if out.get("protect_data"):
+            sys.exit(f"'{c.name}' has protect_data = true (deletion protection on the database, load balancer and "
+                     f"login): set protect_data = false in environments/{c.env}.tfvars, deploy, then destroy")
         stop_training_vms(c, out)
         empty_bucket(out.get("audit_bucket") or c.bucket("audit"))  # Object Lock: force_destroy alone cannot
         log(f"terraform destroy {c.name} (only resources in this project's state)")
         os.environ.setdefault("TF_VAR_allowed_cidrs", json.dumps(["0.0.0.0/0"]))  # any value: destroy ignores it
-        run(["terraform", f"-chdir={INFRA}", "destroy", "-auto-approve", "-input=false"])
+        run(["terraform", f"-chdir={INFRA}", "destroy", "-auto-approve", "-input=false", *tf_vars(c)])
     else:
         print(f"state bucket {c.state_bucket} not found: the main stack is already gone")
     if all_:
         log("Destroying the bootstrap stack (state bucket + CI role), last")
-        if (BOOT / "terraform.tfstate").exists():
-            run(["terraform", f"-chdir={BOOT}", "init", "-input=false"])
-            run(["terraform", f"-chdir={BOOT}", "destroy", "-auto-approve", "-input=false", f"-var=github_repo={c.repo}",
-                 f"-var=create_oidc_provider={'true' if owns_oidc() else 'false'}"])
+        if remote or (BOOT / "terraform.tfstate").exists():
+            boot_backend(c, remote=False)  # the state leaves the bucket first: the bucket is destroyed with it
+            run(["terraform", f"-chdir={BOOT}", "destroy", "-auto-approve", "-input=false",
+                 *boot_vars(c, owns_oidc())])
+            for f in (BOOT_LOCAL, BOOT / "terraform.tfstate", BOOT / "terraform.tfstate.backup"):
+                f.unlink(missing_ok=True)
         else:
-            print("  no local bootstrap state (run `down --all` on the machine that ran `up`)")
+            print("  no bootstrap state found (neither the state bucket nor a local state file)")
     audit(c)
 
 
@@ -836,14 +995,22 @@ def main(argv=None) -> None:
     s.add_argument("--no-wait", action="store_true")
     sub.add_parser("check", help="read-only: settings and isolation before deploying")
     sub.add_parser("bootstrap")
-    s = sub.add_parser("deploy")
+    s = sub.add_parser("deploy", help="plan, then apply that plan")
     s.add_argument("--tag")
+    s.add_argument("--no-wait", action="store_true")
+    s = sub.add_parser("plan", help="registries + images, then a saved terraform plan (nothing else changes)")
+    s.add_argument("--tag")
+    s.add_argument("--out", type=Path, default=PLAN)
+    s = sub.add_parser("apply", help="apply a saved plan, then code, dataset, database")
+    s.add_argument("--plan", type=Path, default=PLAN)
     s.add_argument("--no-wait", action="store_true")
     s = sub.add_parser("images")
     s.add_argument("--tag")
     s.add_argument("names", nargs="*", default=[], help=f"some of: {', '.join(IMAGES)} (default: all)")
     sub.add_parser("code")
-    sub.add_parser("dataset")
+    s = sub.add_parser("dataset", help="the dataset -> S3 -> the database (the dataset Lambda), with its report")
+    s.add_argument("--force", action="store_true", help="upload again and reload every table (a re-ingest)")
+    s.add_argument("--report", action="store_true", help="only the database's report (nothing loaded)")
     sub.add_parser("secrets")
     s = sub.add_parser("handover-env")
     s.add_argument("--write", action="store_true")
@@ -885,6 +1052,10 @@ def main(argv=None) -> None:
         bootstrap(c)
     elif a.cmd == "deploy":
         deploy(c, a.tag or git_tag(), wait=not a.no_wait)
+    elif a.cmd == "plan":
+        plan(c, a.tag or git_tag(), a.out.resolve())
+    elif a.cmd == "apply":
+        apply(c, a.plan.resolve(), wait=not a.no_wait)
     elif a.cmd == "images":
         if unknown := [n for n in a.names if n not in IMAGES]:
             sys.exit(f"unknown image(s) {', '.join(unknown)}: choose from {', '.join(IMAGES)}")
@@ -894,8 +1065,15 @@ def main(argv=None) -> None:
         deployed_outputs(c)
         upload_code(c, git_tag())
     elif a.cmd == "dataset":
-        deployed_outputs(c)
-        seed_dataset(c, force=True)
+        out = deployed_outputs(c)
+        if a.report:
+            import ingest
+            rep = invoke(out["dataset_function"], {"action": "report"}) or {}
+            keep_report(rep, "aws")
+            ingest.print_report(rep) if "tables" in rep else print(rep.get("error") or rep)
+            sys.exit(0 if rep.get("ok") else 1)
+        seed_dataset(c, force=a.force)
+        load_database(out, force=a.force)
     elif a.cmd == "secrets":
         secrets(c)
     elif a.cmd == "handover-env":
