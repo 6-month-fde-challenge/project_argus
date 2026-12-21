@@ -2,7 +2,7 @@
 # Upload a finished run's bundle to the AWS hand-over prefix: s3://$ARGUS_MODEL_BUCKET/handover/<run>/.
 # Runs ON the training VM (train.sh calls it after a run) or on any Linux / macOS machine with Docker or the AWS CLI.
 #
-#   bash deploy/hyperstack/upload.sh argus_prod_a100
+#   bash deploy/hyperstack/upload.sh argus_prod
 #
 # Credentials: ARGUS_HANDOVER_KEY_ID / ARGUS_HANDOVER_KEY_SECRET in .env - the upload-only key Terraform creates
 # (`python deploy/ops.py handover-env --write` puts them in .env). It may only write under handover/: it can neither read

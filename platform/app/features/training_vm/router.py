@@ -34,7 +34,7 @@ CONFIGS = "code/configs/"
 
 
 class StartRequest(BaseModel):
-    profile: str = "prod"           # prod (prod_a100.yaml) | smoke (the test profile) | another deployed profile
+    profile: str = "prod"           # prod (prod.yaml) | smoke (the test profile) | another deployed profile
     run_name: str
     reason: str = ""
     overrides: list[str] = []       # key=value, this run only
@@ -95,7 +95,7 @@ async def status(c: Container = Depends(get_container)):
 
 @router.post("/start")
 async def start(req: StartRequest, c: Container = Depends(get_container)):
-    if not PROFILE_RE.match(req.profile) or req.profile in ("base", "prod_a100"):
+    if not PROFILE_RE.match(req.profile) or req.profile == "base":
         raise BadRequest("profile: prod, smoke or another deployed profile")
     if not RUN_RE.match(req.run_name) or req.run_name.startswith("_") or req.run_name == "mlruns":
         raise BadRequest("run_name: lowercase letters, digits, - and _ (2-63 characters)")

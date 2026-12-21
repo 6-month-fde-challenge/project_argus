@@ -37,7 +37,7 @@
       "params": {"profile": {"type": "vm_profile", "required": true, "label": "profile"},
                  "run_name": {"type": "run_name", "label": "run name (empty: the profile's)"},
                  "overrides": {"type": "overrides", "label": "overrides for this run (key=value, one per line)"},
-                 "flavor": {"type": "flavor", "label": "machine (Hyperstack flavor; empty: HYPERSTACK_FLAVOR, else n3-A100x1)"},
+                 "flavor": {"type": "flavor", "label": "machine (Hyperstack flavor; empty: HYPERSTACK_FLAVOR; several, comma-separated: the first in stock)"},
                  "resume": {"type": "bool", "label": "resume: continue training/outputs/<run> from its first unfinished stage"},
                  "keep_vm": {"type": "bool", "label": "keep the VM afterwards"},
                  "replace": {"type": "bool", "label": "replace a local copy of the same name"}},

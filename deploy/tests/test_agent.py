@@ -17,10 +17,10 @@ import ops_catalog as cat  # noqa: E402
 def repo(tmp_path):
     """A repository layout with two runs and two profiles."""
     (tmp_path / "deploy").mkdir()
-    for run in ("argus_prod_a100", "argus_smoke", "_scoring", "mlruns"):
+    for run in ("argus_prod", "argus_smoke", "_scoring", "mlruns"):
         (tmp_path / "training" / "outputs" / run).mkdir(parents=True)
     (tmp_path / "training" / "configs").mkdir(parents=True)
-    for name in ("prod_a100", "smoke"):
+    for name in ("prod", "smoke"):
         (tmp_path / "training" / "configs" / f"{name}.yaml").write_text("run_name: x\n")
     return tmp_path
 
@@ -52,7 +52,7 @@ def test_validation_rejects_anything_the_catalogue_does_not_allow(repo):
     with pytest.raises(cat.ActionError, match="unknown action"):
         cat.validate(actions, "rm_rf", {}, repo)
     with pytest.raises(cat.ActionError, match="unknown parameters"):
-        cat.validate(actions, "serve", {"run": "argus_prod_a100", "cmd": "id"}, repo)
+        cat.validate(actions, "serve", {"run": "argus_prod", "cmd": "id"}, repo)
     for bad in ("argus_missing", "../etc", "_scoring", "mlruns", "a; reboot"):
         with pytest.raises(cat.ActionError):
             cat.validate(actions, "serve", {"run": bad}, repo)
@@ -61,9 +61,9 @@ def test_validation_rejects_anything_the_catalogue_does_not_allow(repo):
     with pytest.raises(cat.ActionError):
         cat.validate(actions, "apply", {"services": ["scoring", "postgres"]}, repo)
     with pytest.raises(cat.ActionError):
-        cat.validate(actions, "loadtest", {"run": "argus_prod_a100", "config": "configs/prod_a100.yaml", "rps": 0, "duration": 30}, repo)
+        cat.validate(actions, "loadtest", {"run": "argus_prod", "config": "configs/prod.yaml", "rps": 0, "duration": 30}, repo)
     with pytest.raises(cat.ActionError):
-        cat.validate(actions, "loadtest", {"run": "argus_prod_a100", "config": "../../etc/passwd", "rps": 5, "duration": 30}, repo)
+        cat.validate(actions, "loadtest", {"run": "argus_prod", "config": "../../etc/passwd", "rps": 5, "duration": 30}, repo)
     with pytest.raises(cat.ActionError):
         cat.validate(actions, "check", {"full": "yes"}, repo)  # a bool must be a bool
     for bad in ("nope", "prod_a100", "base", "smoke; id", "../smoke"):   # prod, smoke or another existing profile
@@ -124,11 +124,11 @@ def test_commands_are_rendered_the_same_way_the_ui_shows_them(repo):
     assert cat.render(actions, "check", p, "linux")[0] == ["python3", "deploy/check.py"]  # no --full
     p = cat.validate(actions, "hs_check", {"full": True}, repo)
     assert cat.render(actions, "hs_check", p, "linux")[0] == ["python3", "deploy/hyperstack/hs.py", "check", "--full"]
-    p = cat.validate(actions, "scenarios", {"config": "configs/prod_a100.yaml"}, repo)
+    p = cat.validate(actions, "scenarios", {"config": "configs/prod.yaml"}, repo)
     argv = cat.render(actions, "scenarios", p, "linux")[0]
-    assert argv[-4:] == ["--config", "configs/prod_a100.yaml", "--url", "http://localhost:8080"] and "--run" not in argv
-    p = cat.validate(actions, "prefetch", {"profile": "prod_a100"}, repo)
-    assert "configs/prod_a100.yaml" in cat.render(actions, "prefetch", p, "linux")[0]
+    assert argv[-4:] == ["--config", "configs/prod.yaml", "--url", "http://localhost:8080"] and "--run" not in argv
+    p = cat.validate(actions, "prefetch", {"profile": "prod"}, repo)
+    assert "configs/prod.yaml" in cat.render(actions, "prefetch", p, "linux")[0]
 
 
 def test_the_rehearsal_action_opens_the_floci_web_console_unless_told_not_to(repo):
@@ -176,7 +176,7 @@ def queue(ops: Path, rid: str, action: str, params: dict, created: str) -> Path:
 def test_the_agent_runs_the_queue_in_order_and_reports_each_result(repo):
     fake_catalogue(repo)
     ops = repo / "training" / "outputs" / "_platform" / "ops"
-    a = queue(ops, "000000000001aaaa", "hello", {"run": "argus_prod_a100"}, "2026-01-01T00:00:01Z")
+    a = queue(ops, "000000000001aaaa", "hello", {"run": "argus_prod"}, "2026-01-01T00:00:01Z")
     b = queue(ops, "000000000002bbbb", "fail", {}, "2026-01-01T00:00:02Z")
     c = queue(ops, "000000000003cccc", "hello", {"run": "../etc"}, "2026-01-01T00:00:03Z")   # refused by the agent
     d = queue(ops, "000000000004dddd", "hello", {"run": "argus_smoke"}, "2026-01-01T00:00:04Z")
@@ -185,7 +185,7 @@ def test_the_agent_runs_the_queue_in_order_and_reports_each_result(repo):
     while item := ag.next_queued():
         ag.execute(*item)
     ra, rb, rc, rd = (json.loads(f.read_text()) for f in (a, b, c, d))
-    assert ra["status"] == "succeeded" and ra["exit_code"] == 0 and "hello argus_prod_a100" in a.with_suffix(".log").read_text()
+    assert ra["status"] == "succeeded" and ra["exit_code"] == 0 and "hello argus_prod" in a.with_suffix(".log").read_text()
     assert ra["command"] and ra["started"] and ra["finished"]  # the exact command is recorded for the UI
     assert rb["status"] == "failed" and rb["exit_code"] == 3
     assert rc["status"] == "failed" and "refused by the agent" in rc["message"]
@@ -198,7 +198,7 @@ def test_the_agent_runs_the_queue_in_order_and_reports_each_result(repo):
 def test_an_action_cut_off_by_a_restart_is_reported_never_rerun(repo):
     fake_catalogue(repo)
     ops = repo / "training" / "outputs" / "_platform" / "ops"
-    f = queue(ops, "000000000005eeee", "hello", {"run": "argus_prod_a100"}, "2026-01-01T00:00:05Z")
+    f = queue(ops, "000000000005eeee", "hello", {"run": "argus_prod"}, "2026-01-01T00:00:05Z")
     f.write_text(json.dumps({**json.loads(f.read_text()), "status": "running"}))
     ag = agent_mod.Agent(ops, repo)
     ag.recover()

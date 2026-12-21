@@ -1,4 +1,12 @@
-"""Pipeline configuration: one YAML file, dotted --set overrides (e.g. sft_scorer.epochs=2)."""
+"""Pipeline configuration: one YAML file, dotted --set overrides (e.g. sft_scorer.epochs=2).
+
+Layers, later wins: base.yaml <- the profile (`extends`) <- the GPU file named by `gpu` (configs/gpu/<name>.yaml)
+<- --set overrides. Training settings (base.yaml) and machine sizes (gpu/*.yaml) are kept apart: a GPU file sets
+only per-device batch sizes and loader workers (GPU_KEYS), and each stage states the batch the optimizer sees
+(`effective_batch`), so grad_accum = effective_batch / batch_size is derived here. A smaller GPU then changes how
+many micro-batches make one step, never what the model learns from (argus_prod_l40 halved its batches by hand and the
+7B pilot pairs did not learn). `gpu: auto` is resolved on the training machine (gpu_for_memory, pipeline.main).
+"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -55,15 +63,75 @@ def removed_keys(raw: dict) -> list[str]:
     return [f"{key}: {why}" for key, why in REMOVED_KEYS.items() if _has(raw, key)]
 
 
-def load_config(path: str | Path, overrides: list[str] | None = None) -> Config:
-    raw = _read(Path(path))
+GPU_DIR = Path(__file__).resolve().parents[1] / "configs" / "gpu"
+# The only settings a GPU file may change: what fits in the device's memory, never what is learned.
+GPU_KEYS = {"eval": {"batch_size"}, "efficiency": {"dataloader_workers"},
+            **{stage: {"batch_size"} for stage in ("pilot", "cpt", "sft_scorer", "sft_explainer", "dpo",
+                                                   "distill_scorer", "distill_explainer")}}
+
+
+def gpu_names(gpu_dir: Path = GPU_DIR) -> list[str]:
+    return sorted(p.stem for p in gpu_dir.glob("*.yaml"))
+
+
+def read_gpu(name: str, gpu_dir: Path = GPU_DIR) -> dict:
+    """configs/gpu/<name>.yaml, checked against GPU_KEYS."""
+    path = gpu_dir / f"{name}.yaml"
+    if not path.is_file():
+        raise ValueError(f"gpu '{name}': no configs/gpu/{name}.yaml (known: {', '.join(gpu_names(gpu_dir))}, or auto)")
+    raw = yaml.safe_load(path.read_text()) or {}
+    bad = [f"{section}.{key}" for section, keys in raw.items()
+           for key in (keys if isinstance(keys, dict) else {"(whole section)": 0})
+           if key not in GPU_KEYS.get(section, set())]
+    if bad:
+        raise ValueError(f"configs/gpu/{name}.yaml may set only per-device sizes, not: {', '.join(bad)}")
+    return raw
+
+
+def gpu_for_memory(total_bytes: int, gpu_dir: Path = GPU_DIR) -> str:
+    """The GPU file for a device of `total_bytes`: the largest <N>gb file the device holds (10% slack: an "80 GB"
+    card reports a little less). A device smaller than every file fails: add a file for it."""
+    sizes = sorted((int(n[:-2]), n) for n in gpu_names(gpu_dir) if n.endswith("gb") and n[:-2].isdigit())
+    fits = [name for gb, name in sizes if gb * 0.9e9 <= total_bytes]
+    if not fits:
+        raise ValueError(f"no GPU file fits a {total_bytes / 1e9:.0f} GB device: add configs/gpu/<N>gb.yaml "
+                         f"(known: {', '.join(n for _, n in sizes)})")
+    return fits[-1]
+
+
+def derive_grad_accum(raw: dict) -> None:
+    """Every section with `effective_batch` gets grad_accum = effective_batch / batch_size (whole numbers only)."""
+    for name, section in raw.items():
+        if not isinstance(section, dict) or "effective_batch" not in section:
+            continue
+        if "grad_accum" in section:
+            raise ValueError(f"{name}.grad_accum: set {name}.effective_batch instead "
+                             f"(grad_accum = effective_batch / batch_size follows from it)")
+        eff, batch = int(section["effective_batch"]), int(section["batch_size"])
+        if eff < batch or eff % batch:
+            raise ValueError(f"{name}: effective_batch {eff} is not a whole multiple of batch_size {batch}")
+        section["grad_accum"] = eff // batch
+
+
+def _parse(overrides: list[str] | None) -> dict:
+    out: dict = {}
     for item in overrides or []:
         key, value = item.split("=", 1)
         *parents, leaf = key.split(".")
-        node = raw
+        node = out
         for p in parents:
             node = node.setdefault(p, {})
         node[leaf] = yaml.safe_load(value)
+    return out
+
+
+def load_config(path: str | Path, overrides: list[str] | None = None) -> Config:
+    raw, over = _read(Path(path)), _parse(overrides)
+    gpu = over.get("gpu", raw.get("gpu"))
+    if gpu and gpu != "auto":
+        raw = _deep_merge(raw, read_gpu(str(gpu)))
+    raw = _deep_merge(raw, over)
     if problems := removed_keys(raw):
         raise ValueError(f"{path}: these settings were removed -\n  " + "\n  ".join(problems))
+    derive_grad_accum(raw)
     return Config(raw)

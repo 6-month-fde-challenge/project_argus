@@ -17,11 +17,11 @@ RUN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,62}$")
 PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$")
 CONFIG_RE = re.compile(r"^configs/[A-Za-z0-9][A-Za-z0-9_-]{0,62}\.yaml$")
 VM_PROFILES = ("prod", "smoke")                 # deploy/common.sh config_for_profile; any other existing profile too
-NOT_VM_PROFILES = ("base", "prod_a100")         # the shared settings (not a run) / what "prod" trains (one name)
+NOT_VM_PROFILES = ("base",)               # the shared settings (not a run)
 # "key=value" settings overrides for a run (argus_ft --set): a dotted key, a value without line breaks
 OVERRIDE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*=[^\r\n\x00]{0,300}$")
 MAX_OVERRIDES = 40
-FLAVOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$")   # a Hyperstack flavor name, e.g. n3-A100x1
+FLAVOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,62}(,[A-Za-z0-9][A-Za-z0-9._-]{1,62}){0,5}$")   # a Hyperstack flavor name, e.g. n3-A100x1
 RESERVED_RUNS = ("mlruns",)                      # and every name starting with "_" (platform / scoring state)
 PLACEHOLDER = re.compile(r"\{(\w+)(\*|\?[^}]*)?\}")
 POWERSHELL = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "argus.ps1"]
@@ -97,10 +97,9 @@ def _check(name: str, spec: dict, value, repo: Path):
     elif t == "profile":
         if not profile_exists(repo, value):
             raise ActionError(f"{name}: no profile training/configs/{value}.yaml")
-    elif t == "vm_profile":                       # prod = configs/prod_a100.yaml, smoke = the test profile, or any
+    elif t == "vm_profile":                       # prod = configs/prod.yaml, smoke = the test profile, or any
         if value not in VM_PROFILES and (value in NOT_VM_PROFILES or not profile_exists(repo, value)):  # another
-            raise ActionError(f"{name}: prod, smoke or an existing profile (training/configs/<name>.yaml; not base, "
-                              "prod_a100 is prod)")
+            raise ActionError(f"{name}: prod, smoke or an existing profile (training/configs/<name>.yaml; not base)")
     elif t == "flavor":
         if not FLAVOR_RE.match(value):
             raise ActionError(f"{name}: a Hyperstack flavor name such as n3-A100x1")

@@ -104,12 +104,12 @@ services:
     env_file: .env
     environment:
       PYTHONDONTWRITEBYTECODE: "1"   # the code is mounted from the checkout: no __pycache__ left in it
-      ARGUS_CONFIG: ${SCORING_CONFIG:-configs/prod_a100.yaml}   # api: deadlines + time window (smoke.yaml: the test setup)
-      ARGUS_RUN: ${RUN_NAME:-argus_prod_a100}   # activated at start-up when servable; switch at runtime from the UI
+      ARGUS_CONFIG: ${SCORING_CONFIG:-configs/prod.yaml}   # api: deadlines + time window (smoke.yaml: the test setup)
+      ARGUS_RUN: ${RUN_NAME:-argus_prod}   # activated at start-up when servable; switch at runtime from the UI
       VLLM_URL: http://explainer:8000
       # item 56 / LLD 6.3: the active run's FP8 scorer on vLLM, micro-batched (10 ms window, up to 64)
       VLLM_SCORER_URL: http://vllm-scorer:8000
-      VLLM_SCORER_RUN: ${RUN_NAME:-argus_prod_a100}
+      VLLM_SCORER_RUN: ${RUN_NAME:-argus_prod}
       # LLD 3.1: live features (customer history, devices, cities, velocity, lists); 15 ms read timeout
       REDIS_URL: redis://redis:6379/0   # + REDIS_PASSWORD from .env (required; argus.ps1 / the VM setup generate it)
     ports: ["${ARGUS_SCORING_BIND:-127.0.0.1}:${ARGUS_SCORING_PORT:-8080}:8080"]
@@ -121,11 +121,11 @@ services:
     image: vllm/vllm-openai:v0.33.0
     profiles: ["serve"]
     volumes:
-      - ./training/outputs/${RUN_NAME:-argus_prod_a100}/scorer_student/fp8:/models/scorer:ro
+      - ./training/outputs/${RUN_NAME:-argus_prod}/scorer_student/fp8:/models/scorer:ro
     ipc: host
     command: >
       --model /models/scorer
-      --served-model-name argus-scorer-${RUN_NAME:-argus_prod_a100}
+      --served-model-name argus-scorer-${RUN_NAME:-argus_prod}
       --convert classify
       --pooler-config '{"use_activation": false}'
       --max-model-len 1024
@@ -154,7 +154,7 @@ services:
     image: vllm/vllm-openai:v0.33.0
     profiles: ["serve"]
     volumes:
-      - ./training/outputs/${EXPLAINER_RUN:-argus_prod_a100}/explainer_student/awq:/models/explainer:ro
+      - ./training/outputs/${EXPLAINER_RUN:-argus_prod}/explainer_student/awq:/models/explainer:ro
     ports: ["${ARGUS_BIND:-127.0.0.1}:${ARGUS_EXPLAINER_PORT:-8000}:8000"]
     ipc: host
     command: >

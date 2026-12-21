@@ -2,8 +2,8 @@
 """Write a run's hand-over manifest: training/outputs/<run>/bundle.json (standard library only: runs on the training
 VM's host python, on a laptop, and inside the AWS registrar Lambda for the same rules).
 
-    python3 deploy/hyperstack/bundle.py training/outputs/argus_prod_a100        # writes bundle.json, prints a summary
-    python3 deploy/hyperstack/bundle.py training/outputs/argus_prod_a100 --verify   # checks the files against it
+    python3 deploy/hyperstack/bundle.py training/outputs/argus_prod        # writes bundle.json, prints a summary
+    python3 deploy/hyperstack/bundle.py training/outputs/argus_prod --verify   # checks the files against it
 
 bundle.json = {run, created, status, status_reason, files: [{path, bytes, sha256}], excluded}. The bundle is the run
 folder without training intermediates (checkpoints, optimizer / scheduler / RNG states); `status` comes from the one

@@ -50,7 +50,7 @@ def host(tmp_path):
     configs = repo / "training" / "configs"
     configs.mkdir(parents=True)
     (configs / "base.yaml").write_text("run_name: argus_base\n")
-    (configs / "prod_a100.yaml").write_text("extends: base.yaml\nrun_name: argus_prod_a100\n")
+    (configs / "prod.yaml").write_text("extends: base.yaml\nrun_name: argus_prod\n")
     (configs / "smoke.yaml").write_text("extends: base.yaml\nrun_name: smoke\ntest_run: true\n")
     (configs / "custom.yaml").write_text("extends: base.yaml\nrun_name: argus_custom\n")
     (repo / ".env").write_text("ARGUS_UI_PORT=3000\n")
@@ -123,7 +123,7 @@ def test_prod_smoke_or_an_existing_profile_and_the_saved_choice(host):
 def test_profile_to_config_and_run(host):
     repo, _ = host
     r = bash(repo, 'echo "$(config_for_profile prod) $(run_for_profile prod) $(run_for_profile smoke)"')
-    assert r.stdout.strip() == "prod_a100 argus_prod_a100 smoke"
+    assert r.stdout.strip() == "prod argus_prod smoke"
 
 
 def test_setup_and_train_refuse_to_guess_a_profile(host):
@@ -179,14 +179,14 @@ def make_run(repo, name, awq: bool, fp8: bool = True):
 
 def test_serve_starts_redis_and_the_scorer_before_the_api_and_survives_a_failing_explainer(host):
     repo, run = host
-    make_run(repo, "argus_prod_a100", awq=True)
-    r, calls = run("compose/serve.sh", "argus_prod_a100", env={"EXPLAINER_FAILS": "1"})
+    make_run(repo, "argus_prod", awq=True)
+    r, calls = run("compose/serve.sh", "argus_prod", env={"EXPLAINER_FAILS": "1"})
     assert r.returncode == 0, r.stderr + r.stdout
     ups = [line.split(" up -d ", 1)[1] for line in calls.splitlines() if " up -d " in line and "--profile serve" in line]
     assert ups == ["redis", "--force-recreate vllm-scorer", "--force-recreate scoring", "--force-recreate explainer"]
     assert "explanations come from templates" in r.stdout
     env = (repo / ".env").read_text()
-    assert "RUN_NAME=argus_prod_a100" in env and "EXPLAINER_RUN=argus_prod_a100" in env and "REDIS_PASSWORD=" in env
+    assert "RUN_NAME=argus_prod" in env and "EXPLAINER_RUN=argus_prod" in env and "REDIS_PASSWORD=" in env
     # a fresh Linux host: every required secret is generated (16+ characters, the two tokens different)
     values = dict(line.split("=", 1) for line in env.splitlines() if "=" in line)
     tokens = [values.get(k, "") for k in ("ARGUS_SCORING_TOKEN", "ARGUS_SCORING_ADMIN_TOKEN", "REDIS_PASSWORD")]
@@ -205,10 +205,10 @@ def test_serve_an_xgboost_run_without_explainer_starts_no_vllm(host):
 
 def test_serve_refuses_while_training_holds_the_gpu_unless_forced(host):
     repo, run = host
-    make_run(repo, "argus_prod_a100", awq=False)
-    r, _ = run("compose/serve.sh", "argus_prod_a100", env={"TMUX_SESSION": "0"})       # tmux 'train' exists
+    make_run(repo, "argus_prod", awq=False)
+    r, _ = run("compose/serve.sh", "argus_prod", env={"TMUX_SESSION": "0"})       # tmux 'train' exists
     assert r.returncode != 0 and "training is using the GPU" in r.stderr
-    r, _ = run("compose/serve.sh", "argus_prod_a100", env={"TMUX_SESSION": "0", "FORCE": "1"})
+    r, _ = run("compose/serve.sh", "argus_prod", env={"TMUX_SESSION": "0", "FORCE": "1"})
     assert r.returncode == 0, r.stderr
 
 
@@ -231,7 +231,7 @@ def test_train_runs_the_profile_in_tmux_and_uploads_when_the_handover_is_set(hos
     assert r.returncode == 0, r.stderr
     assert any(line.startswith("tmux new-session") for line in calls.splitlines())
     text = runner(repo)
-    assert "configs/prod_a100.yaml" in text and "upload.sh" in text and "argus_prod_a100" in text
+    assert "configs/prod.yaml" in text and "upload.sh" in text and "argus_prod" in text
     assert "finished with exit code" in text
 
 
@@ -514,31 +514,31 @@ def test_report_failure_refuses_success_and_bad_names_and_needs_the_handover(hos
 def test_upload_only_sends_the_files_then_bundle_json_with_the_upload_only_key(host, floci):
     repo, run = host
     bucket = floci.bucket("argus-models")
-    d = make_run(repo, "argus_prod_a100", awq=True)
+    d = make_run(repo, "argus_prod", awq=True)
     (d / "checkpoint-10").mkdir()
     (d / "checkpoint-10" / "optimizer.pt").write_text("x")
     (repo / ".env").write_text(f"ARGUS_MODEL_BUCKET={bucket}\nARGUS_HANDOVER_KEY_ID=AKIAHANDOVER\n"
                                "ARGUS_HANDOVER_KEY_SECRET=s3cret\nAWS_REGION=ap-south-1\n")
-    r, calls = run("hyperstack/train.sh", "argus_prod_a100", env={"UPLOAD_ONLY": "1"})
+    r, calls = run("hyperstack/train.sh", "argus_prod", env={"UPLOAD_ONLY": "1"})
     assert r.returncode == 0, r.stderr + r.stdout
     aws = [line for line in calls.splitlines() if line.startswith("aws ")]
     assert aws[0].startswith("aws s3 sync") and "--exclude bundle.json" in aws[0] and "*checkpoint-*" in aws[0]
-    assert aws[-1].startswith("aws s3 cp") and f"s3://{bucket}/handover/argus_prod_a100/bundle.json" in aws[-1].split()
+    assert aws[-1].startswith("aws s3 cp") and f"s3://{bucket}/handover/argus_prod/bundle.json" in aws[-1].split()
     assert "key=AKIAHANDOVER" in calls and "s3cret" not in r.stdout + r.stderr
     bundle = json.loads((d / "bundle.json").read_text())
     paths = {f["path"] for f in bundle["files"]}
     assert "report.json" in paths and not [p for p in paths if "checkpoint-" in p]
     # what actually reached S3 (Floci): every bundle file and bundle.json, never a checkpoint
-    landed = {k.split("handover/argus_prod_a100/", 1)[1] for k in floci.keys(bucket, "handover/argus_prod_a100/")}
+    landed = {k.split("handover/argus_prod/", 1)[1] for k in floci.keys(bucket, "handover/argus_prod/")}
     assert landed == paths | {"bundle.json"}
-    assert json.loads(floci.body(bucket, "handover/argus_prod_a100/bundle.json")) == bundle
+    assert json.loads(floci.body(bucket, "handover/argus_prod/bundle.json")) == bundle
 
 
 def test_upload_through_the_aws_cli_image_passes_an_emulator_endpoint_on_and_nothing_else(host, tmp_path):
     """Without an installed AWS CLI, upload.sh runs amazon/aws-cli in Docker: the container sees only what is passed
     to it, so AWS_ENDPOINT_URL (Floci) must be passed too, or the upload would go to real AWS. Not set: not passed."""
     repo, run = host
-    make_run(repo, "argus_prod_a100", awq=False)
+    make_run(repo, "argus_prod", awq=False)
     (repo / ".env").write_text("ARGUS_MODEL_BUCKET=b\nARGUS_HANDOVER_KEY_ID=k\nARGUS_HANDOVER_KEY_SECRET=s\n")
     bare = tmp_path / "no-aws-cli"                                    # the stubs, a python3, and no `aws`
     bare.mkdir()
@@ -547,20 +547,20 @@ def test_upload_through_the_aws_cli_image_passes_an_emulator_endpoint_on_and_not
             (bare / f.name).symlink_to(f)
     (bare / "python3").symlink_to(sys.executable)
     path = f"{bare}:/usr/bin:/bin"
-    r, calls = run("hyperstack/upload.sh", "argus_prod_a100", env={"PATH": path, "AWS_ENDPOINT_URL": "http://floci:4566"})
+    r, calls = run("hyperstack/upload.sh", "argus_prod", env={"PATH": path, "AWS_ENDPOINT_URL": "http://floci:4566"})
     assert r.returncode == 0, r.stderr
     docker = [x for x in calls.splitlines() if x.startswith("docker run") and "amazon/aws-cli" in x]
     assert len(docker) == 2 and all("-e AWS_ENDPOINT_URL=http://floci:4566" in x for x in docker)
     assert "--network" not in calls
     # the rehearsal's training VM: the emulator answers as host "aws" on its Docker network only
     (tmp_path / "calls.log").write_text("")
-    r, calls = run("hyperstack/upload.sh", "argus_prod_a100", env={
+    r, calls = run("hyperstack/upload.sh", "argus_prod", env={
         "PATH": path, "AWS_ENDPOINT_URL": "http://aws:4566", "ARGUS_AWS_CLI_NETWORK": "argus_solution_default"})
     assert r.returncode == 0, r.stderr
     docker = [x for x in calls.splitlines() if x.startswith("docker run") and "amazon/aws-cli" in x]
     assert len(docker) == 2 and all("--network argus_solution_default" in x for x in docker)
     (tmp_path / "calls.log").write_text("")
-    r, calls = run("hyperstack/upload.sh", "argus_prod_a100", env={"PATH": path, "AWS_ENDPOINT_URL": "",
+    r, calls = run("hyperstack/upload.sh", "argus_prod", env={"PATH": path, "AWS_ENDPOINT_URL": "",
                                                                     "ARGUS_AWS_CLI_NETWORK": "argus_solution_default"})
     assert r.returncode == 0, r.stderr
     assert "amazon/aws-cli" in calls and "AWS_ENDPOINT_URL" not in calls and "--network" not in calls
@@ -633,16 +633,16 @@ def test_hs_aws_cli_image_gets_the_emulator_endpoint_only_when_set(monkeypatch, 
 
 def test_upload_needs_the_handover_settings_and_a_finished_run(host):
     repo, run = host
-    r, _ = run("hyperstack/upload.sh", "argus_prod_a100")
+    r, _ = run("hyperstack/upload.sh", "argus_prod")
     assert r.returncode != 0 and "no finished run" in r.stderr
-    make_run(repo, "argus_prod_a100", awq=False)
-    r, _ = run("hyperstack/upload.sh", "argus_prod_a100")
+    make_run(repo, "argus_prod", awq=False)
+    r, _ = run("hyperstack/upload.sh", "argus_prod")
     assert r.returncode != 0 and "handover-env" in r.stderr
 
 
 def test_bundle_verify_catches_a_changed_file(host):
     repo, _ = host
-    d = make_run(repo, "argus_prod_a100", awq=False)
+    d = make_run(repo, "argus_prod", awq=False)
     py = sys.executable
     assert subprocess.run([py, "deploy/hyperstack/bundle.py", str(d)], cwd=repo, capture_output=True).returncode == 0
     assert subprocess.run([py, "deploy/hyperstack/bundle.py", str(d), "--verify"], cwd=repo,

@@ -53,7 +53,7 @@ function ladder(pres, d, n) {
     "On 2+ GPUs the scorer branch (4a, 6a) runs beside the explainer branch (3, 4b, 5, 6b).",
     "A failed stage stops the run; --resume continues from the first unfinished stage.",
   ], { fs: 9 });
-  d.footer(s, n, "README section 4, training/configs/prod_a100.yaml");
+  d.footer(s, n, "README section 4, training/configs/prod.yaml");
 }
 
 // ------------------------------------------------------------------ 10. hand-over, registry, serving

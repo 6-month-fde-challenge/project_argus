@@ -1,0 +1,12 @@
+# Per-device sizes for a 48 GB GPU (L40, L40S): the sizes that fit on the L40 of run argus_prod_l40.
+# Only per-device sizes belong here (argus_ft.config.GPU_KEYS); the batch each optimizer step sees stays the
+# effective_batch of base.yaml (gradient accumulation makes up the smaller device batch).
+efficiency: {dataloader_workers: 4}
+eval: {batch_size: 32}
+pilot: {batch_size: 8}              # effective 16 -> grad_accum 2
+cpt: {batch_size: 2}                # effective 16 -> 8
+sft_scorer: {batch_size: 8}         # effective 32 -> 4
+sft_explainer: {batch_size: 4}      # effective 32 -> 8
+dpo: {batch_size: 2}                # effective 16 -> 8
+distill_scorer: {batch_size: 16}    # effective 32 -> 2
+distill_explainer: {batch_size: 8}  # effective 32 -> 4

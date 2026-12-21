@@ -3,7 +3,7 @@
 # the run's bundle (bundle.json with every file's sha256) is uploaded to the S3 hand-over prefix if the VM has the
 # hand-over settings (ARGUS_MODEL_BUCKET, ARGUS_HANDOVER_KEY_ID / _SECRET in .env).
 #
-#   PROFILE=prod  bash deploy/hyperstack/train.sh                  # prod_a100: the production run
+#   PROFILE=prod  bash deploy/hyperstack/train.sh                  # prod: the production run
 #   PROFILE=smoke bash deploy/hyperstack/train.sh                  # the test profile
 #   PROFILE=prod  bash deploy/hyperstack/train.sh --set pilot.max_steps=30   # extra pipeline arguments
 #   PROFILE=my_profile bash deploy/hyperstack/train.sh                # any other profile of training/configs

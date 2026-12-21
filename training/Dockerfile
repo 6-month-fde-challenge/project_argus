@@ -29,4 +29,4 @@ COPY argus_ft ./argus_ft
 COPY configs ./configs
 
 # data/, outputs/ and the HF cache are bind-mounted by docker-compose so they survive the container
-CMD ["python", "-m", "argus_ft.pipeline", "--config", "configs/prod_a100.yaml"]
+CMD ["python", "-m", "argus_ft.pipeline", "--config", "configs/prod.yaml"]

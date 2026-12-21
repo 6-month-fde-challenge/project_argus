@@ -19,7 +19,7 @@ def test_stream_inputs_are_validated_before_any_call(client):
     assert client.post("/api/v1/stream/inject", json={"n": 0}).status_code == 400
     assert client.get("/api/v1/stream/summary?minutes=0").status_code == 400
     assert client.post("/api/v1/stream/shadow", json={"run": "../../etc"}).status_code == 400
-    assert client.post("/api/v1/stream/shadow", json={"run": "argus_prod_a100"}).status_code == 502  # valid, stream down
+    assert client.post("/api/v1/stream/shadow", json={"run": "argus_prod"}).status_code == 502  # valid, stream down
 
 
 def test_ports_and_origins_come_from_the_environment(monkeypatch):

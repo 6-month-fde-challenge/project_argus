@@ -97,7 +97,7 @@ def test_label_maturity_and_downsampling():
 
 
 # ------------------------------------------------------------------ profiles
-@pytest.mark.parametrize("profile", ["base", "smoke", "prod_a100"])
+@pytest.mark.parametrize("profile", ["base", "smoke", "prod"])
 def test_every_profile_resolves_and_lists_known_stages(profile):
     from argus_ft.prefetch import profile_models
     from argus_ft.stages import LADDER
@@ -121,7 +121,7 @@ def test_production_pilots_three_ungated_apache_models():
     """CRD base-model selection: >= 3 open-weight models, 1B-8B, commercial licence. All three are Apache-2.0 and ungated
     on Hugging Face (Llama 3.2 / Gemma 2 need manual approval: README, deviations); Qwen2.5-3B is excluded (its licence
     does not allow commercial use)."""
-    for name in ("base", "prod_a100"):
+    for name in ("base", "prod"):
         cfg = load_config(CONFIGS / f"{name}.yaml")
         assert list(cfg.pilot.candidates) == UNGATED_PILOT, name
         assert "Qwen/Qwen2.5-3B-Instruct" not in cfg.pilot.candidates
@@ -135,7 +135,7 @@ def test_lora_targets_exist_in_every_pilot_architecture_and_the_scorer_runs_with
     transformers = pytest.importorskip("transformers")
     import torch
     from argus_ft.modeling import add_lora
-    cfg = load_config(CONFIGS / "prod_a100.yaml")
+    cfg = load_config(CONFIGS / "prod.yaml")
     eos = 2
     conf = getattr(transformers, f"{arch}Config")(vocab_size=40, hidden_size=16, intermediate_size=32,
                                                   num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=2,
@@ -152,9 +152,9 @@ def test_lora_targets_exist_in_every_pilot_architecture_and_the_scorer_runs_with
 
 def test_only_the_smoke_profile_is_a_test_profile_and_production_uses_the_lld_values():
     profiles = {path.stem: load_config(path) for path in sorted(CONFIGS.glob("*.yaml"))}
-    assert set(profiles) == {"base", "prod_a100", "prod_poc", "smoke"}  # prod_poc: prod_a100 with POC pass marks
+    assert set(profiles) == {"base", "prod", "prod_poc", "smoke"}  # prod_poc: prod with POC pass marks
     assert {name for name, cfg in profiles.items() if cfg.get("test_run")} == {"smoke"}
-    for name in ("base", "prod_a100", "prod_poc"):
+    for name in ("base", "prod", "prod_poc"):
         cfg = profiles[name]
         assert cfg.models.teacher == "Qwen/Qwen2.5-7B-Instruct" and cfg.models.student_scorer == "Qwen/Qwen2.5-0.5B"
         assert cfg.max_length == 1024 and cfg.eval.max_rows is None and cfg.pilot.neg_per_pos == 20
@@ -163,7 +163,7 @@ def test_only_the_smoke_profile_is_a_test_profile_and_production_uses_the_lld_va
         assert (cfg.cpt.epochs, cfg.cpt.lr, cfg.cpt.block_size) == (2, 2.0e-5, 2048)
         assert (cfg.api.deadline_ms, cfg.api.explain_cutoff_ms, cfg.api.time_window_minutes) == (250, 220, 15)
         assert "max_steps" not in cfg.sft_scorer and "token" not in cfg.api  # tokens come from .env only
-    assert profiles["prod_a100"].run_name == "argus_prod_a100"
+    assert profiles["prod"].run_name == "argus_prod"
 
 
 @pytest.mark.parametrize("bad", ["gate.mode=llm", "reuse_from=x", "api.allow_forced_runs=true", "api.token=t"])
@@ -229,10 +229,10 @@ def test_acceptance_judges_at_the_thresholds_the_profile_names():
 
 
 def test_poc_profile_loosens_only_the_pass_marks():
-    """prod_poc trains exactly like prod_a100; base keeps CRD 4 / FR-ML-13 as written; the recommended cut-offs still
+    """prod_poc trains exactly like prod; base keeps CRD 4 / FR-ML-13 as written; the recommended cut-offs still
     aim at the CRD values (lowering the aims would move the cut-offs and worsen the holdout numbers)."""
     from argus_ft.stages.acceptance import recommend_aims
-    base, prod, poc = (load_config(CONFIGS / f"{n}.yaml") for n in ("base", "prod_a100", "prod_poc"))
+    base, prod, poc = (load_config(CONFIGS / f"{n}.yaml") for n in ("base", "prod", "prod_poc"))
     crd = base.acceptance.targets
     assert base.acceptance.thresholds == "policy" and base.memorisation.max_leak_rate == 0.0
     assert (crd.recall, crd.precision_at_block, crd.pr_auc, crd.review_per_day) == (0.85, 0.70, 0.80, 12000)

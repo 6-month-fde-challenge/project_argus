@@ -1,7 +1,7 @@
 # Project ARGUS: rules for working on this repository
 
 VKPayments' fraud intelligence LLM, built to the five client documents (CRD, Architecture, Capacity Plan, HLD, LLD).
-Training runs on Hyperstack (one A100 VM per run, started from this machine by `hs.py` or from the AWS console by the
+Training runs on Hyperstack (one GPU VM per run: A100 by default, any GPU of 48 GB or more, sizes from `training/configs/gpu/`; started from this machine by `hs.py` or from the AWS console by the
 retrain Lambda); everything that serves payments runs on AWS ap-south-1.
 Start with README.md, then SETUP.md and deploy/README.md.
 

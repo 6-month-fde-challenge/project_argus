@@ -15,7 +15,7 @@ import { badOverrides, parseOverrides } from "./params";
 
 const RUN_RE = /^[a-z0-9][a-z0-9_-]{1,62}$/;
 const PROFILE_HINT: Record<string, string> = {
-  prod: "prod (prod_a100: the production run)",
+  prod: "prod (prod: the production run)",
   smoke: "smoke (test profile: tiny models, never served live)",
 };
 

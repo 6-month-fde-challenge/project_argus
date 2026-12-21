@@ -1,4 +1,4 @@
-# POC acceptance profile: the production training run (prod_a100.yaml, unchanged), judged against LOOSER targets
+# POC acceptance profile: the production training run (prod.yaml, unchanged), judged against LOOSER targets
 # than the client documents, at the thresholds the run recommends from validation instead of the fixed policy cut-offs.
 # A deliberate departure from CRD 4 / FR-ML-13 for the proof of concept: README section 23 ("Deviations") lists it.
 # The week-8 gate, the run status rule (training/argus_ft/run_status.py) and every measurement are unchanged; only the
@@ -7,7 +7,7 @@
 #   train:      python deploy/hyperstack/hs.py pipeline --profile prod_poc
 #   re-judge:   python -m argus_ft.pipeline --config configs/prod_poc.yaml --no-sync --set run_name=<run> \
 #                 --stages acceptance,registry          (an existing run: no GPU needed on the HYBRID path)
-extends: prod_a100.yaml
+extends: prod.yaml
 run_name: argus_prod_poc
 
 acceptance:

@@ -1,4 +1,4 @@
-# The GPU serving host (F1, F2, F6), when enabled (gpu_host_enabled): one g6.xlarge (1x NVIDIA L4 24 GB) running Docker Compose:
+# The GPU serving host (F1, F2, F6), when enabled (gpu_host_enabled): one var.instance_type (default g6.xlarge, 1x NVIDIA L4 24 GB) running Docker Compose:
 #   scoring    :8080  the Fraud Model API (FastAPI), built on the host from the serving code in S3
 #   vllm-scorer vLLM  the run's FP8 student scorer (LLM branch only), dynamic batching
 #   explainer  :8000  vLLM, the run's AWQ explainer
@@ -81,7 +81,7 @@ resource "aws_cloudwatch_log_group" "gpu" {
 locals {
   gpu_compose = templatefile("${path.module}/templates/gpu_compose.yml.tftpl", {
     region       = var.region, log_group = aws_cloudwatch_log_group.gpu.name, vllm_image = var.vllm_image
-    cw_namespace = var.cw_namespace
+    cw_namespace = var.cw_namespace, serving = var.serving
   })
   gpu_refresh = templatefile("${path.module}/templates/gpu_refresh.sh.tftpl", {
     region         = var.region, bucket = var.models_bucket.name, secret = var.app_secret_arn

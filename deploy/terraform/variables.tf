@@ -106,15 +106,36 @@ variable "enable_login" {
 
 # ---------------------------------------------------------------- the GPU serving host (Fraud Model API, vLLM, Redis)
 variable "gpu_host_enabled" {
-  description = "The g6.xlarge serving host. false = no GPU cost (the stream then decides by the fail-open rule)"
+  description = "The GPU serving host (gpu_instance_type). false = no GPU cost (the stream then decides by the fail-open rule)"
   type        = bool
   default     = true
 }
 
 variable "gpu_instance_type" {
-  description = "1x NVIDIA L4 24 GB (native FP8), 4 vCPU, 16 GB: the Capacity Plan's serving GPU"
+  description = "The serving GPU. Default g6.xlarge: 1x NVIDIA L4 24 GB (native FP8), 4 vCPU, 16 GB, the Capacity Plan's serving GPU. Any family with an Ampere-or-newer NVIDIA GPU serves the FP8 scorer and the AWQ explainer (g5 A10G, g6 L4, g6e L40S, p4d A100, p5 H100); size its memory shares with gpu_serving"
   type        = string
   default     = "g6.xlarge"
+  validation {
+    # FP8 (W8A8, weight-only on Ampere) and AWQ kernels in vLLM need compute capability >= 8.0: g4dn (T4) cannot serve
+    condition     = can(regex("^(g5|g6|g6e|g6f|gr6|gr6f|g7e|p4d|p4de|p5|p5e|p5en|p6-b200|p6e-gb200)\\.", var.gpu_instance_type))
+    error_message = "gpu_instance_type: an NVIDIA Ampere-or-newer GPU instance (g5, g6, g6e, g6f, gr6, g7e, p4d, p4de, p5, p5e, p5en, p6); FP8 / AWQ serving needs compute capability >= 8.0. Add a newer family here when AWS offers one."
+  }
+}
+
+variable "gpu_serving" {
+  description = "vLLM on the GPU host: the GPU memory share of each server (scorer + explainer at most 0.9 together) and their sequence limits. The defaults fit the 24 GB L4; on a bigger GPU the same shares give more KV cache. The console's Settings page (VLLM_*_GPU_UTIL) can still override a share on the host"
+  type = object({
+    scorer_gpu_util    = optional(number, 0.25)
+    explainer_gpu_util = optional(number, 0.45)
+    scorer_max_seqs    = optional(number, 64)   # LLD 6.3: micro-batches of up to 64
+    scorer_max_len     = optional(number, 1024) # CRD FR-FE-05: the 1,024-token prompt cap (base.yaml max_length)
+    explainer_max_len  = optional(number, 2048)
+  })
+  default = {}
+  validation {
+    condition     = var.gpu_serving.scorer_gpu_util > 0 && var.gpu_serving.explainer_gpu_util > 0 && var.gpu_serving.scorer_gpu_util + var.gpu_serving.explainer_gpu_util <= 0.9
+    error_message = "gpu_serving: each share above 0, scorer_gpu_util + explainer_gpu_util at most 0.9 (CUDA and the API need the rest)."
+  }
 }
 
 variable "gpu_spot" {
@@ -142,12 +163,12 @@ variable "vllm_image" {
 }
 
 variable "serving_config" {
-  description = "The scoring API's profile on AWS: production only (configs/prod_a100.yaml: 250 ms, candidates only)"
+  description = "The scoring API's profile on AWS: production only (configs/prod.yaml: 250 ms, candidates only)"
   type        = string
-  default     = "configs/prod_a100.yaml"
+  default     = "configs/prod.yaml"
   validation {
-    condition     = var.serving_config == "configs/prod_a100.yaml"
-    error_message = "AWS serves live traffic: the scoring API runs the production setup (configs/prod_a100.yaml) only."
+    condition     = var.serving_config == "configs/prod.yaml"
+    error_message = "AWS serves live traffic: the scoring API runs the production setup (configs/prod.yaml) only."
   }
 }
 
@@ -292,7 +313,7 @@ variable "retrain_quarterly_cron" {
 }
 
 variable "retrain_profile" {
-  description = "Training profile of scheduled runs (prod = configs/prod_a100.yaml)"
+  description = "Training profile of scheduled runs (prod = configs/prod.yaml)"
   type        = string
   default     = "prod"
 }
@@ -308,9 +329,10 @@ variable "hyperstack" {
   type = object({
     region = optional(string, "CANADA-1")
     flavor = optional(string, "n3-A100x1")
-    # the machine sizes the console may choose (the default flavor is always allowed); more than one GPU trains the
+    # the machine sizes the console may choose (the default flavor is always allowed): any GPU of >= 48 GB (the
+    # prod profile sizes its batches for it: training/configs/gpu); more than one GPU trains the
     # ladder's independent stages at once (training/argus_ft/schedule.py). Names: python deploy/hyperstack/hs.py list --flavors
-    flavors     = optional(list(string), ["n3-A100x1", "n3-A100x2", "n3-A100x4"])
+    flavors     = optional(list(string), ["n3-A100x1", "n3-A100x2", "n3-A100x4", "n3-H100x1", "n3-L40x1"])
     image       = optional(string, "Ubuntu Server 22.04 LTS R550 CUDA 12.4 with Docker")
     environment = optional(string, "argus")
     keypair     = optional(string, "argus-operator")

@@ -1,0 +1,9 @@
+# Production run on Hyperstack (one GPU): base.yaml already holds the production values of the client documents,
+# including the batch each optimizer step sees (`effective_batch`). This file only says which per-device sizes to use:
+# `gpu: auto` picks configs/gpu/<N>gb.yaml on the training machine from its GPU memory (80gb: A100 / H100 80 GB,
+# 48gb: L40 / L40S), so the same profile trains on any of them (--set gpu=48gb chooses one by hand).
+# Every model it uses (pilot: Qwen2.5-7B, Mistral-7B-v0.3, Qwen2.5-1.5B; students: Qwen2.5-0.5B / 1.5B) is ungated:
+# no Hugging Face token is needed.
+extends: base.yaml
+run_name: argus_prod
+gpu: auto

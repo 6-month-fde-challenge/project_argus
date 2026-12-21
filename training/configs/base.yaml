@@ -1,7 +1,8 @@
 # ARGUS-LM model ladder - full pipeline definition (Part 3, Section 5 / Figure 4).
 # Defaults are the PRODUCTION values of the client documents (LLD 5.4 training steps, LLD 6.3 serving config).
 # Profiles `extends:` this file and override only what differs:
-#   prod_a100.yaml - the production run on one A100 80 GB (batch sizes, data-loader workers)
+#   prod.yaml - the production run (gpu: auto - the per-device sizes of configs/gpu/<N>gb.yaml for the GPU it
+#                    runs on; 80gb = A100 / H100 80 GB, 48gb = L40 / L40S)
 #   smoke.yaml     - the test profile: tiny models and sizes, every stage, runs tagged `test` (never served live)
 
 run_name: argus_prod
@@ -9,6 +10,7 @@ data_dir: data/raw          # training files from argus_sample_data (argus_ft.da
 db_dir: data/db             # table snapshots (parquet), built from argus_sample_data
 output_dir: outputs
 seed: 42
+gpu: null                   # null: the batch sizes below; <N>gb: configs/gpu/<N>gb.yaml; auto: chosen on the GPU
 max_length: 1024            # CRD FR-FE-05: transaction prompt token cap; oldest [HIST] entries trimmed first
 gpu_memory_fraction: 0.95   # hard VRAM cap: fail with OOM instead of spilling into shared system RAM
 gpus: auto                  # stages run at once on separate GPUs when their inputs allow it (argus_ft/pipeline.py
@@ -91,8 +93,11 @@ pilot:
   max_steps: 300            # same budget for every pair
   val_rows: null            # null = every validation row ranks the 6 pairs
   batch_size: 8
-  grad_accum: 1
+  effective_batch: 16       # the batch each optimizer step sees, on any GPU (grad_accum = effective_batch / batch_size)
   lr: 3.0e-4
+  lr_by_model:              # 7B models diverged at 3e-4 (argus_prod_l40: chance-level PR-AUC); the 1.5B keeps 3e-4
+    Qwen/Qwen2.5-7B-Instruct: 1.0e-4
+    mistralai/Mistral-7B-Instruct-v0.3: 1.0e-4
   gradient_checkpointing: true
 
 #   ------------------------------------------------------------- week-8 gate (always follows its measurement)
@@ -106,7 +111,7 @@ cpt:
   block_size: 2048          # LLD: sequence length 2,048, packed
   epochs: 2
   batch_size: 2
-  grad_accum: 8
+  effective_batch: 16
   lr: 2.0e-5                # LLD: 2e-5, cosine
   gradient_checkpointing: true
 
@@ -116,7 +121,7 @@ sft_scorer:
   neg_per_pos: 20           # TR-DATA-09: 1:20
   epochs: 2
   batch_size: 8
-  grad_accum: 2
+  effective_batch: 32
   lr: 3.0e-4
   reason_weight: 0.5        # loss weight of the reason-code heads relative to the fraud head
   gradient_checkpointing: true
@@ -130,7 +135,7 @@ sft_explainer:
   answer_budget: 128        # max answer tokens (train and generate)
   epochs: 1
   batch_size: 4
-  grad_accum: 4
+  effective_batch: 32
   lr: 2.0e-4
   gradient_checkpointing: true
 
@@ -141,7 +146,7 @@ dpo:
   eval_pairs: 100           # latest pairs held out
   epochs: 1
   batch_size: 2
-  grad_accum: 8
+  effective_batch: 16
   beta: 0.1
   rpo_alpha: 1.0            # + NLL on the chosen answer: stops easy pairs collapsing the policy (TRL rpo_alpha)
   lr: 1.0e-5
@@ -152,7 +157,7 @@ distill_scorer:
   seed_offset: 1            # different genuine rows than the teacher saw
   epochs: 2
   batch_size: 16
-  grad_accum: 1
+  effective_batch: 32
   lr: 5.0e-4
   alpha: 0.5                # weight on hard labels; (1 - alpha) on teacher soft targets
   temperature: 2.0          # LLD: T = 2
@@ -165,7 +170,7 @@ distill_explainer:
   max_rows: 4000            # gold-training prompts the teacher answers
   epochs: 1
   batch_size: 8
-  grad_accum: 4
+  effective_batch: 32
   lr: 3.0e-4
   gradient_checkpointing: true
   lora: {r: 64, alpha: 128}
@@ -184,6 +189,7 @@ memorisation:
   min_run: 8                # FR-ML-13: >= 8 consecutive tokens of training text = a leak
   max_doc_frequency: 1      # only n-grams found in at most this many documents count (not shared boilerplate)
   max_leak_rate: 0.0        # leaking probes allowed per model; above it acceptance is NO-GO
+  control: true             # the untrained base model continues the same probes; only what training added is a leak
   batch_size: 8
 
 # 8 ------------------------------------------------------------- calibration + evaluation

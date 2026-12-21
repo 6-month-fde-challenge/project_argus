@@ -1,7 +1,7 @@
 """Serving setup and two-person approval: the rules every change made through the UI follows.
 
 Serving setup (which profile the Fraud Model API runs with):
-  production  a production profile (prod_a100): only a `candidate` run (measured, GO on the holdout) can go live
+  production  a production profile (prod): only a `candidate` run (measured, GO on the holdout) can go live
   test        the test profile (smoke.yaml, test_run: true): longer deadlines for a small GPU, and test runs can be
               served - for checking the whole system on a laptop or a fresh VM, never behind live traffic
 It is read from both the configuration (.env SCORING_CONFIG -> that profile) and the live API's /v1/health. When either
@@ -19,7 +19,7 @@ from pydantic import BaseModel
 
 from .errors import AppError
 
-DEFAULT_SERVING_CONFIG = "configs/prod_a100.yaml"   # docker-compose.yml: ARGUS_CONFIG default
+DEFAULT_SERVING_CONFIG = "configs/prod.yaml"   # docker-compose.yml: ARGUS_CONFIG default
 
 
 class ApprovalRequired(AppError):

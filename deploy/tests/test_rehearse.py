@@ -756,7 +756,7 @@ def test_a_run_whose_status_is_unknown_fails_the_activation_check():
 def test_the_handover_sends_the_served_run_unless_one_is_named(monkeypatch):
     monkeypatch.setenv("RUN_NAME", "laptop_smoke")
     assert rehearse.handover_run() == "laptop_smoke"
-    assert rehearse.handover_run("argus_prod_a100") == "argus_prod_a100"
+    assert rehearse.handover_run("argus_prod") == "argus_prod"
 
 
 def test_a_missing_run_is_recorded_as_a_failure_not_skipped(monkeypatch):

@@ -4,7 +4,7 @@
 # store (redis), the run's FP8 scorer on vLLM (vllm-scorer, when the run has one) and the vLLM explainer :8000 (all on 127.0.0.1 unless ARGUS_BIND / ARGUS_SCORING_BIND say otherwise; ARGUS_*_PORT in .env changes the ports).
 # Containers restart by themselves (restart: unless-stopped). On AWS the GPU host serves instead (deploy/terraform).
 #
-#   bash deploy/compose/serve.sh argus_prod_a100     # a run under training/outputs/
+#   bash deploy/compose/serve.sh argus_prod     # a run under training/outputs/
 #   bash deploy/compose/serve.sh                     # the newest run that has a servable scorer
 #   bash deploy/compose/serve.sh stop                # stop serving (frees the GPU for training)
 #   FORCE=1 bash deploy/compose/serve.sh <run>       # serve even while a training session (tmux 'train') runs

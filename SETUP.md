@@ -9,7 +9,7 @@ on AWS. Follow the parts in order. Each step says what to run and what you shoul
 | [A. The machine](#a-the-machine) | Git, Docker with GPU support, the code, `.env` | 30–60 min |
 | [B. Build and start](#b-build-and-start) | the UI, the platform API and MLflow running | 30 min |
 | [C. Laptop smoke test](#c-laptop-smoke-test) | the test profile trained, served and checked; the AWS stack rehearsed on Floci, both AWS flows included (S4a hand-over, S4b training from the console) | 1–2 h (+ 1–2 h for the S4b rehearsal) |
-| [D. Production training on Hyperstack](#d-production-training-on-hyperstack) | `argus_prod_a100` trained on an A100 from this machine, laptop copy kept; optionally served on this machine with Floci (no AWS) | 6–8 h (estimate) |
+| [D. Production training on Hyperstack](#d-production-training-on-hyperstack) | `argus_prod` trained on an A100 from this machine, laptop copy kept; optionally served on this machine with Floci (no AWS) | 6–8 h (estimate) |
 | [E. AWS: serve and stream](#e-aws-serve-and-stream) | the full stack in ap-south-1: a run handed over (S4a) or trained from the console (S4b), promoted from the console, serving, streaming | 1–2 h (+ training for S4b) |
 | [F. Delete everything](#f-delete-everything) | nothing left, nothing billing: AWS, Hyperstack, this machine, the keys | 30 min |
 | [G. Linux instead of Windows](#g-linux-instead-of-windows) | the same steps with `docker compose` and `deploy/compose/*.sh` | – |
@@ -654,14 +654,14 @@ The same Terraform files then deploy to real AWS unchanged (part E): the emulato
 .\argus.ps1 unserve
 ```
 
-Remove `SCORING_CONFIG` from `.env` (or set it back to `configs/prod_a100.yaml` on the Settings page) before you
+Remove `SCORING_CONFIG` from `.env` (or set it back to `configs/prod.yaml` on the Settings page) before you
 serve a production run.
 
 ---
 
 ## D. Production training on Hyperstack
 
-The production run `argus_prod_a100` trains on one **A100 80 GB** VM at Hyperstack. `hs.py` creates the VM through the
+The production run `argus_prod` trains on one GPU VM at Hyperstack: an **A100 80 GB** by default, else the next machine of `HYPERSTACK_FLAVOR` in stock (H100 80 GB, L40 48 GB). `hs.py` creates the VM through the
 Hyperstack API, trains, downloads a copy of the run to `training/outputs/` on this machine, and deletes the VM. No
 AWS account is needed for any of it, and the AWS stack need not be up. This part is routes S3 and S4a; on route S4b
 the AWS console starts the training instead ([E7](#e7-training-from-the-aws-console-route-s4b)) and this part is
@@ -726,10 +726,13 @@ uploads the finished run straight to AWS, the registrar registers it, and E4 is 
 default), the run is only downloaded to this machine, and you hand it over later (E4). Either way AWS does not need to
 be up while Hyperstack trains.
 
-**Why an A100:** the pilot fine-tunes two 7B models (Qwen2.5-7B, Mistral-7B) with LoRA in bf16, and the 7B teacher is
-then trained through CPT, SFT and DPO: about 15 GB of weights plus training memory. The amount of data does not change
-that; it changes only the time. A 48 GB card (`n3-RTX-A6000x1`) would also fit but needs its own profile with smaller
-batch sizes (`prod_a100.yaml` sets them for 80 GB); 16–24 GB cards do not fit the 7B teacher.
+**Which GPU:** the pilot fine-tunes two 7B models (Qwen2.5-7B, Mistral-7B) with LoRA in bf16, and the 7B teacher is
+then trained through CPT, SFT and DPO: about 15 GB of weights plus training memory, so the GPU needs 48 GB or more.
+`prod.yaml` says `gpu: auto`: on the VM the run reads its GPU memory and takes the per-device batch sizes of
+`training/configs/gpu/80gb.yaml` (A100 / H100) or `48gb.yaml` (L40, L40S, RTX A6000); gradient accumulation keeps the
+batch each optimizer step sees the same on every GPU, so no batch size is set by hand. `HYPERSTACK_FLAVOR` (default
+`n3-A100x1,n3-H100x1,n3-L40x1`) lists machines in order of preference: the first in stock is created. 16–24 GB cards
+do not fit the 7B teacher (the run stops before training: add a `gpu/<N>gb.yaml` to support one).
 
 ### D3. How the code, the keys and the data reach the VM
 
@@ -814,13 +817,13 @@ on Linux, and as Operations → Hyperstack in the UI (with the operations agent 
 You should see, in order: `Hyperstack: environment argus (CANADA-1), key pair argus-operator` → `Create VM
 argus-laptop-…` → `SSH open to <your IP>/32 only` → `VM … ready` → `code and N training settings copied` → the setup
 steps 1/5 to 5/5 → the training log, stage by stage (`=== [i/17] <stage>`) → `VM -> this machine:
-training/outputs/argus_prod_a100` → the VM deleted.
+training/outputs/argus_prod` → the VM deleted.
 
 Follow it from a second window with `python deploy/hyperstack/hs.py logs`, or open a shell on the VM with
 `python deploy/hyperstack/hs.py ssh` (more in D7a).
 
 The VM is deleted on every exit, except when a finished run exists only on the VM. Then the pipeline keeps the VM and
-says so: run `python deploy/hyperstack/hs.py download argus_prod_a100`, then `python deploy/hyperstack/hs.py delete`.
+says so: run `python deploy/hyperstack/hs.py download argus_prod`, then `python deploy/hyperstack/hs.py delete`.
 
 **Options** (the same in Operations → Train on Hyperstack):
 
@@ -842,7 +845,7 @@ creates it, `argus-train-<run>` when the AWS retrain Lambda does; `_` written as
 (`training/outputs/<run>/` on the VM and here), the MLflow run, the S3 prefixes (`handover/<run>/`, then
 `models/<run>/`), the MLflow model version's `run` tag and the served model (`RUN_NAME` on this machine; the SSM
 active-run parameter on AWS). By default it is the profile's
-(`argus_prod_a100` for prod, `smoke` for smoke); choose your own with `--run-name`:
+(`argus_prod` for prod, `smoke` for smoke); choose your own with `--run-name`:
 
 ```powershell
 python deploy/hyperstack/hs.py pipeline --profile prod --run-name argus_prod_202612
@@ -873,10 +876,10 @@ only then moved into place; an interrupted download leaves the old folder untouc
 ### D8. Check the result
 
 ```powershell
-.\argus.ps1 report argus_prod_a100
+.\argus.ps1 report argus_prod
 ```
 
-Open **Runs** → `argus_prod_a100`. Look at:
+Open **Runs** → `argus_prod`. Look at:
 
 - the **pilot**: which of the 6 pairs (Qwen2.5-7B, Mistral-7B, Qwen2.5-1.5B × 2 prompt formats) won on validation
   PR-AUC;
@@ -907,7 +910,7 @@ Then glance at **Billing** in the Hyperstack console. The environment `argus` an
 ```powershell
 python deploy/hyperstack/hs.py status                    # the VM this machine created: still running?
 python deploy/hyperstack/hs.py logs                      # is training still going, or finished?
-python deploy/hyperstack/hs.py download argus_prod_a100  # when it finished: the laptop copy (D7a: --replace)
+python deploy/hyperstack/hs.py download argus_prod  # when it finished: the laptop copy (D7a: --replace)
 python deploy/hyperstack/hs.py delete                    # always last
 ```
 
@@ -920,7 +923,7 @@ A failed run keeps its finished stages: the pipeline downloads them to `training
 uploads them to the hand-over (`handover/<run>/partial.tar`) when it is set. Fix the cause, then:
 
 ```powershell
-python deploy/hyperstack/hs.py pipeline --profile prod --run-name argus_prod_a100 --resume
+python deploy/hyperstack/hs.py pipeline --profile prod --run-name argus_prod --resume
 ```
 
 A new VM gets this machine's copy and the ladder starts at the first unfinished stage (Operations: tick *Resume*).
@@ -932,7 +935,7 @@ After D8 shows a candidate:
 
 ```powershell
 .\argus.ps1 up                          # the UI (http://localhost:3000), platform API, MLflow
-.\argus.ps1 serve argus_prod_a100       # Redis, the FP8 scorer, the Fraud Model API, the AWQ explainer on this GPU
+.\argus.ps1 serve argus_prod       # Redis, the FP8 scorer, the Fraud Model API, the AWQ explainer on this GPU
 curl.exe http://localhost:8080/v1/health
 .\argus.ps1 scenarios                   # every CRD / LLD scenario
 .\argus.ps1 stream                      # the Live stream page
@@ -941,9 +944,9 @@ curl.exe http://localhost:8080/v1/health
 .\argus.ps1 unserve
 ```
 
-Leave `SCORING_CONFIG` unset (or `configs/prod_a100.yaml`): the production setup, which activates candidates only.
+Leave `SCORING_CONFIG` unset (or `configs/prod.yaml`): the production setup, which activates candidates only.
 
-Here the rehearsal's hand-over sends `argus_prod_a100` (the run this machine serves). A candidate passes the
+Here the rehearsal's hand-over sends `argus_prod` (the run this machine serves). A candidate passes the
 activation rule, and the MLflow approval makes it the emulated stack's active run: this is flow S4a with a real
 production run. To rehearse flow S4b as well, use `aws-local up --keep`, then `unserve` and `aws-local training`
 (C7, steps 2 and 3; its training is the `smoke` profile on this GPU).
@@ -971,7 +974,7 @@ python deploy/hyperstack/hs.py push
 python deploy/hyperstack/hs.py setup --profile prod
 python deploy/hyperstack/hs.py check
 python deploy/hyperstack/hs.py train --profile prod --wait
-python deploy/hyperstack/hs.py download argus_prod_a100
+python deploy/hyperstack/hs.py download argus_prod
 python deploy/hyperstack/hs.py delete
 ```
 
@@ -1097,16 +1100,16 @@ send the laptop copy; these are the last commands of the route:
 
 ```powershell
 python deploy/ops.py handover-env --write                  # the bucket and the upload-only key into .env
-python deploy/hyperstack/hs.py handover argus_prod_a100     # laptop copy -> S3 hand-over
+python deploy/hyperstack/hs.py handover argus_prod     # laptop copy -> S3 hand-over
 ```
 
 (Local UI: Operations → *Hand-over key into .env*, then *Hand a laptop copy over to AWS*.) No Hyperstack VM is
-needed for this: it sends the copy in `training/outputs/argus_prod_a100`. A failed upload (a dropped connection) is
+needed for this: it sends the copy in `training/outputs/argus_prod`. A failed upload (a dropped connection) is
 tried again by itself, up to 3 times, sending only what is missing; if it still fails, run the same `hs.py handover`
 command again to resume. `bundle.json` always goes last, after every other file, so the registrar never sees half a run.
 
-The registrar Lambda checks every sha256, copies the run to `models/argus_prod_a100/`, registers it in MLflow and
-e-mails you. If that fails, console → Registry → *Register again* (or `python deploy/ops.py register argus_prod_a100`)
+The registrar Lambda checks every sha256, copies the run to `models/argus_prod/`, registers it in MLflow and
+e-mails you. If that fails, console → Registry → *Register again* (or `python deploy/ops.py register argus_prod`)
 runs it again. From here on everything is done in the console.
 
 ### E5. Promote the candidate from the console
@@ -1125,7 +1128,7 @@ The registrar's e-mail says the run is registered. In the console:
 Other ways to the same result: **Scoring** → Deployments → **Activate** (also moves the alias); the `production` alias
 set on the version in the MLflow UI (Registry → Open MLflow): the GPU host's `refresh.sh` acts on it within 5 minutes,
 only for a candidate, and tags the version `promotion: active since ...` or `refused: ...`; or, from the command line
-(optional), `python deploy/ops.py serve argus_prod_a100` (the same candidate check and SSM active run, then waits for
+(optional), `python deploy/ops.py serve argus_prod` (the same candidate check and SSM active run, then waits for
 the host's health; it does not move the MLflow alias).
 
 Only a `candidate` is accepted. Activation records the run in the SSM active-run parameter. If the GPU host already
@@ -1154,7 +1157,7 @@ Then, in that shell on the GPU host:
 
 ```bash
 sudo docker compose -f /opt/argus/docker-compose.yml --env-file /opt/argus/.env exec -T scoring \
-  python -m argus_api.scenarios --config configs/prod_a100.yaml --url http://localhost:8080
+  python -m argus_api.scenarios --config configs/prod.yaml --url http://localhost:8080
 exit
 ```
 
@@ -1375,7 +1378,7 @@ the page.
 | `.\argus.ps1 status` | containers, images, training jobs | System |
 | `.\argus.ps1 sync` | prepare the dataset (argus_sample_data → training/data) | Operations (Prepare the dataset) |
 | `.\argus.ps1 prefetch <profile>` | download every model of a profile (checks gated access) | Operations |
-| `.\argus.ps1 train <profile> [run]` | one training run (`smoke`, `prod_a100`) | Launch |
+| `.\argus.ps1 train <profile> [run]` | one training run (`smoke`, `prod`) | Launch |
 | `.\argus.ps1 report <run>...` | `report.md` per run + `comparison.md` | Operations; Compare |
 | `.\argus.ps1 serve [run]` / `unserve` | start / stop Redis, vLLM scorer, API :8080, explainer :8000 | Operations |
 | `.\argus.ps1 apply <service>...` | recreate services after a `.env` change | Settings → Apply |
@@ -1458,7 +1461,7 @@ Global options: `--region` (default `ap-south-1`), `--project` (`argus`), `--env
 | Hyperstack: image not offered | `hs.py list --images`, then set `HYPERSTACK_IMAGE` |
 | Hyperstack: 401 / "unauthorized" | the API key is wrong or was deleted: generate a new one (K3) |
 | Hyperstack: "key pair argus-operator … holds a different public key" | your SSH key changed since the key pair was registered: delete key pair `argus-operator` in the console (Key Pairs), then run again. No VM was created, nothing bills |
-| Hyperstack: no capacity for the flavor | try later, or another region with A100s (`HYPERSTACK_REGION`, then `list --images`) |
+| Hyperstack: no capacity for the flavor | list several machines in `HYPERSTACK_FLAVOR` (or `--flavor n3-A100x1,n3-L40x1`): the first in stock is used. Or try later, or another region (`HYPERSTACK_REGION`, then `list --images`) |
 | Hugging Face 401 / 403 on a model | a gated model was added to the profile: approval and a token are needed (K2) |
 | `the dataset at … is damaged` / `incomplete` during `sync` or a deploy | a file of `argus_sample_data/data` changed or is missing: `git checkout -- argus_sample_data`, then `python argus_sample_data/ingest.py check` |
 | AWS: `ExpiredToken` / "SSO session expired" | `aws sso login` again |

@@ -1,6 +1,6 @@
 """Readable reports: outputs/<run>/report.md for each run, and outputs/comparison.md side by side.
 
-  python -m argus_ft.compare argus_prod_a100 smoke
+  python -m argus_ft.compare argus_prod smoke
 """
 from __future__ import annotations
 

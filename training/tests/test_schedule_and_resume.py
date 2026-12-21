@@ -138,7 +138,7 @@ def test_gpu_slots_refuses_nonsense(bad):
 
 
 def test_every_profile_resolves_gpus():
-    for name in ("base", "prod_a100", "smoke"):
+    for name in ("base", "prod", "smoke"):
         assert gpu_slots(load_config(CONFIGS / f"{name}.yaml").get("gpus", "auto"), 1) == 1
 
 

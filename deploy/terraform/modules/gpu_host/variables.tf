@@ -15,6 +15,17 @@ variable "instance_type" {
   type = string
 }
 
+variable "serving" {
+  description = "vLLM memory shares and sequence limits (root variable gpu_serving)"
+  type = object({
+    scorer_gpu_util    = number
+    explainer_gpu_util = number
+    scorer_max_seqs    = number
+    scorer_max_len     = number
+    explainer_max_len  = number
+  })
+}
+
 variable "spot" {
   type = bool
 }

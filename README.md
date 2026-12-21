@@ -365,7 +365,7 @@ bearer token (401 before anything else) → validate + sanitise (400) → ±15 m
 | Deployments | several runs loaded (LRU); switch at runtime; only a `candidate` in production; `bundle.json` and the feature version are checked before a run loads |
 | Drift | `python -m argus_api.drift [--publish]`: PSI per feature and on the score over the last 24 h, against the run's `drift_reference.json` |
 
-**Time budgets.** Production (`prod_a100.yaml`): total deadline 250 ms (`X-Request-Deadline-Ms` can lower it, capped
+**Time budgets.** Production (`prod.yaml`): total deadline 250 ms (`X-Request-Deadline-Ms` can lower it, capped
 at 280 ms); REVIEW/BLOCK wait at most 220 ms for the explainer; Redis read 15 ms; vLLM scorer call 200 ms. The test
 profile (`smoke.yaml`) has 5,000 / 3,000 ms deadlines for a small GPU. The ±15 min `transaction_time` window is
 always on: every caller stamps transactions with the current time.
@@ -487,7 +487,7 @@ caller. The service reads them from the feature store (CRD 10.2).
   "reason_codes": ["R01_NEW_DEVICE", "R04_FAILED_ATTEMPTS", "R03_ODD_HOUR"],
   "explanation": "First use of this device, 1,170 km from the merchant, at 3:12 AM, after 4 failed attempts ...",
   "decision_source": "MODEL",
-  "model_version": "argus-lm-argus_prod_a100-fp8",
+  "model_version": "argus-lm-argus_prod-fp8",
   "latency_ms": 118
 }
 ```
@@ -636,7 +636,7 @@ the platform keeps its state (approvals, change log) in `ARGUS_PLATFORM_STATE_DI
 | Need | Notes |
 |---|---|
 | Docker Desktop (WSL 2 backend) or Docker Engine + Compose v2, with GPU support | `docker run --rm --gpus all nvidia/cuda:12.6.0-base-ubuntu24.04 nvidia-smi` must print your GPU |
-| NVIDIA GPU, bf16-capable (Ampere or newer) | the test profile (`smoke`) runs on a 4 GB laptop GPU; production training (`prod_a100`) needs an A100 80GB (Hyperstack) |
+| NVIDIA GPU, bf16-capable (Ampere or newer) | the test profile (`smoke`) runs on a 4 GB laptop GPU; production training (`prod`) needs one GPU of 48 GB or more (Hyperstack: A100 / H100 80 GB, L40 48 GB; sizes from `training/configs/gpu/`) |
 | `.env` (this folder) | copy `.env.example`; nothing to fill in for a laptop run (`HF_TOKEN` optional: no model is gated). For AWS only `HYPERSTACK_API_KEY` is needed (`ops.py up` copies it to Secrets Manager). Git-ignored |
 | Disk | about 80 GB: training image ~13 GB (scoring shares its layers), vLLM image ~35 GB, build cache, models and outputs |
 | For Hyperstack / AWS | Python 3.10+, the AWS CLI v2, Terraform 1.10 or newer, `ssh`; optionally the GitHub CLI `gh`; a Hyperstack API key; AWS credentials (see [deploy/README.md](deploy/README.md)) |
@@ -649,9 +649,10 @@ Everything machine-specific is set per machine, mostly in `.env`:
 |---|---|
 | Secrets, tokens, keys | `.env` (git-ignored). `argus.ps1` generates `ARGUS_SCORING_TOKEN`, `ARGUS_SCORING_ADMIN_TOKEN` and `REDIS_PASSWORD` when missing; the Settings page can generate or rotate them. These copies serve only the local Docker stack: on AWS, Terraform generates `ARGUS_SCORING_TOKEN`, `ARGUS_SCORING_ADMIN_TOKEN`, `ARGUS_STREAM_CONTROL_KEY`, `MLFLOW_DB_PASSWORD` and `REDIS_PASSWORD` into Secrets Manager `<name>/app` (`modules/config`), and `ops.py secrets` (part of `ops.py up`) copies `HF_TOKEN`, `HYPERSTACK_API_KEY`, `PIP_INDEX_URL`, the SSH public key and the hand-over key into `<name>/training` |
 | A port already taken | `ARGUS_UI_PORT`, `ARGUS_API_PORT`, `ARGUS_MLFLOW_PORT`, `ARGUS_SCORING_PORT`, `ARGUS_EXPLAINER_PORT`, `ARGUS_STREAM_PORT`, `ARGUS_FLOCI_PORT`, `ARGUS_FLOCI_UI_PORT` |
-| GPU size | the training profile: `smoke` for a small card, `prod_a100` for an A100; any value per run with `--set` or the Launch page |
+| GPU size | the training profile: `smoke` for a small card, `prod` for any GPU of 48 GB or more (`gpu: auto` picks `training/configs/gpu/<N>gb.yaml` on the machine; `--set gpu=48gb` by hand). The Hyperstack machine: `HYPERSTACK_FLAVOR`, several in order of preference (the first in stock) |
+| Serving GPU (AWS) | Terraform `gpu_instance_type` (default g6.xlarge, L4 24 GB; any Ampere-or-newer family) and `gpu_serving` (vLLM memory shares and sequence limits) |
 | vLLM GPU shares | `VLLM_SCORER_GPU_UTIL` (0.25) and `VLLM_GPU_UTIL` (0.45, explainer) |
-| Serving profile | `SCORING_CONFIG`: `configs/prod_a100.yaml` (production, default) or `configs/smoke.yaml` (test setup); with `RUN_NAME`, a setting of local serving only (AWS serves with the production profile and the SSM active run) |
+| Serving profile | `SCORING_CONFIG`: `configs/prod.yaml` (production, default) or `configs/smoke.yaml` (test setup); with `RUN_NAME`, a setting of local serving only (AWS serves with the production profile and the SSM active run) |
 | Network exposure | every port binds to `127.0.0.1`. `ARGUS_BIND` opens the UI / platform / MLflow / vLLM / stream (no login locally); `ARGUS_SCORING_BIND` opens the token-protected API |
 | Slow PyPI | `PIP_INDEX_URL` mirror at build time |
 
@@ -766,7 +767,7 @@ re-checks it against the catalogue (`deploy/ops_actions.json` + `deploy/ops_cata
 validated parameters, never a shell) and runs it. Windows: `.\argus.ps1 agent start`. Without the agent, requests
 wait and every page shows the command to run yourself.
 
-**Approval.** In production (serving profile `prod_a100`), anything that changes what live traffic meets (serving
+**Approval.** In production (serving profile `prod`), anything that changes what live traffic meets (serving
 profile, tokens, activating a run or promoting a registry version, serve / stop serving, load tests, AWS deploys)
 needs two different people and a reason, recorded in the change log. Locally there is no login: two names are typed.
 On AWS the two people are two signed-in users (section 7).
@@ -783,7 +784,7 @@ overrides and resume, as on the command line.
 
 ```powershell
 .\argus.ps1 train smoke                                    # the test profile on this machine
-.\argus.ps1 hyperstack pipeline --profile prod             # production on a Hyperstack A100, unattended
+.\argus.ps1 hyperstack pipeline --profile prod             # production on Hyperstack (A100, else H100 / L40), unattended
 docker compose run --rm trainer python -m argus_ft.pipeline --config configs/smoke.yaml --stages calibrate,registry --no-sync
 ```
 
@@ -795,7 +796,7 @@ live in the UI too. The Hyperstack commands are in [deploy/README.md](deploy/REA
 | Profile | Purpose |
 |---|---|
 | `base.yaml` | the full ladder with the production values of the client documents; the others `extends:` it |
-| `prod_a100.yaml` | one A100 80GB with the models named in Part 3 (Qwen2.5-7B / Mistral-7B-v0.3 / Qwen2.5-1.5B pilots, 0.5B scorer, 1.5B explainer), 1,024-token prompts. Run name `argus_prod_a100` |
+| `prod.yaml` | the production run on one GPU of 48 GB or more (`gpu: auto`: per-device sizes from `gpu/<N>gb.yaml`, the same effective batch on every GPU) with the models named in Part 3 (Qwen2.5-7B / Mistral-7B-v0.3 / Qwen2.5-1.5B pilots, 0.5B scorer, 1.5B explainer), 1,024-token prompts. Run name `argus_prod` |
 | `smoke.yaml` | the **test profile**: every stage with tiny models, `test_run: true`; its runs are tagged `test` and never served in production. Run name `smoke` |
 
 There is no demo or forced profile: the gate always follows its measurement.
@@ -818,7 +819,7 @@ AWS console's *Runs to resume*). [deploy/README.md, "Resume a failed run"](deplo
 precision at BLOCK 0.70, OBJ-03 PR-AUC 0.80, OBJ-04 uplift 0.03, OBJ-08 false declines 1.4%, OBJ-09 12,000 REVIEW a
 day, OBJ-10 p99 250 ms) plus FR-ML-13 from the memorisation stage.
 
-**Pre-download models** before a long run: `.\argus.ps1 prefetch prod_a100`.
+**Pre-download models** before a long run: `.\argus.ps1 prefetch prod`.
 
 ### What a run produces (`training/outputs/<run>/`)
 
@@ -842,7 +843,7 @@ day, OBJ-10 p99 250 ms) plus FR-ML-13 from the memorisation stage.
 .\argus.ps1 scenarios          # every CRD / LLD scenario with its expected outcome
 ```
 
-- **Production vs test setup.** With the default `SCORING_CONFIG=configs/prod_a100.yaml` the API only activates
+- **Production vs test setup.** With the default `SCORING_CONFIG=configs/prod.yaml` the API only activates
   `candidate` runs; anything else stays off and payments are decided by fail-open. The test profile's runs need
   `SCORING_CONFIG=configs/smoke.yaml` (section 22).
 - **Switching the served run** works at runtime: **Scoring → Deployments**, or `POST /admin/v1/models/{run}/activate`.
@@ -949,6 +950,7 @@ test (`.\argus.ps1 loadtest <rps> <seconds>`) measures the API.
 | To change | Edit | Then |
 |---|---|---|
 | Training sizes, steps, learning rates, models | `training/configs/*.yaml` (or per run in Launch) | nothing: jobs mount `configs/` |
+| Another GPU (memory size) | `training/configs/gpu/<N>gb.yaml`: per-device batch sizes only (`80gb`: A100 / H100, `48gb`: L40 / L40S). `prod` has `gpu: auto` (picked on the VM from its GPU memory); `--set gpu=48gb` picks one by hand. Each stage's `effective_batch` (base.yaml) stays the same: grad_accum = effective_batch / batch_size | nothing: the next run uses it |
 | The dataset | `argus_sample_data/data/` (a new version with its `manifest.json`); check: `python argus_sample_data/ingest.py check` | locally: `.\argus.ps1 sync`; AWS: the next deploy, or `python deploy/ops.py dataset` |
 | A new profile | `training/configs/<name>.yaml` with `extends: base.yaml` | appears in Launch |
 | A stage | `training/argus_ft/stages/<stage>.py`; order in `stages/__init__.py` (`LADDER`) and in the platform's `DEFAULT_LADDER` + the frontend's `shared/lib/stages.ts` (tests keep them equal) | rebuild `trainer` for the image |
@@ -1030,7 +1032,7 @@ CI (`.github/workflows/ci.yml`) runs the same suites on every push and pull requ
 | A run shows *interrupted* | its events stopped for 15 min without `run_end`; open the run → **Re-run stages** |
 | Port already in use | set the matching `ARGUS_*_PORT` in `.env`, then `.\argus.ps1 up` |
 | A run fails at `features` or `redact` | the answer key or the leak audit failed: the stage's report (`features/answer_key_failed.json`, `redact/report.json`) says which rows |
-| AWS console: Promote / Activate answers 409 "cannot go live" | only a `candidate` goes live on AWS; the reason names the run's status (`test`, `rejected`, `unverified`). Train with `prod_a100` and check its verdict |
+| AWS console: Promote / Activate answers 409 "cannot go live" | only a `candidate` goes live on AWS; the reason names the run's status (`test`, `rejected`, `unverified`). Train with `prod` and check its verdict |
 | AWS: a handed-over run never appears in MLflow | the registrar rejected it (a file failed its sha256; the alert e-mail says which) or never ran: console → Registry → *Register again* (`ops.py register <run>`), or upload it again (`hs.py handover <run>`) |
 | The `production` alias was set in the MLflow UI and nothing changed | the GPU host acts within 5 minutes and tags the version `promotion`: "refused: status …" means it is not a candidate; no tag yet means the run's bundle is not synced from S3 yet |
 | Hyperstack / AWS problems | [deploy/README.md, section 10](deploy/README.md#10-troubleshooting) |
@@ -1039,8 +1041,8 @@ CI (`.github/workflows/ci.yml`) runs the same suites on every push and pull requ
 
 **This build has no trained production run yet.** Runs from earlier builds are not compatible with it: the feature
 library, redaction and the bundle format changed, and the API refuses a run built on another feature version. One
-production run on Hyperstack (`prod_a100`) is the next step; its numbers will be in
-`training/outputs/argus_prod_a100/report.md` and its verdict on the Runs page.
+production run on Hyperstack (`prod`) is the next step; its numbers will be in
+`training/outputs/argus_prod/report.md` and its verdict on the Runs page.
 
 **What earlier builds showed** (4 GB RTX 3050, laptop-sized models; for context only):
 
@@ -1058,9 +1060,9 @@ There is one production code path. The only other profile is the **test** profil
 
 | | Production | Test |
 |---|---|---|
-| Training profile | `prod_a100` (A100 on Hyperstack) | `smoke` (laptop or the training VM) |
+| Training profile | `prod` (one GPU on Hyperstack: A100 / H100 80 GB or L40 48 GB, sizes from `configs/gpu/`) | `smoke` (laptop or the training VM) |
 | Run status | `candidate` / `rejected` / `unverified` | always `test` |
-| Serving profile (`SCORING_CONFIG`) | `configs/prod_a100.yaml`: 250 ms deadline, only candidates go live | `configs/smoke.yaml`: longer deadlines, test runs may be activated |
+| Serving profile (`SCORING_CONFIG`) | `configs/prod.yaml`: 250 ms deadline, only candidates go live | `configs/smoke.yaml`: longer deadlines, test runs may be activated |
 | `/v1/health` `setup` | `production` | `test` |
 | Behind live traffic | yes | never: AWS serves with the production profile; `ops.py serve`, the AWS console (Promote, Activate) and the GPU host (MLflow alias) refuse a test run; locally the UI shows a test-setup banner |
 | Approval | two people for changes that affect live traffic | not needed |
@@ -1078,7 +1080,7 @@ There is one production code path. The only other profile is the **test** profil
 | Auto-scaling for festive peaks (CRD NFR-02, a MUST: 1,000 TPS normal, 2,800 TPS peak "with autoscaling"; Capacity Plan 5.1 scale-out and scale-in rules per tier; Karpenter burst GPU nodes) | Kinesis scales (shard count or ON_DEMAND, a throttling alarm, the stream follows reshards); the GPU serving host is **one host, not auto-scaled** | several scoring hosts need the rules, lists and active run in a shared store first (today a file with hot reload and an SSM parameter per host, section 23 above); until then an overloaded API answers 503 and the CRD fail-open rule decides. The path: EKS + a shared rules store + Redis cluster (24.2) |
 | mTLS + service JWT (NFR-07) | bearer tokens (16+ characters, generated, in Secrets Manager on AWS), the API reachable only from the stream and the console security groups | sufficient inside one VPC for this build |
 | Aurora for the rules config | a JSON file with hot reload on the GPU host | single serving host |
-| CRD 4 success criteria (OBJ-01 recall >= 0.85, OBJ-02 BLOCK precision >= 0.70, OBJ-03 PR-AUC >= 0.80, OBJ-09 <= 12,000 REVIEW cases a day) and FR-ML-13 (no >= 8-token verbatim reproduction), judged at the policy cut-offs REVIEW 0.60 / BLOCK 0.85 | the **POC profile** `training/configs/prod_poc.yaml` (training identical to `prod_a100`) judges at the cut-offs the run recommends from the later half of validation, against looser floors: recall >= 0.75, BLOCK precision >= 0.35, PR-AUC >= 0.20, <= 100,000 REVIEW cases a day, <= 5% leaking memorisation probes per model. `base.yaml` / `prod_a100.yaml` keep CRD 4 as written. `acceptance/verdict.json` (`judging`) and `report.md` record which thresholds and targets a verdict used | proof of concept on the dataset kit: no run reaches CRD 4 (L40 run `argus_prod_l40`: holdout PR-AUC 0.233, calibrated scores below 0.45 so the 0.60 / 0.85 cut-offs flag nothing; student explainer leaks on 5% of probes). The gate, the run-status rule and every measurement are unchanged. A run judged this way serves only with the rules engine set to its recommended cut-offs (Rules & policy, two-person approval) |
+| CRD 4 success criteria (OBJ-01 recall >= 0.85, OBJ-02 BLOCK precision >= 0.70, OBJ-03 PR-AUC >= 0.80, OBJ-09 <= 12,000 REVIEW cases a day) and FR-ML-13 (no >= 8-token verbatim reproduction), judged at the policy cut-offs REVIEW 0.60 / BLOCK 0.85 | the **POC profile** `training/configs/prod_poc.yaml` (training identical to `prod`) judges at the cut-offs the run recommends from the later half of validation, against looser floors: recall >= 0.75, BLOCK precision >= 0.35, PR-AUC >= 0.20, <= 100,000 REVIEW cases a day, <= 5% leaking memorisation probes per model. `base.yaml` / `prod.yaml` keep CRD 4 as written. `acceptance/verdict.json` (`judging`) and `report.md` record which thresholds and targets a verdict used | proof of concept on the dataset kit: no run reaches CRD 4 (L40 run `argus_prod_l40`: holdout PR-AUC 0.233, calibrated scores below 0.45 so the 0.60 / 0.85 cut-offs flag nothing; student explainer leaks on 5% of probes). The gate, the run-status rule and every measurement are unchanged. A run judged this way serves only with the rules engine set to its recommended cut-offs (Rules & policy, two-person approval) |
 | MLflow / registry approval flow | MLflow on ECS + RDS. Approval = MLflow's `production` alias: set by the console's *Promote* (two-person approval, `candidate` only, then the GPU host switches) or by a reviewer in the MLflow UI (the GPU host's `refresh.sh` acts on it every 5 minutes, `candidate` only, once per alias move, and tags the version with the outcome). Every hand-over is registered by the registrar Lambda (tags `run`, `status`); a rejected one is registered again from the console. The run-status rule and the bundle check enforce it everywhere. An alias set in the MLflow UI is one reviewer's act (no second approver), recorded on the version; the console's Promote is the two-person route | MLflow aliases replace the deprecated stages; no separate approval service |
 | Drift monitoring service | `argus_api.drift` run daily by a systemd timer on the GPU host, publishing to CloudWatch | the scoring host has the audit log and the reference; no extra service |
 | NFR-11 immutable 5-year audit | S3 Object Lock in **GOVERNANCE** mode for 1 day by default; `audit_lock_mode = "COMPLIANCE"`, `audit_lock_days = 1827` for real production | the test stack must be destroyable; COMPLIANCE cannot be deleted by anyone before retention ends |
@@ -1112,6 +1114,7 @@ There is one production code path. The only other profile is the **test** profil
 | Security services: IAM Identity Center SSO for every human, EKS Pod Identity, CloudTrail data events on every weight download (NFR-08), GuardDuty, Macie, Kyverno, cosign-signed images, a KMS key per data class, secrets rotated every 30 days | the console uses Cognito with MFA behind the ALB; task and instance roles; one customer-managed KMS key (rotation on) for the stack; no CloudTrail trail, GuardDuty, Macie, image signing or secret rotation | test-sized account; each is an addition to the existing modules, not a redesign |
 | Five repositories (argus-features, argus-api, argus-training, argus-infra, argus-ops) | one repository, one folder per part | one team, one change can cover several parts; the parts still build and test separately |
 | Architecture: "Promote by evidence. Nothing reaches prod without registry approval, 7 days of shadow and product-owner sign-off" | two switches move the live model, both candidate-only: the console's *Promote* / *Activate* (two people: a requester and a second user who approves, both signed in) and the `production` alias set in the MLflow UI (one person with MLflow access; the GPU host promotes it within 5 minutes and tags the version). `ops.py serve` (the command line) needs neither and does not move the alias | the MLflow UI is the registry approval the documents name, and the console is the product-owner sign-off; an MLflow-only path is kept so a reviewer can work in the registry alone. Every path refuses anything but a measured `candidate` (GO on the holdout), so a single person can never put an unmeasured or test run live. To require two people for every promotion, make the console *Promote* the only switch (stop `promote()` in `refresh.sh` acting on alias moves) |
+| FR-ML-13: no >= 8-token verbatim reproduction of training text | `memorisation.control: true` (base.yaml): each tested model's untrained base model continues the same probes, and a probe counts as a leak only when the trained model reproduces >= 8 tokens and its base model does not. `raw_leaks` in `memorisation/report.json` keeps the count without the control | on the synthetic kit many case-note sentences are predictable: the explainer student of `argus_prod_l40`, which never trained on those documents, "reproduced" them on 5% of probes, and so does any model. The test now measures what training memorised; `max_leak_rate` stays 0.0 |
 
 ## 24. Plan
 
@@ -1128,7 +1131,7 @@ There is one production code path. The only other profile is the **test** profil
 
 ### 24.2 Next steps
 
-1. Run `prod_a100` on Hyperstack and review its verdict.
+1. Run `prod` on Hyperstack and review its verdict.
 2. `ops.py up`, hand the run over (`hs.py handover <run>`), promote the candidate in the console (Registry →
    Promote, a second approver), run the stream, watch the alarms and the drift report, then `down --all`.
 3. Wire reviewer verdicts back into SFT and DPO data (MLOPS-08).
@@ -1172,7 +1175,7 @@ argus_solution/
 |   |-- argus_ft/             pipeline.py (the ladder), schedule.py (stages per GPU, resume), stages/, data +
 |   |                         dataset.py (argus_sample_data -> data/), bundle, run_status, events
 |   |-- argus_features/       the feature library: the same code computes features in training and in serving
-|   |-- configs/              base.yaml, prod_a100.yaml (production), smoke.yaml (the test profile)
+|   |-- configs/              base.yaml, prod.yaml (production), smoke.yaml (the test profile)
 |   |-- tests/
 |   |-- data/                 the dataset prepared by `sync` from argus_sample_data  (git-ignored)
 |   `-- outputs/              one folder per run: training/outputs/<run>/ (models, report.json, bundle.json)

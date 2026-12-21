@@ -144,3 +144,25 @@ def test_a_finished_container_never_overwrites_a_cancel(container, runner):
     container.jobs.update(job["id"], status="cancelled")
     svc.tick()  # its container has exited meanwhile: the job stays cancelled
     assert container.jobs.get(job["id"])["status"] == "cancelled"
+
+
+def test_profiles_resolve_their_gpu_sizes_as_the_trainer_does(tree):
+    """argus_ft.config: a named configs/gpu/<N>gb.yaml sets per-device sizes, grad_accum = effective_batch /
+    batch_size. The platform shows (and checks overrides against) the same numbers, and refuses what the trainer
+    refuses on the VM: a grad_accum by hand, or a batch that does not divide the effective batch."""
+    configs = tree["configs"]
+    (configs / "gpu").mkdir()
+    (configs / "gpu" / "48gb.yaml").write_text("pilot: {batch_size: 8}\n")
+    (configs / "sized.yaml").write_text("extends: smoke.yaml\npilot: {batch_size: 16, effective_batch: 16}\ngpu: auto\n")
+    repo = ProfileRepository(configs)
+    assert "gpu" not in repo.names()                                                  # a folder, not a profile
+    auto = repo.resolve("sized")
+    assert (auto["pilot"]["batch_size"], auto["pilot"]["grad_accum"]) == (16, 1)    # auto: sized on the GPU
+    small = repo.resolve("sized", ["gpu=48gb"])
+    assert (small["pilot"]["batch_size"], small["pilot"]["grad_accum"]) == (8, 2)
+    for bad in (["pilot.grad_accum=4"], ["gpu=48gb", "pilot.batch_size=3"], ["gpu=12gb"]):
+        with pytest.raises(BadRequest):
+            repo.resolve("sized", bad)
+    assert repo.check_text("other", "extends: sized.yaml\ngpu: 48gb\n")["pilot"]["grad_accum"] == 2
+    with pytest.raises(BadRequest):
+        repo.check_text("other", "extends: sized.yaml\npilot: {grad_accum: 2}\n")

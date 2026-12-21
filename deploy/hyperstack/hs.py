@@ -26,7 +26,7 @@ Same as: bash deploy/hyperstack/vm.sh | pipeline.sh | bundle.sh, and the UI's Op
 
 Settings (environment, else .env next to docker-compose.yml):
   HYPERSTACK_API_KEY          required (Hyperstack console -> API keys)
-  HYPERSTACK_REGION           CANADA-1        HYPERSTACK_FLAVOR  n3-A100x1 (A100 80GB; smoke can use a smaller one)
+  HYPERSTACK_REGION           CANADA-1        HYPERSTACK_FLAVOR  n3-A100x1,n3-H100x1,n3-L40x1 (the first in stock)
   HYPERSTACK_IMAGE            Ubuntu Server 22.04 LTS R550 CUDA 12.4 with Docker   (`list --images` shows the choices)
   HYPERSTACK_ENVIRONMENT      argus           HYPERSTACK_KEYPAIR argus-operator
   HYPERSTACK_SSH_KEY          ~/.ssh/id_ed25519 (its .pub is registered as the key pair)
@@ -65,10 +65,12 @@ VM_ENV_KEYS = ("HF_TOKEN", "ARGUS_MODEL_BUCKET", "ARGUS_HANDOVER_KEY_ID", "ARGUS
 # what the VM needs to train: the compose file, the training package, the shared deploy scripts and the dataset
 PUSH = ("docker-compose.yml", "training", "deploy/common.sh", "deploy/hyperstack", "argus_sample_data/data")
 MAX_HOURS = {"prod": 30, "smoke": 3}    # any other profile: 30
-PROFILES = ("prod", "smoke")             # prod = configs/prod_a100.yaml, smoke = the test profile, or any other
-PROFILE_CONFIG = {"prod": "prod_a100", "smoke": "smoke"}   # profile of training/configs (deploy/common.sh)
+PROFILES = ("prod", "smoke")             # prod = configs/prod.yaml, smoke = the test profile, or any other
+PROFILE_CONFIG = {"prod": "prod", "smoke": "smoke"}   # profile of training/configs (deploy/common.sh)
 PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$")
-FLAVOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$")  # e.g. n3-A100x1, n3-A100x2 (hs.py list --flavors)
+FLAVOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,62}(,[A-Za-z0-9][A-Za-z0-9._-]{1,62}){0,5}$")  # n3-A100x1, or a preference list
+# The machine when none is chosen: the first of these in stock (the prod profile sizes its batches for the GPU it gets)
+DEFAULT_FLAVORS = "n3-A100x1,n3-H100x1,n3-L40x1"
 LAPTOP_PREFIX = "argus-laptop"           # VM names: argus-laptop-<run> (AWS retrain VMs are argus-train-<run>)
 DONE = re.compile(r"\[train\.sh\] finished with exit code (\d+)")
 # SSH calls that must not hang the pipeline (a connection that stops answering without closing kept `follow` waiting
@@ -106,11 +108,10 @@ def profile_arg(value: str) -> str:
     """prod, smoke, or the name of another profile in training/configs (the VM gets the same folder; not base)."""
     if value in PROFILES:
         return value
-    if (PROFILE_RE.match(value) and value not in ("base", "prod_a100")
+    if (PROFILE_RE.match(value) and value != "base"
             and (ROOT / "training" / "configs" / f"{value}.yaml").is_file()):
         return value
-    raise argparse.ArgumentTypeError(f"'{value}': prod, smoke or a profile in training/configs (not base; prod_a100 "
-                                     "is prod)")
+    raise argparse.ArgumentTypeError(f"'{value}': prod, smoke or a profile in training/configs (not base)")
 
 
 def set_items(args: list[str]) -> list[str]:
@@ -149,7 +150,7 @@ def override_problem(profile: str, args: list[str]) -> str:
     bad = [i for i in items if "=" not in i or not i.split("=", 1)[0].strip()]
     if bad:
         return f"override {bad[0]!r}: key=value expected"
-    name = "prod_a100" if profile == "prod" else profile
+    name = profile
     try:
         doc = _profile_doc(ROOT / "training" / "configs" / f"{name}.yaml")
     except ImportError:
@@ -169,8 +170,26 @@ def override_problem(profile: str, args: list[str]) -> str:
 
 def flavor_arg(value: str) -> str:
     if not FLAVOR_RE.match(value):
-        raise argparse.ArgumentTypeError(f"'{value}': a Hyperstack flavor name such as n3-A100x1")
+        raise argparse.ArgumentTypeError(f"'{value}': a Hyperstack flavor name such as n3-A100x1, or several in order "
+                                         "of preference: n3-A100x1,n3-L40x1")
     return value
+
+
+def pick_flavor(hs, region: str, wanted: str) -> str:
+    """One flavor name: `wanted` itself, or the first of a comma-separated preference list that the region has in
+    stock (a sold-out A100 then falls back to the next GPU instead of failing; training sizes its batches for the GPU
+    it gets: training/configs/gpu)."""
+    names = [n.strip() for n in wanted.split(",") if n.strip()]
+    if len(names) == 1:
+        return names[0]
+    stock = {f["name"]: f.get("stock_available") for f in hs.flavors(region)}
+    for name in names:
+        if stock.get(name):
+            if name != names[0]:
+                log(f"{', '.join(names[:names.index(name)])} not in stock in {region}: using {name}")
+            return name
+    sys.exit(f"none of {', '.join(names)} is in stock in {region} (hs.py list --flavors): try later, another region "
+             "(HYPERSTACK_REGION) or other flavors")
 
 
 def api() -> Hyperstack:
@@ -248,7 +267,7 @@ def create(profile: str = "prod", run: str = "", flavor: str = "", keep: bool = 
         sys.exit(f"{key}.pub not found: ssh-keygen -t ed25519 -f {key}   (or set HYPERSTACK_SSH_KEY)")
     hs = api()
     env, region = setting("HYPERSTACK_ENVIRONMENT", "argus"), setting("HYPERSTACK_REGION", "CANADA-1")
-    flavor = flavor or setting("HYPERSTACK_FLAVOR", "n3-A100x1")
+    wanted = flavor or setting("HYPERSTACK_FLAVOR", DEFAULT_FLAVORS)
     image = setting("HYPERSTACK_IMAGE", "Ubuntu Server 22.04 LTS R550 CUDA 12.4 with Docker")
     keypair = setting("HYPERSTACK_KEYPAIR", "argus-operator")
     log(f"Hyperstack: environment {env} ({region}), key pair {keypair}")
@@ -261,6 +280,7 @@ def create(profile: str = "prod", run: str = "", flavor: str = "", keep: bool = 
     # this machine stopped looking after it: its run reached S3 (or failed) more than a grace period ago, so a laptop
     # that shut down mid-run cannot leave it billing. A run saved nowhere is never deleted (past the time limit the
     # reaper e-mails instead), nor a VM kept with --keep-vm (terraform/modules/functions/src/retrain.py)
+    flavor = pick_flavor(hs, region, wanted)   # last: every other check passed before the stock is asked
     run = run or local_run_name(profile)
     name = vm_name(LAPTOP_PREFIX, run or f"{profile}_{time.strftime('%Y%m%d%H%M')}")
     log(f"Create VM {name}: {flavor}, {image}")
@@ -623,7 +643,7 @@ def main(argv=None) -> None:
     s.add_argument("--profile", required=True, type=profile_arg, help="prod, smoke or another profile")
     s.add_argument("--run-name", default="")
     s.add_argument("--flavor", default="", type=lambda v: flavor_arg(v) if v else "",
-                   help="Hyperstack flavor (default HYPERSTACK_FLAVOR, else n3-A100x1), e.g. n3-A100x2")
+                   help="Hyperstack flavor, or several in order of preference (the first in stock is used); default HYPERSTACK_FLAVOR, else " + DEFAULT_FLAVORS)
     s.add_argument("--resume", action="store_true",
                    help="continue training/outputs/<run> of this machine from its first unfinished stage")
     s.add_argument("--keep-vm", action="store_true")

@@ -49,7 +49,7 @@ state: dict = {}
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    cfg = load_config(os.environ.get("ARGUS_CONFIG", "configs/prod_a100.yaml"))
+    cfg = load_config(os.environ.get("ARGUS_CONFIG", "configs/prod.yaml"))
     api, home = cfg.api, Path(cfg.output_dir) / "_scoring"  # service-level state, independent of any one run
     apply_token_env(api)
     from .deployments import Deployments  # heavy imports (torch, transformers) only once the app starts
