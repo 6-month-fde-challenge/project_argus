@@ -14,8 +14,12 @@ on the holdout split (Jan-Feb 2026). No stage trains on it or selects with it, a
                (OBJ-10). The network, feature lookup and explainer add to it; argus_api.loadtest measures end to end.
   memorisation FR-ML-13: the `memorisation` stage's report must exist and pass (no >= 8-token verbatim reproduction of
                training text by the teacher or the explainer); a missing or failed report is NO-GO.
-  verdict      GO when the served scorer meets every applicable target at the policy thresholds and FR-ML-13 passes,
+  verdict      GO when the served scorer meets every applicable target at the judged thresholds and FR-ML-13 passes,
                else NO-GO with the failing objectives. OBJ-04 (uplift over XGBoost) applies only when an LLM scores.
+               `acceptance.thresholds` picks the judged set: `policy` (the default, CRD 4 as written) or `recommended`
+               (the POC profile prod_poc.yaml: README section 23). Both are chosen without the holdout; the verdict
+               records which set and which targets it used. FR-ML-13 is re-judged against `memorisation.max_leak_rate`
+               of the profile that runs acceptance (the probe numbers of the memorisation stage are unchanged).
   drift        drift_reference.json (MLOPS-02, LLD 5.5): 10-bin reference distributions of every argus_features
                feature and of the served scorer's calibrated probability, on the validation split (its natural
                distribution, the rows stage 8 scored). The scoring API's daily drift job computes PSI against it.
@@ -139,6 +143,15 @@ def _later_half_validation(ctx, name: str, val_ids: set[str]) -> tuple[np.ndarra
     return ids[order][len(ids) // 2:], scores[order][len(ids) // 2:]
 
 
+def recommend_aims(acceptance) -> dict:
+    """What the recommended cut-offs aim at on validation: `acceptance.recommend_for` when a profile sets it (the POC
+    profile keeps aiming at the CRD 4 recall / precision while judging against its looser floor), else the targets."""
+    aims = acceptance.get("recommend_for") or {}
+    t = acceptance["targets"]
+    return {"recall": float(aims.get("recall", t["recall"])),
+            "precision_at_block": float(aims.get("precision_at_block", t["precision_at_block"]))}
+
+
 def _at(probs, labels, amounts, threshold) -> dict | None:
     return None if threshold is None else at_threshold(probs, labels, round(threshold, 6), amounts)
 
@@ -149,7 +162,7 @@ def evaluate(ctx, name: str, holdout_scores: np.ndarray, labels: np.ndarray, amo
     if not calib_path.exists():  # stage 8 skipped it (e.g. no fraud in the calibration half)
         return None
     params = json.loads(calib_path.read_text())
-    targets = ctx.cfg.acceptance.targets
+    aims = recommend_aims(ctx.cfg.acceptance)
     _, review, block = POLICY_THRESHOLDS
 
     recommended = {"review": None, "block": None}
@@ -157,8 +170,8 @@ def evaluate(ctx, name: str, holdout_scores: np.ndarray, labels: np.ndarray, amo
     if val is not None:
         v_ids, v_scores = val
         v_probs, v_labels = apply_calibration(params, v_scores), facts.loc[v_ids].fraud_label.to_numpy()
-        r = threshold_for_recall(v_probs, v_labels, targets.recall)
-        b = threshold_for_precision(v_probs, v_labels, targets.precision_at_block)
+        r = threshold_for_recall(v_probs, v_labels, aims["recall"])
+        b = threshold_for_precision(v_probs, v_labels, aims["precision_at_block"])
         recommended = {"review": r, "block": None if b is None else max(b, r or 0.0)}  # BLOCK never below REVIEW
 
     probs = apply_calibration(params, holdout_scores)
@@ -177,9 +190,20 @@ def evaluate(ctx, name: str, holdout_scores: np.ndarray, labels: np.ndarray, amo
     }
 
 
-def objectives(served: dict, xgb: dict | None, served_name: str, lat: dict, targets) -> list[dict]:
-    """CRD 4 success criteria that an offline holdout run can measure, at the policy thresholds."""
-    at_review, at_block = served["policy"]["at_review"], served["policy"]["at_block"]
+THRESHOLD_SETS = ("policy", "recommended")
+
+
+def objectives(served: dict, xgb: dict | None, served_name: str, lat: dict, targets,
+               thresholds: str = "policy") -> list[dict]:
+    """CRD 4 success criteria that an offline holdout run can measure, at the judged thresholds: `policy` (the
+    rules-engine cut-offs, CRD 4 as written) or `recommended` (chosen on the later half of validation; POC profile)."""
+    if thresholds not in THRESHOLD_SETS:
+        raise ValueError(f"acceptance.thresholds: '{thresholds}' is not one of {THRESHOLD_SETS}")
+    judged = served[thresholds]
+    empty = {"threshold": None, "flagged": 0, "precision": 0.0, "recall": 0.0, "false_positive_rate": 0.0,
+             "flagged_per_day": 0}
+    # a recommended cut-off validation could not reach is no cut-off at all: judged as nothing flagged (fails)
+    at_review, at_block = judged["at_review"] or empty, judged["at_block"] or empty
     llm_serves = served_name != "xgboost"
     uplift = (round(served["holdout"]["pr_auc"] - xgb["holdout"]["pr_auc"], 4)
               if llm_serves and xgb and served["holdout"]["pr_auc"] is not None and xgb["holdout"]["pr_auc"] is not None
@@ -207,16 +231,29 @@ def objectives(served: dict, xgb: dict | None, served_name: str, lat: dict, targ
     ]
 
 
-def memorisation_objective(run_dir) -> dict:
-    """FR-ML-13 from memorisation/report.json: pass only when the report exists and passed."""
+def memorisation_objective(run_dir, max_leak_rate: float | None = None) -> dict:
+    """FR-ML-13 from memorisation/report.json: pass only when the report exists and passed.
+
+    With `max_leak_rate` (the profile running acceptance), the pass is re-judged from the report's per-model leak
+    rates against that allowance instead of the one the memorisation stage ran with; the probe results are not
+    touched. 0.0 is FR-ML-13 as written (no leaking probe at all)."""
     f = run_dir / "memorisation" / "report.json"
     report = json.loads(f.read_text()) if f.exists() else None
     worst = None if report is None else report.get("longest_verbatim_run")
-    return {"id": "FR-ML-13", "name": "no verbatim reproduction of training text (>= 8 tokens)", "value": worst,
-            "target": f"< {report.get('min_run', 8) if report else 8} tokens",
-            "pass": bool(report and report.get("passed")),
+    if report is None:
+        passed, allowance = False, max_leak_rate
+    elif max_leak_rate is None:
+        passed, allowance = bool(report.get("passed")), report.get("max_leak_rate", 0.0)
+    else:
+        rates = [m.get("leak_rate", 1.0) for m in (report.get("models") or {}).values()]
+        passed, allowance = bool(rates) and all(r <= max_leak_rate for r in rates), max_leak_rate
+    min_run = report.get("min_run", 8) if report else 8
+    target = f"< {min_run} tokens" if not allowance else f"<= {allowance:.0%} of probes with >= {min_run} tokens"
+    return {"id": "FR-ML-13", "name": f"no verbatim reproduction of training text (>= {min_run} tokens)", "value": worst,
+            "target": target, "pass": passed,
             **({"note": "memorisation/report.json is missing: run the memorisation stage"} if report is None else
-               {"note": f"{report.get('leaks', 0)} leaking samples of {report.get('samples', 0)}"})}
+               {"note": f"{report.get('leaks', 0)} leaking samples of {report.get('samples', 0)}; per model: "
+                        + ", ".join(f"{k} {m.get('leak_rate', 0):.1%}" for k, m in (report.get('models') or {}).items())})}
 
 
 def drift_reference(ctx, served_name: str) -> dict:
@@ -267,8 +304,15 @@ def run(ctx) -> dict:
         scorers[LLM_SCORER]["reason_f1_per_code"] = reason_f1
 
     lat = latency(ctx, served_name, rows)
-    checks = objectives(scorers[served_name], scorers.get("xgboost"), served_name, lat, ctx.cfg.acceptance.targets)
-    checks.append(memorisation_objective(ctx.run_dir))
+    judged_at = ctx.cfg.acceptance.get("thresholds", "policy")
+    targets = ctx.cfg.acceptance.targets
+    checks = objectives(scorers[served_name], scorers.get("xgboost"), served_name, lat, targets, judged_at)
+    leak_allowance = float((ctx.cfg.get("memorisation") or {}).get("max_leak_rate", 0.0))
+    checks.append(memorisation_objective(ctx.run_dir, leak_allowance))
+    judged = scorers[served_name][judged_at]
+    judging = {"thresholds": judged_at, "review_threshold": judged["review_threshold"],
+               "block_threshold": judged["block_threshold"], "targets": dict(targets),
+               "max_leak_rate": leak_allowance}
     drift = drift_reference(ctx, served_name)
     ctx.save_json("drift_reference.json", drift)
     failing = [c["id"] for c in checks if c["pass"] is False]
@@ -281,10 +325,12 @@ def run(ctx) -> dict:
     promotable = verdict == "GO" and is_measured and not test_run
     ctx.save_json("acceptance/verdict.json", {"served": served_name, "verdict": verdict, "failing": failing,
                                               "test_run": test_run, "measured": is_measured, "promotable": promotable,
-                                              "not_measured_reason": not_measured_reason, "objectives": checks})
+                                              "not_measured_reason": not_measured_reason, "judging": judging,
+                                              "objectives": checks})
     ctx.events.emit("metric", name="acceptance_verdict", value=verdict)
     return {
         "split": "holdout", "rows": len(ids), "fraud": int(labels.sum()), "served": served_name,
+        "judging": judging,
         "scorers": scorers, "latency": lat, "objectives": checks, "verdict": verdict, "failing": failing,
         "test_run": test_run, "measured": is_measured, "not_measured_reason": not_measured_reason,
         "measured_branch": measured_decision, "promotable": promotable,

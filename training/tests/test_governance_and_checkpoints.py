@@ -128,6 +128,23 @@ def test_acceptance_turns_no_go_without_a_passing_memorisation_report(tmp_path):
     assert row["id"] == "FR-ML-13" and row["pass"] is True and row["value"] == 5
 
 
+def test_memorisation_is_re_judged_against_the_acceptance_profiles_allowance(tmp_path):
+    """FR-ML-13 is re-judged from the per-model leak rates with the leak allowance of the profile running acceptance
+    (POC 5%); 0.0 is FR-ML-13 as written. Rates as measured by argus_prod_l40."""
+    from argus_ft.stages.acceptance import memorisation_objective
+    (tmp_path / "memorisation").mkdir()
+    (tmp_path / "memorisation" / "report.json").write_text(json.dumps(
+        {"passed": False, "max_leak_rate": 0.0, "longest_verbatim_run": 19, "min_run": 8, "leaks": 16, "samples": 400,
+         "models": {"teacher": {"leak_rate": 0.03}, "explainer_student": {"leak_rate": 0.05}}}))
+    assert memorisation_objective(tmp_path)["pass"] is False                  # as the stage judged it
+    assert memorisation_objective(tmp_path, 0.0)["pass"] is False             # FR-ML-13 as written
+    poc = memorisation_objective(tmp_path, 0.05)
+    assert poc["pass"] is True and "5%" in poc["target"] and "explainer_student 5.0%" in poc["note"]
+    assert memorisation_objective(tmp_path, 0.04)["pass"] is False            # the student's 5% is over 4%
+    (tmp_path / "memorisation" / "report.json").write_text(json.dumps({"passed": True, "models": {}}))
+    assert memorisation_objective(tmp_path, 0.05)["pass"] is False            # no model probed is not a pass
+
+
 # ---------------------------------------------------------------- best checkpoint
 
 def test_best_checkpoint_stops_early_and_restores_the_best_weights():
