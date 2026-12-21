@@ -71,6 +71,11 @@ PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$")
 FLAVOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$")  # e.g. n3-A100x1, n3-A100x2 (hs.py list --flavors)
 LAPTOP_PREFIX = "argus-laptop"           # VM names: argus-laptop-<run> (AWS retrain VMs are argus-train-<run>)
 DONE = re.compile(r"\[train\.sh\] finished with exit code (\d+)")
+# SSH calls that must not hang the pipeline (a connection that stops answering without closing kept `follow` waiting
+# for hours while the VM billed): a short query gets SSH_QUERY_TIMEOUT_S, the code + dataset upload PUSH_TIMEOUT_S.
+SSH_QUERY_TIMEOUT_S = 120
+PUSH_TIMEOUT_S = 1800
+SSH_TIMED_OUT = 124                      # rsh's return code when the call was stopped at its timeout
 
 
 def log(msg: str) -> None:
@@ -204,9 +209,17 @@ def ssh_base(ip: str) -> list[str]:
             f"{setting('HYPERSTACK_SSH_USER', 'ubuntu')}@{ip}"]
 
 
-def rsh(command: str, check: bool = True, capture: bool = False, input_: bytes | None = None) -> subprocess.CompletedProcess:
+def rsh(command: str, check: bool = True, capture: bool = False, input_: bytes | None = None,
+        timeout: float | None = None) -> subprocess.CompletedProcess:
+    """Run a command on the VM. With `timeout` (seconds) the SSH process is stopped when it has not finished by then:
+    the call returns SSH_TIMED_OUT (or, with check, stops the command) instead of waiting forever on a dead link."""
     s = current()
-    r = subprocess.run(ssh_base(s["ip"]) + [command], input=input_, capture_output=capture)
+    try:
+        r = subprocess.run(ssh_base(s["ip"]) + [command], input=input_, capture_output=capture, timeout=timeout)
+    except subprocess.TimeoutExpired:          # subprocess.run has already killed the ssh process
+        if check:
+            sys.exit(f"on the VM, no answer within {timeout:.0f} s: {command[:120]}")
+        return subprocess.CompletedProcess(command, SSH_TIMED_OUT, b"" if capture else None, b"" if capture else None)
     if check and r.returncode != 0:
         sys.exit(f"on the VM, failed ({r.returncode}): {command[:120]}")
     return r
@@ -300,14 +313,14 @@ def list_vms(images: bool = False, flavors: bool = False) -> None:
 
 def push() -> None:
     log("Code, dataset + training settings -> the VM")
-    rsh(f"mkdir -p ~/{REMOTE_DIR} && tar xzf - -C ~/{REMOTE_DIR}", input_=code_tar(ROOT, PUSH))
+    rsh(f"mkdir -p ~/{REMOTE_DIR} && tar xzf - -C ~/{REMOTE_DIR}", input_=code_tar(ROOT, PUSH), timeout=PUSH_TIMEOUT_S)
     lines = [f"{k}={os.environ[k]}" for k in VM_ENV_KEYS if os.environ.get(k)]
     # merged into the VM's .env (its own values, e.g. ARGUS_PROFILE, stay); never printed
     script = ("umask 077; cd ~/{d}; touch .env; f=$(mktemp); cat > \"$f\"; "
               "while IFS= read -r l; do k=${{l%%=*}}; grep -v \"^$k=\" .env > .env.tmp || true; mv .env.tmp .env; "
               "echo \"$l\" >> .env; done < \"$f\"; rm -f \"$f\"; chmod 600 .env").format(d=REMOTE_DIR)
     if lines:  # none at all is fine: the dataset travels with the code, HF_TOKEN is optional
-        rsh(script, input_=("\n".join(lines) + "\n").encode())
+        rsh(script, input_=("\n".join(lines) + "\n").encode(), timeout=SSH_QUERY_TIMEOUT_S)
     print(f"  code, dataset and {len(lines)} training settings copied (the VM never gets the scoring tokens or AWS "
           "credentials)")
 
@@ -338,8 +351,10 @@ def follow(max_hours: float) -> int:
     start, seen = time.time(), 0
     path = f"~/{REMOTE_DIR}/training/outputs/_logs/train.log"
     while True:
-        r = rsh(f"tail -n +{seen + 1} {path} 2>/dev/null", check=False, capture=True)
-        if r.returncode == 0 and r.stdout:
+        r = rsh(f"tail -n +{seen + 1} {path} 2>/dev/null", check=False, capture=True, timeout=SSH_QUERY_TIMEOUT_S)
+        if r.returncode == SSH_TIMED_OUT:
+            print(f"  (SSH did not answer within {SSH_QUERY_TIMEOUT_S} s; the run continues on the VM in tmux - retrying)")
+        elif r.returncode == 0 and r.stdout:
             text = r.stdout.decode(errors="replace")
             sys.stdout.write(text)
             sys.stdout.flush()
@@ -353,6 +368,18 @@ def follow(max_hours: float) -> int:
             print(f"\nOVERRUN: still training after {max_hours} h (HYPERSTACK_MAX_HOURS)")
             return 124
         time.sleep(60)
+
+
+def _run_on_vm(run: str, attempts: int = 3) -> bool:
+    """Does training/outputs/<run>/report.json exist on the VM? Only a clear "no" (test exits 1) is False: a call that
+    times out or drops (SSH 255) is tried again, and if the VM never answers the run is assumed to be there, so the
+    pipeline keeps the VM instead of deleting the only copy of a finished run."""
+    for attempt in range(1, attempts + 1):
+        r = rsh(f"test -f ~/{REMOTE_DIR}/training/outputs/{run}/report.json", check=False, timeout=SSH_QUERY_TIMEOUT_S)
+        if r.returncode in (0, 1):
+            return r.returncode == 0
+        print(f"  (no clear answer from the VM about training/outputs/{run}: attempt {attempt} of {attempts})")
+    return True
 
 
 def upload(run: str) -> None:
@@ -557,8 +584,9 @@ def pipeline(profile: str, args: list[str], run: str = "", keep_vm: bool = False
         code = train(profile, args, run=run, wait=True, resume=resume,
                      max_hours=float(setting("HYPERSTACK_MAX_HOURS") or MAX_HOURS.get(profile, 30)))
         out_run = run or rsh(f"cd ~/{REMOTE_DIR} && bash -c 'source deploy/common.sh >/dev/null; "
-                             f"run_for_profile {shlex.quote(profile)}'", capture=True).stdout.decode().strip()
-        trained = rsh(f"test -f ~/{REMOTE_DIR}/training/outputs/{out_run}/report.json", check=False).returncode == 0
+                             f"run_for_profile {shlex.quote(profile)}'", capture=True,
+                             timeout=SSH_QUERY_TIMEOUT_S).stdout.decode().strip()
+        trained = _run_on_vm(out_run)
         safe = trained and handover_set and code == 0       # train.sh uploaded it (exit code includes the upload)
         if trained and not skip_download:
             stage = "download"
