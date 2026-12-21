@@ -245,7 +245,7 @@ def test_setup_serving(health: dict) -> str | None:
     the fail-open rule (warned, not refused)."""
     if health.get("setup") == "test":
         return ("the Fraud Model API runs the test setup (configs/smoke.yaml): the GPU host must serve "
-                "configs/prod_a100.yaml (terraform serving_config)")
+                "configs/prod.yaml (terraform serving_config)")
     if health.get("active_run_status") == "test":
         return f"the active run {health.get('active_run')} is a test run (smoke profile): never behind live traffic"
     if "setup" not in health:
@@ -826,12 +826,12 @@ def register(c: Ctx, run_name: str) -> None:
 
 def retrain_profile(value: str) -> str:
     """prod, smoke or a profile of this checkout's training/configs (the retrain Lambda checks it against the deployed
-    code again); never base (only extended) or prod_a100 (what prod trains)."""
+    code again); never base (only extended)."""
     if value in ("prod", "smoke") or (re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$", value)
-                                       and value not in ("base", "prod_a100")
+                                       and value != "base"
                                        and (ROOT / "training" / "configs" / f"{value}.yaml").is_file()):
         return value
-    raise argparse.ArgumentTypeError(f"'{value}': prod, smoke or a profile in training/configs (not base; prod_a100 is prod)")
+    raise argparse.ArgumentTypeError(f"'{value}': prod, smoke or a profile in training/configs (not base)")
 
 
 def retrain(c: Ctx, action: str, profile: str, run_name: str, vm_id: str, flavor: str = "",

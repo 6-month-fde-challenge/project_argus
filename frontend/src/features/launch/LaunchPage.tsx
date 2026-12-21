@@ -83,7 +83,7 @@ export default function LaunchPage() {
   const { data: me } = useMe();
   if (me?.deployment === "aws")
     return (<><PageHeader eyebrow="Operate" title="Launch a training run"
-      subtitle="Training runs on Hyperstack (one A100 VM per run); everything that serves payments stays on AWS." /><TrainingVmPanel /></>);
+      subtitle="Training runs on Hyperstack (one GPU VM per run); everything that serves payments stays on AWS." /><TrainingVmPanel /></>);
   return <LocalLaunch />;
 }
 

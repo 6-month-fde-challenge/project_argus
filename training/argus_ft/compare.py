@@ -1,6 +1,6 @@
 """Readable reports: outputs/<run>/report.md for each run, and outputs/comparison.md side by side.
 
-  python -m argus_ft.compare argus_prod_a100 smoke
+  python -m argus_ft.compare argus_prod smoke
 """
 from __future__ import annotations
 
@@ -64,9 +64,16 @@ def acceptance_rows(stages: dict) -> list[str]:
         note = f" (not a measured run - {acc.get('not_measured_reason')}: never promotable)"
     else:
         note = ""
+    judging = acc.get("judging") or {"thresholds": "policy", "review_threshold": 0.6, "block_threshold": 0.85}
+    if judging["thresholds"] == "policy":
+        at = "policy thresholds REVIEW 0.60 / BLOCK 0.85"
+    else:
+        cut = lambda v: "none" if v is None else f"{v:.4f}"  # noqa: E731
+        at = (f"**recommended** thresholds REVIEW {cut(judging['review_threshold'])} / BLOCK "
+              f"{cut(judging['block_threshold'])} (POC targets, looser than CRD 4: README section 23)")
     out = [f"## Acceptance on the holdout: **{acc['verdict']}**{note}", "",
            f"Served scorer `{acc['served']}` on {acc['rows']:,} holdout rows ({acc['fraud']} fraud), frozen stage-8 "
-           "calibrator, policy thresholds REVIEW 0.60 / BLOCK 0.85.", "",
+           f"calibrator, {at}.", "",
            "| Objective | Measure | Value | Target | Result |", "|---|---|---|---|---|"]
     for c in acc["objectives"]:
         value = c["value"] if c["value"] is None or isinstance(c["value"], int) else f"{c['value']:.4g}"

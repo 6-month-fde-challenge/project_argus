@@ -23,7 +23,7 @@ function ProfileBadges({ p }: { p: ProfileSummary }) {
 
 function NewProfileDialog({ profiles, onClose, onCreated }: { profiles: ProfileSummary[]; onClose: () => void; onCreated: (name: string) => void }) {
   const [name, setName] = useState("");
-  const [parent, setParent] = useState(profiles.find((p) => p.name === "prod_a100") ? "prod_a100" : "base");
+  const [parent, setParent] = useState(profiles.find((p) => p.name === "prod") ? "prod" : "base");
   const [description, setDescription] = useState("");
   const create = useMutation({
     mutationFn: () => api.put<ProfileSummary>(`/profiles/${name}`, {
@@ -36,7 +36,7 @@ function NewProfileDialog({ profiles, onClose, onCreated }: { profiles: ProfileS
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()} title="New profile" description="A new training/configs/<name>.yaml that extends another profile and overrides only what differs.">
       <div className="space-y-3">
-        <div><Label>name</Label><Input value={name} onChange={(e) => setName(e.target.value.toLowerCase())} placeholder="e.g. prod_a100_longer" /></div>
+        <div><Label>name</Label><Input value={name} onChange={(e) => setName(e.target.value.toLowerCase())} placeholder="e.g. prod_longer" /></div>
         <div><Label>extends</Label><NativeSelect value={parent} onChange={(e) => setParent(e.target.value)}>{profiles.map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}</NativeSelect></div>
         <div><Label>description (first comment line)</Label><Input value={description} onChange={(e) => setDescription(e.target.value)} /></div>
         <div className="flex justify-end gap-2"><Button variant="ghost" onClick={onClose}>Cancel</Button>
@@ -97,7 +97,7 @@ export default function ProfilesPage() {
   const [params, setParams] = useSearchParams();
   const [creating, setCreating] = useState(false);
   const { data, error, isLoading } = useQuery({ queryKey: keys.profiles, queryFn: () => api.get<ProfileSummary[]>("/profiles") });
-  const selected = params.get("profile") ?? data?.find((p) => p.name === "prod_a100")?.name ?? data?.[0]?.name;
+  const selected = params.get("profile") ?? data?.find((p) => p.name === "prod")?.name ?? data?.[0]?.name;
   return (
     <>
       <PageHeader eyebrow="Models" title="Training profiles"

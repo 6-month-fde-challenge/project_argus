@@ -1,0 +1,12 @@
+# Per-device sizes for an 80 GB GPU (A100 80 GB, H100 80 GB): the sizes of the A100 production runs.
+# Only per-device sizes belong here (argus_ft.config.GPU_KEYS); what a step learns from is each stage's
+# effective_batch in base.yaml, reached with gradient accumulation (grad_accum = effective_batch / batch_size).
+efficiency: {dataloader_workers: 8}
+eval: {batch_size: 128}
+pilot: {batch_size: 16}             # effective 16 -> grad_accum 1
+cpt: {batch_size: 8}                # effective 16 -> 2
+sft_scorer: {batch_size: 16}        # effective 32 -> 2
+sft_explainer: {batch_size: 8}      # effective 32 -> 4
+dpo: {batch_size: 4}                # effective 16 -> 4
+distill_scorer: {batch_size: 32}    # effective 32 -> 1
+distill_explainer: {batch_size: 8}  # effective 32 -> 4

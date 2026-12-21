@@ -21,7 +21,7 @@ RUN_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{1,62}$")
 
 
 class JobRequest(BaseModel):
-    profile: str = Field(description="training profile, e.g. prod_a100 (production) or smoke (test profile)")
+    profile: str = Field(description="training profile, e.g. prod (production) or smoke (test profile)")
     run_name: str | None = Field(None, description="defaults to the profile's run_name")
     overrides: list[str] = Field(default_factory=list, description="dotted key=value, e.g. dpo.max_pairs=200")
     stages: list[str] | None = Field(None, description="subset of stages to (re)run; default = the profile's")

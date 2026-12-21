@@ -118,6 +118,7 @@ module "gpu_host" {
   region             = var.region
   enabled            = var.gpu_host_enabled
   instance_type      = var.gpu_instance_type
+  serving            = var.gpu_serving
   spot               = var.gpu_spot
   ami_id             = var.gpu_ami_id
   root_gb            = var.gpu_root_gb

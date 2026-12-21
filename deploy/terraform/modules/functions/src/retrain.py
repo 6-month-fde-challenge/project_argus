@@ -180,7 +180,7 @@ def _profiles() -> list[str]:
         if not page.get("IsTruncated"):
             break
         token = page.get("NextContinuationToken")
-    names -= {"base", "prod_a100"}   # prod_a100 is what "prod" trains
+    names -= {"base"}   # the shared settings, not a run
     return [*PROFILES, *sorted(n for n in names if n not in PROFILES and PROFILE_RE.match(n))]
 
 
@@ -233,8 +233,8 @@ sudo -u ubuntu env PROFILE={profile} RUN_NAME={run} FORCE=1{' RESUME=1' if parti
 def _check_start(event: dict) -> tuple[str, str, list[str], str, bool]:
     """-> (profile, run, overrides, flavor, resume), or raises ValueError with what is wrong."""
     profile, run = event.get("profile", "prod"), event.get("run_name") or ""
-    if not isinstance(profile, str) or not PROFILE_RE.match(profile) or profile in ("base", "prod_a100"):
-        raise ValueError("profile: prod, smoke or a profile of the deployed code (prod trains prod_a100)")
+    if not isinstance(profile, str) or not PROFILE_RE.match(profile) or profile == "base":
+        raise ValueError("profile: prod, smoke or a profile of the deployed code ")
     if not RUN_RE.match(run):
         raise ValueError("run_name: lower-case letters, digits, _ and - (2-63), e.g. argus_202612")
     overrides = event.get("overrides") or []

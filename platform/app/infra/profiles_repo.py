@@ -1,7 +1,9 @@
 """Training profiles (training/configs/*.yaml): raw YAML (with its comments) and the resolved config.
 
-Resolution follows the trainer exactly: a profile may `extends:` another and overrides only what differs; nested
-sections deep-merge, everything else replaces.
+Resolution follows the trainer exactly (training/argus_ft/config.py): a profile may `extends:` another and overrides
+only what differs; nested sections deep-merge, everything else replaces. A named `gpu` (configs/gpu/<N>gb.yaml: per-
+device batch sizes) is merged before the overrides, and every stage's grad_accum is effective_batch / batch_size.
+`gpu: auto` is chosen on the training machine, so here it shows base.yaml's sizes.
 """
 from __future__ import annotations
 
@@ -15,7 +17,7 @@ from .fs import write_atomic
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_]{1,40}$")
 # shipped with the repository: editable (changes show in git), never deleted from the UI
-BUILT_IN = ("base", "smoke", "prod_a100")
+BUILT_IN = ("base", "smoke", "prod")
 # Keys an earlier build accepted (argus_ft/config.py REMOVED_KEYS): a profile that still sets one is refused
 REMOVED_KEYS = ("reuse_from", "gate.mode", "api.allow_forced_runs", "api.token", "api.admin_token")
 
@@ -38,6 +40,19 @@ def removed_keys(cfg: dict) -> list[str]:
         if node is not KeyError:
             found.append(dotted)
     return found
+
+
+def derive_grad_accum(cfg: dict) -> None:
+    """grad_accum = effective_batch / batch_size in every section that states an effective batch (as the trainer)."""
+    for name, section in cfg.items():
+        if not isinstance(section, dict) or "effective_batch" not in section:
+            continue
+        if "grad_accum" in section:
+            raise BadRequest(f"{name}.grad_accum: set {name}.effective_batch instead")
+        eff, batch = int(section["effective_batch"]), int(section["batch_size"])
+        if eff < batch or eff % batch:
+            raise BadRequest(f"{name}: effective_batch {eff} is not a whole multiple of batch_size {batch}")
+        section["grad_accum"] = eff // batch
 
 
 def set_dotted(cfg: dict, key: str, value) -> None:
@@ -72,6 +87,8 @@ class ProfileRepository:
         doc = yaml.safe_load(self.raw(name)) or {}
         parent = doc.pop("extends", None)
         cfg = deep_merge(self.resolve(Path(parent).stem, None, _seen + (name,)), doc) if parent else doc
+        if not _seen:
+            cfg = self._with_gpu(cfg, overrides or [])
         for item in overrides or []:
             key, sep, value = item.partition("=")
             if not sep or not key:
@@ -79,7 +96,19 @@ class ProfileRepository:
             set_dotted(cfg, key.strip(), yaml.safe_load(value))
         if not _seen and (removed := removed_keys(cfg)):  # the trainer refuses these too (argus_ft/config.py)
             raise BadRequest(f"profile '{name}': these settings were removed: {', '.join(removed)}")
+        if not _seen:
+            derive_grad_accum(cfg)
         return cfg
+
+    def _with_gpu(self, cfg: dict, overrides: list[str]) -> dict:
+        gpu = next((yaml.safe_load(v) for k, sep, v in (o.partition("=") for o in overrides)
+                    if sep and k.strip() == "gpu"), cfg.get("gpu"))
+        if not gpu or gpu == "auto":
+            return cfg
+        path = self.root / "gpu" / f"{gpu}.yaml"
+        if not path.is_file():
+            raise BadRequest(f"gpu '{gpu}': no configs/gpu/{gpu}.yaml")
+        return deep_merge(cfg, yaml.safe_load(path.read_text(encoding="utf-8")) or {})
 
     def check_text(self, name: str, text: str) -> dict:
         """Validate a profile's YAML before it is written -> its resolved config. The same resolution as the trainer
@@ -101,11 +130,13 @@ class ProfileRepository:
                 raise BadRequest(f"extends: no profile '{parent}'")
             if name in self._ancestors(parent):
                 raise BadRequest(f"extends: '{parent}' already extends '{name}' (a loop)")
-            cfg = deep_merge(self.resolve(parent), doc)
+            cfg = deep_merge(self.resolve(parent, None, ("(new profile)",)), doc)   # unsized: sized below
         elif name != "base":
             raise BadRequest("a profile extends another one (extends: base.yaml): only base.yaml stands alone")
         else:
             cfg = doc
+        cfg = self._with_gpu(cfg, [])   # as the trainer: a named gpu file, then grad_accum from effective_batch
+        derive_grad_accum(cfg)
         for key in ("run_name", "stages", "gate"):
             if key not in cfg:
                 raise BadRequest(f"the resolved profile has no '{key}'")
@@ -153,9 +184,9 @@ class ProfileRepository:
 
     def check_run_overrides(self, profile: str, overrides: list[str]) -> list[str]:
         """Overrides for a Hyperstack run (it bills per minute, and a mistyped key would be silently ignored by the
-        trainer): every key must already be a setting of the profile it trains ("prod" trains prod_a100). A setting
+        trainer): every key must already be a setting of the profile it trains. A setting
         the trainer reads with a default but no profile lists goes into a profile first. -> the overrides, stripped."""
-        name = "prod_a100" if profile == "prod" else profile
+        name = profile
         items = [o.strip() for o in overrides if o and o.strip()]
         self.resolve(name, items)                # key=value form, removed settings
         base = self.resolve(name)

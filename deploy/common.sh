@@ -44,7 +44,7 @@ STREAM_PORT="$(env_get ARGUS_STREAM_PORT)";       STREAM_PORT="${STREAM_PORT:-80
 # profile -> its training config (training/configs/<config>.yaml) and the run it produces
 config_for_profile() {
   case "$1" in
-    prod)  echo "prod_a100" ;;
+    prod)  echo "prod" ;;
     smoke) echo "smoke" ;;
     *)     echo "$1" ;;  # any training/configs/<name>.yaml
   esac
@@ -66,16 +66,16 @@ resolve_profile() {
   local p="${PROFILE:-$(env_get ARGUS_PROFILE)}"
   if [ -z "$p" ]; then
     echo -e "\033[31mChoose a profile: PROFILE=prod|smoke bash $0   (or ARGUS_PROFILE in .env / the UI's Settings page)\033[0m" >&2
-    echo "  prod   prod_a100 on an A100 80GB: the production run" >&2
+    echo "  prod   the production run (one GPU: A100 / H100 80 GB or L40 48 GB, sizes from training/configs/gpu)" >&2
     echo "  smoke  the test profile: every stage with tiny models (~20 min); its runs are tagged test, never served" >&2
     return 1
   fi
   # prod, smoke, or any other profile of training/configs (made on the Profiles page or by hand; base is not a run)
   case "$p" in
     prod|smoke) ;;
-    *) if [[ ! "$p" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$ ]] || [ "$p" = base ] || [ "$p" = prod_a100 ] \
+    *) if [[ ! "$p" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$ ]] || [ "$p" = base ] \
             || [ ! -f "training/configs/$p.yaml" ]; then
-         echo "unknown profile '$p': prod, smoke or a profile in training/configs (not base; prod_a100 is prod)" >&2; return 1
+         echo "unknown profile '$p': prod, smoke or a profile in training/configs (not base)" >&2; return 1
        fi ;;
   esac
   echo "$p"

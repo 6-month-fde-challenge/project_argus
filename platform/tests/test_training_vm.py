@@ -102,7 +102,7 @@ def test_a_missing_function_is_an_upstream_error(client, container, floci):
 
 def test_bad_requests_never_reach_the_lambda(console):
     client, _ = console
-    for profile in ("base", "prod_a100", "../x", ""):
+    for profile in ("base", "../x", ""):
         assert client.post("/api/v1/training-vm/start", json={"profile": profile, "run_name": "ok-run"}).status_code == 400
     assert client.post("/api/v1/training-vm/start", json={"run_name": "ok-run", "flavor": "a b"}).status_code == 400
     assert client.post("/api/v1/training-vm/start", json={"profile": "prod", "run_name": "Bad Name"}).status_code == 400

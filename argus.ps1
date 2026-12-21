@@ -9,7 +9,7 @@
     .\argus.ps1 apply <service>...     recreate services after a settings change (.env), like the UI's Settings page
     .\argus.ps1 agent [start|stop|status]  the operations agent: lets the UI's Operations / Settings pages act on this PC
     .\argus.ps1 sync                   prepare the dataset (argus_sample_data -> training/data; later: only changes)
-    .\argus.ps1 train <profile> [run]  a pipeline run from the CLI (smoke = the test profile, prod_a100, or yours)
+    .\argus.ps1 train <profile> [run]  a pipeline run from the CLI (smoke = the test profile, prod, or yours)
     .\argus.ps1 report <run>...        report.md per run + outputs/comparison.md for the runs given
     .\argus.ps1 scenarios              CRD / LLD scenarios with expected outcomes against the running scoring API
     .\argus.ps1 loadtest [rps] [sec]   end-to-end API latency at a fixed rate (OBJ-10) -> outputs/<run>/api/
@@ -133,7 +133,7 @@ switch ($Action) {
     Write-Host "UI http://localhost:$UiPort   API http://localhost:$ApiPort/docs   MLflow http://localhost:$MlflowPort" -ForegroundColor Green
   }
   "serve" {
-    $run = if ($Arg1) { $Arg1 } else { Setting "RUN_NAME" "argus_prod_a100" }
+    $run = if ($Arg1) { $Arg1 } else { Setting "RUN_NAME" "argus_prod" }
     if ($run -notmatch "^[a-z0-9][a-z0-9_-]{1,62}$" -or -not (Test-Path "training/outputs/$run")) { throw "no trained run '$run' in training/outputs" }
     # saved in .env (like serve.sh on the VM): the UI shows it, and containers restarted by Docker keep serving it
     Set-EnvValue "RUN_NAME" $run; Set-EnvValue "EXPLAINER_RUN" $run
@@ -210,12 +210,12 @@ switch ($Action) {
   "scenarios" {
     # runs inside the scoring container (internal port 8080 whatever ARGUS_SCORING_PORT is) with the API's own profile;
     # every scenario has an expected outcome and the command fails when any differs
-    $config = Setting "SCORING_CONFIG" "configs/prod_a100.yaml"
+    $config = Setting "SCORING_CONFIG" "configs/prod.yaml"
     Run "docker compose --profile serve exec -T scoring python -m argus_api.scenarios --config $config --url http://localhost:8080"
   }
   "loadtest" {
     $rps = if ($Arg1) { $Arg1 } else { "5" }; $sec = if ($Arg2) { $Arg2 } else { "60" }
-    $config = Setting "SCORING_CONFIG" "configs/prod_a100.yaml"
+    $config = Setting "SCORING_CONFIG" "configs/prod.yaml"
     Run "docker compose --profile serve exec -T scoring python -m argus_api.loadtest --config $config --url http://localhost:8080 --rps $rps --duration $sec"
   }
   "stream" {

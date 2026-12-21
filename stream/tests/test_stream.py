@@ -271,7 +271,7 @@ class NullProducer:
 
 def test_shadow_runs_after_the_decision_is_published_and_never_decides(tmp_path):
     client = client_for(decision="ALLOW")
-    client.shadow_run = "argus_prod_a100"
+    client.shadow_run = "argus_prod"
     store, producer = Store(str(tmp_path / "s.db")), NullProducer()
     p = Processor(store, client, kinesis=object())
     records = p.handle([event(label=0), event(label=1)], producer)
@@ -279,7 +279,7 @@ def test_shadow_runs_after_the_decision_is_published_and_never_decides(tmp_path)
     assert all("shadow_decision" not in v for v in producer.sent)  # published before the shadow is even asked
     assert p.last_shadow_job.result(timeout=10) == 2
     stored = store.recent(2)
-    assert {(r["shadow_run"], r["shadow_decision"]) for r in stored} == {("argus_prod_a100", "BLOCK")}
+    assert {(r["shadow_run"], r["shadow_decision"]) for r in stored} == {("argus_prod", "BLOCK")}
     s = store.summary(60)["shadow"][0]
     assert s["n"] == 2 and s["agreement"] == 0 and s["live_recall"] == 0 and s["shadow_recall"] == 1
     assert s["shadow_precision_at_block"] == 0.5 and s["model_version"] == "argus-xgb-shadow"
@@ -479,8 +479,8 @@ def test_api_sets_the_shadow_run(api):
     assert client.post("/live/api/shadow", json={"run": "run_b"}, headers=key).status_code == 503  # no processor yet
     module.S["processor"] = Processor(module.S["store"], client_for(), kinesis=object())
     assert client.post("/live/api/shadow", json={"run": "../etc"}, headers=key).status_code == 422
-    assert client.post("/live/api/shadow", json={"run": "argus_prod_a100"}, headers=key).json() == {"shadow_run": "argus_prod_a100"}
-    assert client.get("/live/api/state", headers=key).json()["scoring"]["shadow_run"] == "argus_prod_a100"
+    assert client.post("/live/api/shadow", json={"run": "argus_prod"}, headers=key).json() == {"shadow_run": "argus_prod"}
+    assert client.get("/live/api/state", headers=key).json()["scoring"]["shadow_run"] == "argus_prod"
     assert client.post("/live/api/shadow", json={"run": None}, headers=key).json() == {"shadow_run": None}
 
 
@@ -579,7 +579,7 @@ def test_a_running_shadow_job_is_not_queued_behind():
     import threading as th
     gate = th.Event()
     client = client_for(decision="ALLOW")
-    client.shadow_run = "argus_prod_a100"
+    client.shadow_run = "argus_prod"
     p = Processor(Store(":memory:"), client, kinesis=object())
     p._shadow = lambda requests: gate.wait(10) and len(requests)  # a slow shadow
     p.handle([event()], NullProducer())
@@ -681,7 +681,7 @@ def test_a_store_without_a_recorded_stream_resumes_by_time():
 
 
 def health_api(**health) -> ScoringClient:
-    body = {"status": "ok", "scorer": "ok", "model_version": "m", "active_run": "argus_prod_a100", **health}
+    body = {"status": "ok", "scorer": "ok", "model_version": "m", "active_run": "argus_prod", **health}
     return ScoringClient("http://scoring:8080", "tok", transport=httpx.MockTransport(lambda r: httpx.Response(200, json=body)))
 
 
@@ -777,7 +777,7 @@ def test_a_shed_shadow_request_is_skipped_without_backing_off():
         return httpx.Response(503, json={"error": "UNAVAILABLE", "retry": True})
 
     client = ScoringClient("http://scoring:8080", "tok", transport=httpx.MockTransport(handler))
-    client.shadow_run = "argus_prod_a100"
+    client.shadow_run = "argus_prod"
     assert client.shadow_score(event()["request"]) is None and client.shadow_score(event()["request"]) is None
     assert len(calls) == 2 and client.shadow_skipped == 2   # asked again: no back-off
     assert client.shadow_open_until == 0.0

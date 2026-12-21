@@ -11,18 +11,18 @@ vi.mock("sonner", () => ({ toast: { success: vi.fn() } }));
 import { Handovers, PromoteButton, type Version } from "./RegistryPage";
 
 const wrap = (ui: ReactNode) => render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><TooltipProvider>{ui}</TooltipProvider></QueryClientProvider>);
-const v = (over: Partial<Version>): Version => ({ version: "3", run_id: "", source: "s3://m/models/argus_prod_a100", status: "candidate",
-  created: 0, run: "argus_prod_a100", aliases: [], ...over });
+const v = (over: Partial<Version>): Version => ({ version: "3", run_id: "", source: "s3://m/models/argus_prod", status: "candidate",
+  created: 0, run: "argus_prod", aliases: [], ...over });
 
 describe("Promote to production (MLflow approval, AWS console)", () => {
   beforeEach(() => { post.mockReset(); });
 
   it("sends a candidate's version to the promote endpoint with the approval reason in production", async () => {
-    post.mockResolvedValue({ status: "installing", run: "argus_prod_a100" });
+    post.mockResolvedValue({ status: "installing", run: "argus_prod" });
     wrap(<PromoteButton model="argus-fraud" v={v({})} production />);
     fireEvent.click(screen.getByRole("button", { name: /Promote/ }));
     const dialog = await screen.findByRole("dialog");
-    expect(dialog).toHaveTextContent("argus_prod_a100 becomes the live model");
+    expect(dialog).toHaveTextContent("argus_prod becomes the live model");
     fireEvent.change(screen.getByPlaceholderText("your name"), { target: { value: "test-requester" } });
     fireEvent.change(screen.getByPlaceholderText("approver"), { target: { value: "test-approver" } });
     fireEvent.change(screen.getByPlaceholderText("why"), { target: { value: "GO on the holdout, reviewed the report" } });
@@ -54,13 +54,13 @@ describe("Promote to production (MLflow approval, AWS console)", () => {
 describe("Hand-overs waiting for the registrar (AWS console)", () => {
   it("lists them and registers one again through the registrar endpoint", async () => {
     const { api } = await import("@/shared/api/client");
-    (api.get as ReturnType<typeof vi.fn>).mockResolvedValue({ mode: "aws", handovers: [{ run: "argus_prod_a100", files: 23, bytes: 285_570_262, uploaded: "2026-12-20T10:00:00Z" }] });
-    post.mockReset(); post.mockResolvedValue({ started: true, run: "argus_prod_a100" });
+    (api.get as ReturnType<typeof vi.fn>).mockResolvedValue({ mode: "aws", handovers: [{ run: "argus_prod", files: 23, bytes: 285_570_262, uploaded: "2026-12-20T10:00:00Z" }] });
+    post.mockReset(); post.mockResolvedValue({ started: true, run: "argus_prod" });
     wrap(<Handovers />);
-    expect(await screen.findByText("argus_prod_a100")).toBeInTheDocument();
+    expect(await screen.findByText("argus_prod")).toBeInTheDocument();
     expect(screen.getByText(/23 files · 286 MB/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Register again/ }));
-    await waitFor(() => expect(post).toHaveBeenCalledWith("/registry/handovers/argus_prod_a100/register", { reason: "register again from the console" }));
+    await waitFor(() => expect(post).toHaveBeenCalledWith("/registry/handovers/argus_prod/register", { reason: "register again from the console" }));
   });
 
   it("shows nothing on a PC (no registrar there)", async () => {

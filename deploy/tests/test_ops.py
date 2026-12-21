@@ -75,7 +75,7 @@ def test_run_refusal(status, refused):
         assert "test run" in why
 
 
-HEALTHY = {"status": "ok", "scorer": "ok", "model_version": "argus-xgb-x", "active_run": "argus_prod_a100",
+HEALTHY = {"status": "ok", "scorer": "ok", "model_version": "argus-xgb-x", "active_run": "argus_prod",
            "active_run_status": "candidate", "setup": "production"}
 
 
@@ -151,16 +151,16 @@ def test_command_line_parses_every_command(monkeypatch, tmp_path):
                             lambda *a, _n=name, **k: seen.setdefault(_n, a) or True)
     monkeypatch.setattr(ops, "preflight", lambda *a, **k: None)
     monkeypatch.setattr(ops, "git_tag", lambda: "t1")
-    for argv in (["status"], ["audit"], ["secrets"], ["serve", "argus_prod_a100"], ["register", "argus_x"],
+    for argv in (["status"], ["audit"], ["secrets"], ["serve", "argus_prod"], ["register", "argus_x"],
                  ["retrain", "start", "--profile", "smoke", "--run", "argus_s1"], ["user", "add", "a@b.c", "mlops"],
                  ["down", "--all", "-y"], ["images", "stream", "mlflow"]):
         ops.main(argv)
-    assert seen["serve"][1] == "argus_prod_a100"
+    assert seen["serve"][1] == "argus_prod"
     assert seen["retrain"][1:] == ("start", "smoke", "argus_s1", "", "", [], False)        # no size, overrides, resume
     seen.pop("retrain")
     monkeypatch.setattr(ops, "ROOT", tmp_path)
     (tmp_path / "training" / "configs").mkdir(parents=True)
-    for name in ("fast", "base", "prod_a100"):
+    for name in ("fast", "base", "prod"):
         (tmp_path / "training" / "configs" / f"{name}.yaml").write_text("extends: base.yaml\n", encoding="utf-8")
     ops.main(["retrain", "start", "--profile", "fast", "--run", "argus_s2", "--flavor", "n3-A100x2", "--set", "a.b=1",
               "--set", "c.d=2", "--resume"])
@@ -254,8 +254,10 @@ def test_the_code_tarball_lands_in_s3_and_the_code_parameter_points_at_it(floci,
     key = ops.upload_code(ctx, "t1")
     ssm = floci.client("ssm")
     floci.on_cleanup(lambda: ssm.delete_parameter(Name=f"/{ctx.name}/code"))
-    configs = sorted(f"code/configs/{f.name}" for f in (ops.ROOT / "training" / "configs").glob("*.yaml"))
-    assert "code/configs/prod_a100.yaml" in configs and "code/configs/smoke.yaml" in configs
+    root = ops.ROOT / "training" / "configs"   # profiles and gpu/<N>gb.yaml (the VM sizes its batches from them)
+    configs = sorted(f"code/configs/{f.relative_to(root).as_posix()}" for f in root.rglob("*.yaml"))
+    assert "code/configs/gpu/48gb.yaml" in configs
+    assert "code/configs/prod.yaml" in configs and "code/configs/smoke.yaml" in configs
     assert key == "code/argus-t1.tar.gz" and floci.keys(models, "code/") == sorted([key, *configs])
     floci.put(models, "code/configs/removed.yaml", b"x")                   # a profile deleted from the repository
     ops.upload_code(ctx, "t1")

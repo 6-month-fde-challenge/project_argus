@@ -3,7 +3,7 @@
 #   create the VM (Hyperstack API) -> code + training settings -> setup -> train -> upload the bundle to the AWS
 #   hand-over (when set) -> download a laptop copy -> delete the VM (billing stops)
 #
-#   PROFILE=prod  bash deploy/hyperstack/pipeline.sh            # the production run (prod_a100, A100 80GB)
+#   PROFILE=prod  bash deploy/hyperstack/pipeline.sh            # the production run (prod: A100, else H100 / L40)
 #   PROFILE=smoke bash deploy/hyperstack/pipeline.sh            # the test profile: is everything healthy? (~30 min)
 #   KEEP_VM=1 PROFILE=smoke bash deploy/hyperstack/pipeline.sh  # keep the VM afterwards (delete: vm.sh delete -y)
 #   REPLACE=1 PROFILE=smoke bash deploy/hyperstack/pipeline.sh  # replace a local training/outputs/<run> of the same name

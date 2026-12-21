@@ -86,9 +86,9 @@ function ParamInput({ p, value, onChange, cat }: { p: OpsParam; value: unknown; 
       return (
         <NativeSelect value={String(value ?? "")} onChange={(e) => onChange(e.target.value)}>
           <option value="">choose…</option>
-          <option value="prod">prod (prod_a100: the production run)</option>
+          <option value="prod">prod (prod: the production run)</option>
           <option value="smoke">smoke (test profile: tiny models, never served live)</option>
-          {cat.profiles.filter((x) => !["base", "smoke", "prod_a100"].includes(x)).map((r) => <option key={r} value={r}>{r}</option>)}
+          {cat.profiles.filter((x) => !["base", "smoke", "prod"].includes(x)).map((r) => <option key={r} value={r}>{r}</option>)}
         </NativeSelect>);
     case "overrides":
       return <OverridesInput value={value} onChange={onChange} />;

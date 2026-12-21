@@ -87,7 +87,7 @@ async def run_load(url: str, token: str, requests: list[dict], rps: float, durat
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--config", default="configs/prod_a100.yaml", help="profile: data folder and the latency budget")
+    ap.add_argument("--config", default="configs/prod.yaml", help="profile: data folder and the latency budget")
     ap.add_argument("--run", help="write outputs/<run>/api/loadtest.json (default: the API's active run)")
     ap.add_argument("--url", default="http://localhost:8080")
     ap.add_argument("--rps", type=float, default=5.0, help="arrival rate, requests per second")

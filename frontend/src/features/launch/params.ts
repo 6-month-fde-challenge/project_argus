@@ -8,10 +8,10 @@ export interface Param {
 }
 
 const STAGE_KNOBS: Record<string, string[]> = {
-  pilot: ["max_steps", "neg_per_pos", "val_rows", "batch_size", "lr"],
-  cpt: ["method", "max_docs", "epochs", "max_steps", "batch_size", "grad_accum", "lr"],
-  sft_scorer: ["method", "neg_per_pos", "epochs", "max_steps", "batch_size", "grad_accum", "lr"],
-  sft_explainer: ["method", "max_rows", "epochs", "max_steps", "batch_size", "grad_accum", "lr"],
+  pilot: ["max_steps", "neg_per_pos", "val_rows", "batch_size", "effective_batch", "lr"],
+  cpt: ["method", "max_docs", "epochs", "max_steps", "batch_size", "effective_batch", "lr"],
+  sft_scorer: ["method", "neg_per_pos", "epochs", "max_steps", "batch_size", "effective_batch", "lr"],
+  sft_explainer: ["method", "max_rows", "epochs", "max_steps", "batch_size", "effective_batch", "lr"],
   dpo: ["max_pairs", "epochs", "beta", "rpo_alpha", "lr"],
   distill_scorer: ["neg_per_pos", "epochs", "max_steps", "alpha", "temperature", "lr"],
   distill_explainer: ["max_rows", "epochs", "max_steps", "lr"],
@@ -20,6 +20,7 @@ const STAGE_KNOBS: Record<string, string[]> = {
 
 export const GROUPS: { id: string; label: string; params: Param[] }[] = [
   { id: "general", label: "General", params: [
+    { key: "gpu", label: "GPU sizes (auto, 80gb, 48gb)", kind: "text" },
     { key: "max_length", label: "prompt token cap", kind: "number" },
     { key: "eval.max_rows", label: "validation rows (null = all)", kind: "number" },
     { key: "gate.min_uplift", label: "required PR-AUC uplift", kind: "number", step: 0.01 },

@@ -235,7 +235,7 @@ def test_the_archive_key_is_one_value_everywhere(monkeypatch):
     assert "dataset_key = var.dataset_key" in module("gpu_host")
 
 
-@pytest.mark.parametrize("change,error", [({"profile": "prod_a100"}, "profile"), ({"run_name": "Bad"}, "run_name"),
+@pytest.mark.parametrize("change,error", [({"profile": "base"}, "profile"), ({"run_name": "Bad"}, "run_name"),
                                           ({"run_name": ""}, "run_name")])
 def test_retrain_start_refuses_bad_requests(retrain, change, error):
     out = retrain.handler({**START, **change}, None)
@@ -383,7 +383,7 @@ def test_a_custom_profile_must_be_in_the_deployed_code(retrain, aws):
     assert not out["ok"] and "not in the deployed code" in out["error"] and not FakeHyperstack.created
     aws.put(aws.models, "code/configs/fast.yaml", b"inherits: base\n")
     aws.put(aws.models, "code/configs/base.yaml", b"{}")
-    aws.put(aws.models, "code/configs/prod_a100.yaml", b"{}")
+    aws.put(aws.models, "code/configs/prod.yaml", b"{}")
     assert retrain.handler({**START, "profile": "fast"}, None)["ok"]
     assert "PROFILE=fast" in FakeHyperstack.created[0]["user_data"]
     FakeHyperstack.vms_now = []

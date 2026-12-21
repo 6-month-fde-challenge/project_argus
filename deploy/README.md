@@ -3,7 +3,7 @@
 The main [README](../README.md) runs everything on one machine with Docker ([SETUP.md](../SETUP.md)). This folder
 takes the same solution to real infrastructure (Plan D):
 
-- **Hyperstack** (an A100 VM, created and deleted through the Hyperstack API) **only trains**. A finished run's bundle
+- **Hyperstack** (a GPU VM, A100 by default, created and deleted through the Hyperstack API) **only trains**. A finished run's bundle
   goes to an S3 hand-over prefix. The VM is started one of two ways ([SETUP.md](../SETUP.md) scenarios S4a / S4b):
   from this machine (`hs.py pipeline`, which also keeps a laptop copy of the run), or from the AWS console (Launch →
   *Train on Hyperstack*: the retrain Lambda creates the VM; no laptop needed).
@@ -50,7 +50,7 @@ takes the same solution to real infrastructure (Plan D):
 
 | Where | What | Notes |
 |---|---|---|
-| Hyperstack VM (n3-A100x1 by default; x2 / x4 on request) | `training` image: the argus_ft ladder for `PROFILE=prod` (configs/prod_a100.yaml), `smoke` (the test profile) or another profile of `training/configs/` | created per run, deleted after it (`pipeline` always deletes unless `KEEP_VM=1`; it keeps the VM, loudly, only if the run would otherwise be lost). With 2+ GPUs independent stages run side by side |
+| Hyperstack VM (n3-A100x1 by default; x2 / x4 on request) | `training` image: the argus_ft ladder for `PROFILE=prod` (configs/prod.yaml), `smoke` (the test profile) or another profile of `training/configs/` | created per run, deleted after it (`pipeline` always deletes unless `KEEP_VM=1`; it keeps the VM, loudly, only if the run would otherwise be lost). With 2+ GPUs independent stages run side by side |
 | AWS EC2 g6.xlarge (NVIDIA L4 24 GB), public subnet, no inbound from the internet | Docker Compose: `scoring` (Fraud Model API), `vllm-scorer` (the run's FP8 scorer), `explainer` (AWQ), `redis` | Deep Learning AMI; builds `argus-training` / `argus-scoring` from the code tarball in S3; syncs `s3://…-models/models/` every 5 min; daily drift job (`argus_api.drift --publish`) |
 | AWS Fargate | `console` (frontend nginx + platform + an S3 sync sidecar), `mlflow`, `stream` | console and MLflow on Fargate Spot; the stream on-demand |
 | AWS managed | WAF, ALB + ACM, Cognito, RDS PostgreSQL 17 (db.t4g.micro: databases `mlflow` and `argus_data`), Kinesis ×2, Firehose, S3 ×4, KMS, Secrets Manager, SSM, ECR ×4, Lambda ×4, EventBridge Scheduler, SNS, CloudWatch | everything in Terraform state, everything destroyed by `down` |
@@ -243,7 +243,7 @@ It creates the VM (SSH open to your IP only), copies the code and the training s
 stack existed is handed over afterwards, as the last command of the route:
 
 ```bash
-python deploy/hyperstack/hs.py handover argus_prod_a100   # the laptop copy -> S3 handover/<run>/ (upload-only key)
+python deploy/hyperstack/hs.py handover argus_prod   # the laptop copy -> S3 handover/<run>/ (upload-only key)
 ```
 
 **Step 2b (S4b): train on Hyperstack from the AWS console.** Launch → *Train on Hyperstack*: profile, machine size,
@@ -261,7 +261,7 @@ it once: a candidate goes live, anything else is refused, and the version is tag
 `refused: status ...`). From the command line:
 
 ```bash
-python deploy/ops.py serve argus_prod_a100   # refuses anything but a candidate; waits for /v1/health (no MLflow alias)
+python deploy/ops.py serve argus_prod   # refuses anything but a candidate; waits for /v1/health (no MLflow alias)
 ```
 
 Only a `candidate` (measured and GO on the holdout) is accepted: the console checks the run's synced report before it

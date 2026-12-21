@@ -59,9 +59,9 @@ services:
       --served-model-name argus-scorer-$${RUN_NAME}
       --convert classify
       --pooler-config '{"use_activation": false}'
-      --max-model-len 1024
-      --max-num-seqs 64
-      --gpu-memory-utilization $${VLLM_SCORER_GPU_UTIL:-0.25}
+      --max-model-len ${serving.scorer_max_len}
+      --max-num-seqs ${serving.scorer_max_seqs}
+      --gpu-memory-utilization $${VLLM_SCORER_GPU_UTIL:-${serving.scorer_gpu_util}}
     restart: unless-stopped
 
   redis:                          # live feature store: AOF on disk, password from .env, no host port
@@ -89,8 +89,8 @@ services:
     command: >
       --model /models/explainer
       --served-model-name argus-explainer
-      --max-model-len 2048
-      --gpu-memory-utilization $${VLLM_GPU_UTIL:-0.45}
+      --max-model-len ${serving.explainer_max_len}
+      --gpu-memory-utilization $${VLLM_GPU_UTIL:-${serving.explainer_gpu_util}}
     restart: unless-stopped
 
 volumes:

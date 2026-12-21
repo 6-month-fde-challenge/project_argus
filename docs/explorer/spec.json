@@ -356,6 +356,8 @@
           ["deploy/tests/test_agent.py", "The agent and the catalogue: what the UI can make the host run."],
           ["deploy/tests/test_check.py", "The health check."],
           ["deploy/tests/test_hs_download.py", "A VM run never mixes with a local run of the same name."],
+          ["deploy/tests/test_hs_flavor_fallback.py", "A sold-out GPU falls back to the next machine in stock."],
+          ["deploy/tests/test_hs_ssh_timeout.py", "A dead SSH connection cannot stall the pipeline."],
           ["deploy/tests/test_hyperstack_api.py", "The key-pair check, with a fake API transport."],
           ["deploy/tests/test_lambdas.py", "The Lambdas against Floci."],
           ["deploy/tests/test_rehearse.py", "The rehearsal's logic and the stream's IAM check."],
@@ -437,9 +439,12 @@
           ["training/argus_ft/compare.py", "report.md per run, comparison.md side by side."],
           ["training/argus_ft/backfill_events.py", "Rebuilds events.jsonl for an old run."]
         ]},
-        {"name": "Profiles", "summary": "Training settings: base ← profile ← --set.", "files": [
+        {"name": "Profiles", "summary": "Training settings: base ← profile ← gpu/<N>gb (per-device sizes) ← --set.", "files": [
           ["training/configs/base.yaml", "Every setting, with the production values of the client documents.", [["stages", "stages: \\[data_checks"]]],
-          ["training/configs/prod_a100.yaml", "The production run on one A100: batch sizes only."],
+          ["training/configs/prod.yaml", "The production run on any GPU of 48 GB or more (gpu: auto; sizes from configs/gpu/)."],
+          ["training/configs/prod_poc.yaml", "Production training judged against the POC pass marks."],
+          ["training/configs/gpu/80gb.yaml", "Per-device batch sizes for an 80 GB GPU (A100, H100)."],
+          ["training/configs/gpu/48gb.yaml", "Per-device batch sizes for a 48 GB GPU (L40, L40S)."],
           ["training/configs/smoke.yaml", "The test profile: tiny models; runs tagged test."]
         ]},
         {"name": "Container & tests", "summary": "The training image and its tests.", "files": [
@@ -455,7 +460,8 @@
           ["training/tests/test_governance_and_checkpoints.py", "Redaction, memorisation, checkpoints, answer key, bundle."],
           ["training/tests/test_schedule_and_resume.py", "The ladder on 1 and 2 GPUs, failures, HYBRID skips, --resume."],
           ["training/tests/test_tiny_training.py", "A real tiny training loop on the CPU."],
-          ["training/tests/test_training_logic.py", "Metrics, calibration, prompt formats, profiles, acceptance."]
+          ["training/tests/test_training_logic.py", "Metrics, calibration, prompt formats, profiles, acceptance."],
+          ["training/tests/test_gpu_profiles.py", "GPU sizes apart from the recipe; pilot rates; memorisation control."]
         ]}
       ]
     },

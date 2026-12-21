@@ -97,7 +97,7 @@ def test_label_maturity_and_downsampling():
 
 
 # ------------------------------------------------------------------ profiles
-@pytest.mark.parametrize("profile", ["base", "smoke", "prod_a100"])
+@pytest.mark.parametrize("profile", ["base", "smoke", "prod"])
 def test_every_profile_resolves_and_lists_known_stages(profile):
     from argus_ft.prefetch import profile_models
     from argus_ft.stages import LADDER
@@ -121,7 +121,7 @@ def test_production_pilots_three_ungated_apache_models():
     """CRD base-model selection: >= 3 open-weight models, 1B-8B, commercial licence. All three are Apache-2.0 and ungated
     on Hugging Face (Llama 3.2 / Gemma 2 need manual approval: README, deviations); Qwen2.5-3B is excluded (its licence
     does not allow commercial use)."""
-    for name in ("base", "prod_a100"):
+    for name in ("base", "prod"):
         cfg = load_config(CONFIGS / f"{name}.yaml")
         assert list(cfg.pilot.candidates) == UNGATED_PILOT, name
         assert "Qwen/Qwen2.5-3B-Instruct" not in cfg.pilot.candidates
@@ -135,7 +135,7 @@ def test_lora_targets_exist_in_every_pilot_architecture_and_the_scorer_runs_with
     transformers = pytest.importorskip("transformers")
     import torch
     from argus_ft.modeling import add_lora
-    cfg = load_config(CONFIGS / "prod_a100.yaml")
+    cfg = load_config(CONFIGS / "prod.yaml")
     eos = 2
     conf = getattr(transformers, f"{arch}Config")(vocab_size=40, hidden_size=16, intermediate_size=32,
                                                   num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=2,
@@ -152,9 +152,9 @@ def test_lora_targets_exist_in_every_pilot_architecture_and_the_scorer_runs_with
 
 def test_only_the_smoke_profile_is_a_test_profile_and_production_uses_the_lld_values():
     profiles = {path.stem: load_config(path) for path in sorted(CONFIGS.glob("*.yaml"))}
-    assert set(profiles) == {"base", "prod_a100", "smoke"}
+    assert set(profiles) == {"base", "prod", "prod_poc", "smoke"}  # prod_poc: prod with POC pass marks
     assert {name for name, cfg in profiles.items() if cfg.get("test_run")} == {"smoke"}
-    for name in ("base", "prod_a100"):
+    for name in ("base", "prod", "prod_poc"):
         cfg = profiles[name]
         assert cfg.models.teacher == "Qwen/Qwen2.5-7B-Instruct" and cfg.models.student_scorer == "Qwen/Qwen2.5-0.5B"
         assert cfg.max_length == 1024 and cfg.eval.max_rows is None and cfg.pilot.neg_per_pos == 20
@@ -163,7 +163,7 @@ def test_only_the_smoke_profile_is_a_test_profile_and_production_uses_the_lld_va
         assert (cfg.cpt.epochs, cfg.cpt.lr, cfg.cpt.block_size) == (2, 2.0e-5, 2048)
         assert (cfg.api.deadline_ms, cfg.api.explain_cutoff_ms, cfg.api.time_window_minutes) == (250, 220, 15)
         assert "max_steps" not in cfg.sft_scorer and "token" not in cfg.api  # tokens come from .env only
-    assert profiles["prod_a100"].run_name == "argus_prod_a100"
+    assert profiles["prod"].run_name == "argus_prod"
 
 
 @pytest.mark.parametrize("bad", ["gate.mode=llm", "reuse_from=x", "api.allow_forced_runs=true", "api.token=t"])
@@ -198,6 +198,52 @@ def test_acceptance_objectives_and_verdict():
     assert by_id["OBJ-02"]["pass"] is False and by_id["OBJ-10"]["pass"] is False
 
 
+def _two_sets(policy_at, recommended_at, review=0.103, block=0.414):
+    return {"holdout": {"pr_auc": 0.233},
+            "policy": {"review_threshold": 0.6, "block_threshold": 0.85, "at_review": policy_at, "at_block": policy_at},
+            "recommended": {"review_threshold": review, "block_threshold": block,
+                            "at_review": recommended_at, "at_block": recommended_at}}
+
+
+def test_acceptance_judges_at_the_thresholds_the_profile_names():
+    """The POC profile judges at the recommended (validation-chosen) cut-offs and its looser targets; base judges at
+    the policy cut-offs and CRD 4 as written. Numbers as measured by argus_prod_l40 (HYBRID, XGBoost served)."""
+    from argus_ft.stages.acceptance import objectives
+    nothing = {"threshold": 0.6, "flagged": 0, "precision": 0.0, "recall": 0.0, "false_positive_rate": 0.0,
+               "flagged_per_day": 0}
+    measured = {"threshold": 0.103, "flagged": 295, "precision": 0.40, "recall": 0.767,
+                "false_positive_rate": 0.00022, "flagged_per_day": 89207}
+    scorer, lat = _two_sets(nothing, measured), {"p99_ms": 0.6}
+    poc = load_config(CONFIGS / "prod_poc.yaml").acceptance
+    passed = objectives(scorer, None, "xgboost", lat, poc.targets, poc.thresholds)
+    assert all(c["pass"] is not False for c in passed)
+    crd = load_config(CONFIGS / "base.yaml").acceptance
+    failed = {c["id"] for c in objectives(scorer, None, "xgboost", lat, crd.targets, crd.thresholds) if c["pass"] is False}
+    assert failed == {"OBJ-01", "OBJ-02", "OBJ-03"}
+    # a cut-off validation could not reach is judged as nothing flagged, never as a pass
+    unreachable = _two_sets(nothing, None, review=None, block=None)
+    rows = {c["id"]: c for c in objectives(unreachable, None, "xgboost", lat, poc.targets, "recommended")}
+    assert rows["OBJ-01"]["pass"] is False and rows["OBJ-02"]["pass"] is False
+    with pytest.raises(ValueError, match="thresholds"):
+        objectives(scorer, None, "xgboost", lat, poc.targets, "holdout")
+
+
+def test_poc_profile_loosens_only_the_pass_marks():
+    """prod_poc trains exactly like prod; base keeps CRD 4 / FR-ML-13 as written; the recommended cut-offs still
+    aim at the CRD values (lowering the aims would move the cut-offs and worsen the holdout numbers)."""
+    from argus_ft.stages.acceptance import recommend_aims
+    base, prod, poc = (load_config(CONFIGS / f"{n}.yaml") for n in ("base", "prod", "prod_poc"))
+    crd = base.acceptance.targets
+    assert base.acceptance.thresholds == "policy" and base.memorisation.max_leak_rate == 0.0
+    assert (crd.recall, crd.precision_at_block, crd.pr_auc, crd.review_per_day) == (0.85, 0.70, 0.80, 12000)
+    assert poc.acceptance.thresholds == "recommended" and poc.memorisation.max_leak_rate == 0.05
+    assert poc.acceptance.targets.pr_auc < crd.pr_auc and poc.acceptance.targets.recall < crd.recall
+    assert recommend_aims(poc.acceptance) == recommend_aims(base.acceptance) == {"recall": 0.85, "precision_at_block": 0.70}
+    for section in ("pilot", "cpt", "sft_scorer", "sft_explainer", "dpo", "distill_scorer", "distill_explainer", "gate"):
+        assert poc.get(section) == prod.get(section), section
+    assert poc.run_name == "argus_prod_poc"
+
+
 def test_report_renders_the_acceptance_section():
     from argus_ft.compare import acceptance_rows
     acc = {"verdict": "NO-GO", "served": "xgboost", "rows": 5000, "fraud": 30, "failing": ["OBJ-03"],
@@ -207,7 +253,12 @@ def test_report_renders_the_acceptance_section():
            "latency": {"scorer": "xgboost", "where": "in-process", "p50_ms": 1.0, "p99_ms": 2.0}}
     text = "\n".join(acceptance_rows({"acceptance": acc}))
     assert "**NO-GO**" in text and "| OBJ-03 | PR-AUC | 0.31 | >= 0.8 | **FAIL** |" in text and "9000" in text
+    assert "policy thresholds REVIEW 0.60 / BLOCK 0.85" in text  # a verdict without `judging` (older runs)
     assert acceptance_rows({}) == []
+    poc = {**acc, "judging": {"thresholds": "recommended", "review_threshold": 0.103173, "block_threshold": 0.414319}}
+    text = "\n".join(acceptance_rows({"acceptance": poc}))
+    assert "**recommended** thresholds REVIEW 0.1032 / BLOCK 0.4143" in text and "README section 23" in text
+    assert "policy thresholds REVIEW 0.60" not in text
 
 
 def test_comparison_shows_every_runs_holdout_verdict(tmp_path):

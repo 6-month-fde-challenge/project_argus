@@ -3,7 +3,7 @@
 # The VM only trains (Plan D): no scoring, no UI, no tokens. `python deploy/hyperstack/hs.py pipeline` runs this for
 # you after creating the VM; by hand:
 #
-#   PROFILE=prod  bash deploy/hyperstack/setup_vm.sh   # prod_a100 (Qwen2.5-7B, Mistral-7B, Qwen2.5-1.5B pilots)
+#   PROFILE=prod  bash deploy/hyperstack/setup_vm.sh   # prod (Qwen2.5-7B, Mistral-7B, Qwen2.5-1.5B pilots)
 #   PROFILE=smoke bash deploy/hyperstack/setup_vm.sh   # the test profile (tiny models)
 #
 #  1. checks: NVIDIA GPU, free disk

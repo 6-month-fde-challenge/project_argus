@@ -29,7 +29,7 @@ IMAGES = ("argus-training", "argus-scoring", "argus-platform", "argus-frontend",
 TEST_IMAGES = {"platform": "argus-platform:check", "stream": "argus-stream:check"}  # removed after --full
 FLOCI_NAME, FLOCI_NETWORK = "argus-test-floci", "argus-test"                      # deploy/local/test_floci.py
 FLOCI_URL = f"http://{FLOCI_NAME}:4566"
-PROFILE_CONFIG = {"prod": "prod_a100", "smoke": "smoke"}                              # as deploy/common.sh
+PROFILE_CONFIG = {"prod": "prod", "smoke": "smoke"}                              # as deploy/common.sh
 PORTS = {"ARGUS_API_PORT": "8090", "ARGUS_MLFLOW_PORT": "5000", "ARGUS_SCORING_PORT": "8080",
          "ARGUS_EXPLAINER_PORT": "8000", "ARGUS_STREAM_PORT": "8003"}
 COLOR = sys.stdout.isatty() and os.name != "nt" or bool(os.environ.get("WT_SESSION"))
@@ -119,7 +119,7 @@ def env_section(rep: Report, env: dict[str, str]) -> None:
         rep.ok("UI / platform / MLflow bound to 127.0.0.1")
     else:
         rep.info(f"ARGUS_BIND={bind}: the UI and platform (no login locally) listen on the network")
-    scfg = env.get("SCORING_CONFIG") or "configs/prod_a100.yaml"
+    scfg = env.get("SCORING_CONFIG") or "configs/prod.yaml"
     if scfg.endswith("smoke.yaml"):
         rep.info(f"serving: {scfg} (the test setup: serves test runs, never production)")
     else:

@@ -1,10 +1,10 @@
 """Run the ARGUS-LM model ladder end to end (the stage order is defined in stages/__init__.py).
 
-  python -m argus_ft.pipeline --config configs/prod_a100.yaml                        # production run (A100)
+  python -m argus_ft.pipeline --config configs/prod.yaml                        # production run (any GPU >= 48 GB)
   python -m argus_ft.pipeline --config configs/smoke.yaml                            # test profile: tiny, every stage
-  python -m argus_ft.pipeline --config configs/prod_a100.yaml --stages quantize,calibrate,acceptance,registry
-  python -m argus_ft.pipeline --config configs/prod_a100.yaml --set dpo.max_pairs=200
-  python -m argus_ft.pipeline --config configs/prod_a100.yaml --resume               # continue a failed run
+  python -m argus_ft.pipeline --config configs/prod.yaml --stages quantize,calibrate,acceptance,registry
+  python -m argus_ft.pipeline --config configs/prod.yaml --set dpo.max_pairs=200
+  python -m argus_ft.pipeline --config configs/prod.yaml --resume               # continue a failed run
 
 Steps: 0) prepare the dataset (argus_sample_data -> data/raw + data/db) -> 1..8) run each stage -> write
 outputs/<run_name>/report.json after every stage, so a partial run still leaves a full record of what finished.
@@ -33,7 +33,7 @@ from pathlib import Path
 import torch
 from transformers import set_seed
 
-from .config import load_config
+from .config import gpu_for_memory, load_config
 from .context import Ctx
 from .events import EventLog
 from .runs import drop_llm_scorer
@@ -44,7 +44,7 @@ from .dataset import fetch_tables, have_dataset, sync
 
 def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="ARGUS-LM training ladder")
-    ap.add_argument("--config", required=True, help="profile YAML, e.g. configs/prod_a100.yaml")
+    ap.add_argument("--config", required=True, help="profile YAML, e.g. configs/prod.yaml")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override, e.g. dpo.max_pairs=200")
     ap.add_argument("--stages", help=f"comma-separated subset of: {','.join(LADDER)}")
     ap.add_argument("--no-sync", action="store_true", help="skip the dataset step (done once anyway)")
@@ -106,11 +106,21 @@ def run_stage(name: str, config: str, overrides: list[str], gpu: int | None = No
 
 
 def effective_overrides(report: dict, new: list[str], resume: bool) -> list[str]:
-    """The overrides a run trains with: on --resume the ones it was started with first, then any new ones."""
+    """The overrides a run trains with: on --resume the ones it was started with first, then any new ones. A recorded
+    `gpu=` is not carried over: the sizes belong to the machine, and a resumed run may be on another GPU."""
     if not resume:
         return list(new)
-    before = [o for o in (report.get("overrides") or []) if isinstance(o, str)]
+    before = [o for o in (report.get("overrides") or []) if isinstance(o, str) and not o.startswith("gpu=")]
     return before + [o for o in new if o not in before]
+
+
+def auto_gpu() -> str:
+    """`gpu: auto` -> the GPU file for device 0's memory (argus_ft.config.gpu_for_memory)."""
+    if not torch.cuda.is_available():
+        raise SystemExit("gpu: auto needs a GPU to size the batches: run on the training machine or --set gpu=<N>gb")
+    name = gpu_for_memory(torch.cuda.get_device_properties(0).total_memory)
+    print(f"gpu: auto -> configs/gpu/{name}.yaml ({torch.cuda.get_device_name(0)})")
+    return name
 
 
 def main(argv=None) -> None:
@@ -122,6 +132,9 @@ def main(argv=None) -> None:
         if not previous.get("stages"):
             raise SystemExit(f"--resume: {report_path} records no finished stage: start the run without --resume")
         args.set = effective_overrides(previous, args.set, True)
+        cfg = load_config(args.config, args.set)
+    if cfg.get("gpu") == "auto":   # the per-device sizes for this machine's GPU (configs/gpu/<N>gb.yaml)
+        args.set = [*args.set, f"gpu={auto_gpu()}"]   # an override: every stage process loads the same sizes
         cfg = load_config(args.config, args.set)
     stages = args.stages.split(",") if args.stages else list(cfg.stages)
     if unknown := set(stages) - set(LADDER):

@@ -28,7 +28,7 @@ def hs(monkeypatch, tmp_path):
     (root / "training" / "outputs").mkdir(parents=True)
     (root / "training" / "configs").mkdir(parents=True)
     (root / "training" / "configs" / "base.yaml").write_text("run_name: argus_base\n")
-    (root / "training" / "configs" / "prod_a100.yaml").write_text("extends: base.yaml\nrun_name: argus_prod_a100\n")
+    (root / "training" / "configs" / "prod.yaml").write_text("extends: base.yaml\nrun_name: argus_prod\n")
     (root / "training" / "configs" / "smoke.yaml").write_text("extends: base.yaml\n")
     monkeypatch.setattr(mod, "ROOT", root)
     monkeypatch.setattr(mod, "current", lambda: {"ip": "203.0.113.7"})
@@ -109,7 +109,7 @@ def test_a_failed_or_corrupt_download_never_touches_the_local_folder(hs, monkeyp
 def test_the_pipeline_refuses_before_creating_a_vm(hs, monkeypatch, capsys):
     created = []
     monkeypatch.setattr(hs, "create", lambda *a, **k: created.append(a))
-    (hs.root / "training" / "outputs" / "argus_prod_a100").mkdir()
+    (hs.root / "training" / "outputs" / "argus_prod").mkdir()
     assert hs.pipeline("prod", []) == 1
     assert "PIPELINE NOT STARTED" in capsys.readouterr().out and created == []
     assert hs.local_run_name("smoke") == "argus_base"                  # followed through extends:

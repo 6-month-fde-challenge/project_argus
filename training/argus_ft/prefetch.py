@@ -1,6 +1,6 @@
 """Download every model a profile will use into the Hugging Face cache before training starts.
 
-    python -m argus_ft.prefetch --config configs/prod_a100.yaml
+    python -m argus_ft.prefetch --config configs/prod.yaml
     docker compose run --rm trainer python -m argus_ft.prefetch --config configs/smoke.yaml
 
 A long GPU run should never stop at stage 2 because a gated model (none in the shipped profiles) needs a licence that the
@@ -41,7 +41,7 @@ def check_access(api: HfApi, name: str, token: str | None) -> str | None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--config", required=True, help="profile YAML, e.g. configs/prod_a100.yaml")
+    ap.add_argument("--config", required=True, help="profile YAML, e.g. configs/prod.yaml")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     ap.add_argument("--check-only", action="store_true", help="only verify access, download nothing")
     args = ap.parse_args()

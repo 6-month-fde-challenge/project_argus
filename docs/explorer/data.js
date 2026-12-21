@@ -1438,7 +1438,7 @@ window.ARGUS_CODEMAP = {
     {
      "label": "hs.py pipeline(): a whole Hyperstack run",
      "path": "deploy/hyperstack/hs.py",
-     "line": 522
+     "line": 569
     },
     {
      "label": "ops.py deploy(): plan + apply",
@@ -1468,39 +1468,39 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "main",
-         "line": 590
+         "line": 638
         },
         {
          "label": "pipeline",
-         "line": 522
+         "line": 569
         },
         {
          "label": "create",
-         "line": 227
+         "line": 259
         },
         {
          "label": "push",
-         "line": 301
+         "line": 334
         },
         {
          "label": "setup",
-         "line": 315
+         "line": 348
         },
         {
          "label": "train",
-         "line": 324
+         "line": 357
         },
         {
          "label": "follow (live log)",
-         "line": 336
+         "line": 369
         },
         {
          "label": "download",
-         "line": 391
+         "line": 438
         },
         {
          "label": "delete",
-         "line": 510
+         "line": 557
         },
         {
          "label": "files pushed",
@@ -1512,11 +1512,11 @@ window.ARGUS_CODEMAP = {
         },
         {
          "label": "resume: push the run",
-         "line": 429
+         "line": 476
         },
         {
          "label": "machine size",
-         "line": 165
+         "line": 171
         }
        ]
       },
@@ -1820,7 +1820,7 @@ window.ARGUS_CODEMAP = {
         },
         {
          "label": "services",
-         "line": 183
+         "line": 184
         }
        ]
       },
@@ -2245,6 +2245,18 @@ window.ARGUS_CODEMAP = {
        "fns": []
       },
       {
+       "path": "deploy/tests/test_hs_flavor_fallback.py",
+       "purpose": "A sold-out GPU falls back to the next machine in stock.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "deploy/tests/test_hs_ssh_timeout.py",
+       "purpose": "A dead SSH connection cannot stall the pipeline.",
+       "glob": false,
+       "fns": []
+      },
+      {
        "path": "deploy/tests/test_hyperstack_api.py",
        "purpose": "The key-pair check, with a fake API transport.",
        "glob": false,
@@ -2310,7 +2322,7 @@ window.ARGUS_CODEMAP = {
     {
      "label": "pipeline.py main(): the runner",
      "path": "training/argus_ft/pipeline.py",
-     "line": 116
+     "line": 126
     },
     {
      "label": "stages/__init__.py: LADDER",
@@ -2362,7 +2374,7 @@ window.ARGUS_CODEMAP = {
         },
         {
          "label": "main",
-         "line": 116
+         "line": 126
         },
         {
          "label": "run_stage (spawn)",
@@ -2370,7 +2382,7 @@ window.ARGUS_CODEMAP = {
         },
         {
          "label": "dataset sync",
-         "line": 154
+         "line": 167
         }
        ]
       },
@@ -2381,7 +2393,7 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "load_config",
-         "line": 58
+         "line": 128
         }
        ]
       },
@@ -2471,7 +2483,7 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "run",
-         "line": 39
+         "line": 54
         }
        ]
       },
@@ -2570,7 +2582,7 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "run",
-         "line": 41
+         "line": 54
         }
        ]
       },
@@ -2592,11 +2604,11 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "run",
-         "line": 245
+         "line": 282
         },
         {
          "label": "verdict",
-         "line": 275
+         "line": 319
         }
        ]
       },
@@ -2824,7 +2836,7 @@ window.ARGUS_CODEMAP = {
     },
     {
      "name": "Profiles",
-     "summary": "Training settings: base ← profile ← --set.",
+     "summary": "Training settings: base ← profile ← gpu/<N>gb (per-device sizes) ← --set.",
      "files": [
       {
        "path": "training/configs/base.yaml",
@@ -2833,13 +2845,31 @@ window.ARGUS_CODEMAP = {
        "fns": [
         {
          "label": "stages",
-         "line": 18
+         "line": 20
         }
        ]
       },
       {
-       "path": "training/configs/prod_a100.yaml",
-       "purpose": "The production run on one A100: batch sizes only.",
+       "path": "training/configs/prod.yaml",
+       "purpose": "The production run on any GPU of 48 GB or more (gpu: auto; sizes from configs/gpu/).",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "training/configs/prod_poc.yaml",
+       "purpose": "Production training judged against the POC pass marks.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "training/configs/gpu/80gb.yaml",
+       "purpose": "Per-device batch sizes for an 80 GB GPU (A100, H100).",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "training/configs/gpu/48gb.yaml",
+       "purpose": "Per-device batch sizes for a 48 GB GPU (L40, L40S).",
        "glob": false,
        "fns": []
       },
@@ -2930,6 +2960,12 @@ window.ARGUS_CODEMAP = {
       {
        "path": "training/tests/test_training_logic.py",
        "purpose": "Metrics, calibration, prompt formats, profiles, acceptance.",
+       "glob": false,
+       "fns": []
+      },
+      {
+       "path": "training/tests/test_gpu_profiles.py",
+       "purpose": "GPU sizes apart from the recipe; pilot rates; memorisation control.",
        "glob": false,
        "fns": []
       }
@@ -3446,7 +3482,7 @@ window.ARGUS_CODEMAP = {
      "title": "Start: refuse if a local run of that name exists",
      "detail": "pipeline() reads the run name from the profile and stops before any VM is created if training/outputs/<run> exists.",
      "path": "deploy/hyperstack/hs.py",
-     "line": 522
+     "line": 569
     },
     {
      "from": "you",
@@ -3454,7 +3490,7 @@ window.ARGUS_CODEMAP = {
      "title": "Create the VM",
      "detail": "Environment, key pair (refuses one holding another key), the VM of the chosen size (--flavor; labelled run, profile, flavor, keep), then SSH opened only from your IP.",
      "path": "deploy/hyperstack/hs.py",
-     "line": 227
+     "line": 259
     },
     {
      "from": "hsapi",
@@ -3478,7 +3514,7 @@ window.ARGUS_CODEMAP = {
      "title": "Resume: push the run",
      "detail": "With --resume, this machine's copy of the failed run goes to the VM (checked against bundle.json); the ladder continues from its first unfinished stage.",
      "path": "deploy/hyperstack/hs.py",
-     "line": 429
+     "line": 476
     },
     {
      "from": "you",
@@ -3510,7 +3546,7 @@ window.ARGUS_CODEMAP = {
      "title": "Live log",
      "detail": "Your laptop tails train.log every 60 s until the finished line, with an hours guard.",
      "path": "deploy/hyperstack/hs.py",
-     "line": 336
+     "line": 369
     },
     {
      "from": "vm",
@@ -3534,7 +3570,7 @@ window.ARGUS_CODEMAP = {
      "title": "Laptop copy",
      "detail": "Streamed to a temporary folder, every file checked against bundle.json, then renamed into place.",
      "path": "deploy/hyperstack/hs.py",
-     "line": 391
+     "line": 438
     },
     {
      "from": "you",
@@ -3542,7 +3578,7 @@ window.ARGUS_CODEMAP = {
      "title": "Delete the VM",
      "detail": "Billing stops. Kept only with --keep-vm, or if the run could be neither uploaded nor downloaded.",
      "path": "deploy/hyperstack/hs.py",
-     "line": 510
+     "line": 557
     },
     {
      "from": "out",
@@ -3550,7 +3586,7 @@ window.ARGUS_CODEMAP = {
      "title": "Hand over later (S4a)",
      "detail": "A run trained before the AWS stack existed: hs.py handover <run> sends the laptop copy with the upload-only key, bundle.json last. The registrar takes it from there; everything after is in the AWS console.",
      "path": "deploy/hyperstack/hs.py",
-     "line": 475
+     "line": 522
     }
    ]
   },
@@ -3591,7 +3627,7 @@ window.ARGUS_CODEMAP = {
      "title": "Read the settings",
      "detail": "base.yaml ← the profile (extends:) ← --set key=value. Removed settings stop the run.",
      "path": "training/argus_ft/config.py",
-     "line": 58
+     "line": 128
     },
     {
      "from": "cli",
@@ -3599,7 +3635,7 @@ window.ARGUS_CODEMAP = {
      "title": "Prepare the dataset",
      "detail": "Checked against the manifest and converted into data/raw and data/db; skipped with --no-sync, except on a fresh machine with no data.",
      "path": "training/argus_ft/pipeline.py",
-     "line": 154
+     "line": 167
     },
     {
      "from": "cli",
@@ -3639,7 +3675,7 @@ window.ARGUS_CODEMAP = {
      "title": "Pilot",
      "detail": "Candidate models × prompt formats; picks the teacher and the format.",
      "path": "training/argus_ft/stages/pilot.py",
-     "line": 39
+     "line": 54
     },
     {
      "from": "stage",
@@ -3671,7 +3707,7 @@ window.ARGUS_CODEMAP = {
      "title": "Acceptance on the holdout",
      "detail": "The served scorer against the CRD targets: GO or NO-GO in acceptance/verdict.json.",
      "path": "training/argus_ft/stages/acceptance.py",
-     "line": 275
+     "line": 319
     },
     {
      "from": "stage",

@@ -11,6 +11,11 @@ Dockerfile      text eol=lf
 .env.example    text eol=lf
 *.ps1           text eol=crlf
 *.md            text eol=lf
+# Terraform templates render the GPU host's boot and refresh scripts: CRLF would break bash on the host
+*.tftpl         text eol=lf
+*.tfvars        text eol=lf
+*.json          text eol=lf
+*.sql           text eol=lf
 # The dataset: stored and checked out byte for byte (checksums in its manifest, identical archives on every OS).
 argus_sample_data/data/** -text
 *.parquet       binary

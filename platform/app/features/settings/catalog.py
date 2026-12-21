@@ -52,16 +52,16 @@ PORT_KEYS = ("ARGUS_UI_PORT", "ARGUS_API_PORT", "ARGUS_MLFLOW_PORT", "ARGUS_SCOR
 SETTINGS: list[Setting] = [
     # ------------------------------------------------------------------ serving
     Setting("SCORING_CONFIG", "Serving", "Serving profile", "serving_config",
-            "The profile whose api: section the Fraud Model API runs with. prod_a100 is production: 250 ms deadline, "
+            "The profile whose api: section the Fraud Model API runs with. prod is production: 250 ms deadline, "
             "and only a candidate run (GO on the holdout) can go live. smoke is the test setup: longer deadlines for "
             "a small GPU and test runs can be served (never behind live traffic: AWS deploys are refused).",
-            default="configs/prod_a100.yaml", restart=("scoring",), approval=True),
+            default="configs/prod.yaml", restart=("scoring",), approval=True),
     Setting("RUN_NAME", "Serving", "Served run", "run",
             "The run the Fraud Model API loads at start-up. Change it with Operations -> Serve a run (or activate a "
-            "run on the Scoring page for an instant switch).", default="argus_prod_a100",
+            "run on the Scoring page for an instant switch).", default="argus_prod",
             locked="set by Serve a run (serve.sh / argus.ps1 serve), which also restarts what is needed"),
     Setting("EXPLAINER_RUN", "Serving", "Explainer run", "run",
-            "The run whose AWQ explainer vLLM serves.", default="argus_prod_a100",
+            "The run whose AWQ explainer vLLM serves.", default="argus_prod",
             locked="set by Serve a run together with the served run"),
     Setting("VLLM_GPU_UTIL", "Serving", "Explainer GPU share", "float",
             "Fraction of GPU memory the vLLM explainer may take (with the vLLM scorer's share below 0.9 in total).",
@@ -131,8 +131,9 @@ SETTINGS: list[Setting] = [
             options=("CANADA-1", "NORWAY-1", "US-1")),
     Setting("HYPERSTACK_FLAVOR", "Hyperstack (training)", "Default machine (flavor)", "flavor",
             "The VM size when a run does not choose one, e.g. n3-A100x1 (1 GPU) or n3-A100x2: with 2+ GPUs the "
-            "ladder trains independent stages at once. Names: Operations -> Hyperstack flavors "
-            "(hs.py list --flavors).", default="n3-A100x1",
+            "ladder trains independent stages at once. Several names in order of preference (n3-A100x1,n3-L40x1): "
+            "the first in stock is used, and training sizes its batches for that GPU. Names: Operations -> "
+            "Hyperstack flavors (hs.py list --flavors).", default="n3-A100x1,n3-H100x1,n3-L40x1",
             note="AWS runs choose from the Terraform variable hyperstack.flavors."),
     Setting("HYPERSTACK_MAX_HOURS", "Hyperstack (training)", "Time limit per run (hours)", "float",
             "hs.py stops waiting and deletes the VM after this long (overrun guard).", default="30", min=1, max=96),
@@ -204,8 +205,8 @@ def validate(s: Setting, value: str, serving_configs: list[str], vm_profiles: li
         if value not in vm_profiles:
             raise BadRequest(f"{s.key}: one of {vm_profiles}")
     elif t == "flavor":
-        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$", value):
-            raise BadRequest(f"{s.key}: a Hyperstack flavor name, e.g. n3-A100x1")
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,62}(,[A-Za-z0-9][A-Za-z0-9._-]{1,62}){0,5}$", value):
+            raise BadRequest(f"{s.key}: a Hyperstack flavor name, e.g. n3-A100x1, or several: n3-A100x1,n3-L40x1")
     elif t == "run":
         if not RUN_RE.match(value):
             raise BadRequest(f"{s.key}: a run name")

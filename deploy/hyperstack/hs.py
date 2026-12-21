@@ -26,7 +26,7 @@ Same as: bash deploy/hyperstack/vm.sh | pipeline.sh | bundle.sh, and the UI's Op
 
 Settings (environment, else .env next to docker-compose.yml):
   HYPERSTACK_API_KEY          required (Hyperstack console -> API keys)
-  HYPERSTACK_REGION           CANADA-1        HYPERSTACK_FLAVOR  n3-A100x1 (A100 80GB; smoke can use a smaller one)
+  HYPERSTACK_REGION           CANADA-1        HYPERSTACK_FLAVOR  n3-A100x1,n3-H100x1,n3-L40x1 (the first in stock)
   HYPERSTACK_IMAGE            Ubuntu Server 22.04 LTS R550 CUDA 12.4 with Docker   (`list --images` shows the choices)
   HYPERSTACK_ENVIRONMENT      argus           HYPERSTACK_KEYPAIR argus-operator
   HYPERSTACK_SSH_KEY          ~/.ssh/id_ed25519 (its .pub is registered as the key pair)
@@ -65,12 +65,19 @@ VM_ENV_KEYS = ("HF_TOKEN", "ARGUS_MODEL_BUCKET", "ARGUS_HANDOVER_KEY_ID", "ARGUS
 # what the VM needs to train: the compose file, the training package, the shared deploy scripts and the dataset
 PUSH = ("docker-compose.yml", "training", "deploy/common.sh", "deploy/hyperstack", "argus_sample_data/data")
 MAX_HOURS = {"prod": 30, "smoke": 3}    # any other profile: 30
-PROFILES = ("prod", "smoke")             # prod = configs/prod_a100.yaml, smoke = the test profile, or any other
-PROFILE_CONFIG = {"prod": "prod_a100", "smoke": "smoke"}   # profile of training/configs (deploy/common.sh)
+PROFILES = ("prod", "smoke")             # prod = configs/prod.yaml, smoke = the test profile, or any other
+PROFILE_CONFIG = {"prod": "prod", "smoke": "smoke"}   # profile of training/configs (deploy/common.sh)
 PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$")
-FLAVOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$")  # e.g. n3-A100x1, n3-A100x2 (hs.py list --flavors)
+FLAVOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,62}(,[A-Za-z0-9][A-Za-z0-9._-]{1,62}){0,5}$")  # n3-A100x1, or a preference list
+# The machine when none is chosen: the first of these in stock (the prod profile sizes its batches for the GPU it gets)
+DEFAULT_FLAVORS = "n3-A100x1,n3-H100x1,n3-L40x1"
 LAPTOP_PREFIX = "argus-laptop"           # VM names: argus-laptop-<run> (AWS retrain VMs are argus-train-<run>)
 DONE = re.compile(r"\[train\.sh\] finished with exit code (\d+)")
+# SSH calls that must not hang the pipeline (a connection that stops answering without closing kept `follow` waiting
+# for hours while the VM billed): a short query gets SSH_QUERY_TIMEOUT_S, the code + dataset upload PUSH_TIMEOUT_S.
+SSH_QUERY_TIMEOUT_S = 120
+PUSH_TIMEOUT_S = 1800
+SSH_TIMED_OUT = 124                      # rsh's return code when the call was stopped at its timeout
 
 
 def log(msg: str) -> None:
@@ -101,11 +108,10 @@ def profile_arg(value: str) -> str:
     """prod, smoke, or the name of another profile in training/configs (the VM gets the same folder; not base)."""
     if value in PROFILES:
         return value
-    if (PROFILE_RE.match(value) and value not in ("base", "prod_a100")
+    if (PROFILE_RE.match(value) and value != "base"
             and (ROOT / "training" / "configs" / f"{value}.yaml").is_file()):
         return value
-    raise argparse.ArgumentTypeError(f"'{value}': prod, smoke or a profile in training/configs (not base; prod_a100 "
-                                     "is prod)")
+    raise argparse.ArgumentTypeError(f"'{value}': prod, smoke or a profile in training/configs (not base)")
 
 
 def set_items(args: list[str]) -> list[str]:
@@ -144,7 +150,7 @@ def override_problem(profile: str, args: list[str]) -> str:
     bad = [i for i in items if "=" not in i or not i.split("=", 1)[0].strip()]
     if bad:
         return f"override {bad[0]!r}: key=value expected"
-    name = "prod_a100" if profile == "prod" else profile
+    name = profile
     try:
         doc = _profile_doc(ROOT / "training" / "configs" / f"{name}.yaml")
     except ImportError:
@@ -164,8 +170,26 @@ def override_problem(profile: str, args: list[str]) -> str:
 
 def flavor_arg(value: str) -> str:
     if not FLAVOR_RE.match(value):
-        raise argparse.ArgumentTypeError(f"'{value}': a Hyperstack flavor name such as n3-A100x1")
+        raise argparse.ArgumentTypeError(f"'{value}': a Hyperstack flavor name such as n3-A100x1, or several in order "
+                                         "of preference: n3-A100x1,n3-L40x1")
     return value
+
+
+def pick_flavor(hs, region: str, wanted: str) -> str:
+    """One flavor name: `wanted` itself, or the first of a comma-separated preference list that the region has in
+    stock (a sold-out A100 then falls back to the next GPU instead of failing; training sizes its batches for the GPU
+    it gets: training/configs/gpu)."""
+    names = [n.strip() for n in wanted.split(",") if n.strip()]
+    if len(names) == 1:
+        return names[0]
+    stock = {f["name"]: f.get("stock_available") for f in hs.flavors(region)}
+    for name in names:
+        if stock.get(name):
+            if name != names[0]:
+                log(f"{', '.join(names[:names.index(name)])} not in stock in {region}: using {name}")
+            return name
+    sys.exit(f"none of {', '.join(names)} is in stock in {region} (hs.py list --flavors): try later, another region "
+             "(HYPERSTACK_REGION) or other flavors")
 
 
 def api() -> Hyperstack:
@@ -204,9 +228,17 @@ def ssh_base(ip: str) -> list[str]:
             f"{setting('HYPERSTACK_SSH_USER', 'ubuntu')}@{ip}"]
 
 
-def rsh(command: str, check: bool = True, capture: bool = False, input_: bytes | None = None) -> subprocess.CompletedProcess:
+def rsh(command: str, check: bool = True, capture: bool = False, input_: bytes | None = None,
+        timeout: float | None = None) -> subprocess.CompletedProcess:
+    """Run a command on the VM. With `timeout` (seconds) the SSH process is stopped when it has not finished by then:
+    the call returns SSH_TIMED_OUT (or, with check, stops the command) instead of waiting forever on a dead link."""
     s = current()
-    r = subprocess.run(ssh_base(s["ip"]) + [command], input=input_, capture_output=capture)
+    try:
+        r = subprocess.run(ssh_base(s["ip"]) + [command], input=input_, capture_output=capture, timeout=timeout)
+    except subprocess.TimeoutExpired:          # subprocess.run has already killed the ssh process
+        if check:
+            sys.exit(f"on the VM, no answer within {timeout:.0f} s: {command[:120]}")
+        return subprocess.CompletedProcess(command, SSH_TIMED_OUT, b"" if capture else None, b"" if capture else None)
     if check and r.returncode != 0:
         sys.exit(f"on the VM, failed ({r.returncode}): {command[:120]}")
     return r
@@ -235,7 +267,7 @@ def create(profile: str = "prod", run: str = "", flavor: str = "", keep: bool = 
         sys.exit(f"{key}.pub not found: ssh-keygen -t ed25519 -f {key}   (or set HYPERSTACK_SSH_KEY)")
     hs = api()
     env, region = setting("HYPERSTACK_ENVIRONMENT", "argus"), setting("HYPERSTACK_REGION", "CANADA-1")
-    flavor = flavor or setting("HYPERSTACK_FLAVOR", "n3-A100x1")
+    wanted = flavor or setting("HYPERSTACK_FLAVOR", DEFAULT_FLAVORS)
     image = setting("HYPERSTACK_IMAGE", "Ubuntu Server 22.04 LTS R550 CUDA 12.4 with Docker")
     keypair = setting("HYPERSTACK_KEYPAIR", "argus-operator")
     log(f"Hyperstack: environment {env} ({region}), key pair {keypair}")
@@ -248,6 +280,7 @@ def create(profile: str = "prod", run: str = "", flavor: str = "", keep: bool = 
     # this machine stopped looking after it: its run reached S3 (or failed) more than a grace period ago, so a laptop
     # that shut down mid-run cannot leave it billing. A run saved nowhere is never deleted (past the time limit the
     # reaper e-mails instead), nor a VM kept with --keep-vm (terraform/modules/functions/src/retrain.py)
+    flavor = pick_flavor(hs, region, wanted)   # last: every other check passed before the stock is asked
     run = run or local_run_name(profile)
     name = vm_name(LAPTOP_PREFIX, run or f"{profile}_{time.strftime('%Y%m%d%H%M')}")
     log(f"Create VM {name}: {flavor}, {image}")
@@ -300,14 +333,14 @@ def list_vms(images: bool = False, flavors: bool = False) -> None:
 
 def push() -> None:
     log("Code, dataset + training settings -> the VM")
-    rsh(f"mkdir -p ~/{REMOTE_DIR} && tar xzf - -C ~/{REMOTE_DIR}", input_=code_tar(ROOT, PUSH))
+    rsh(f"mkdir -p ~/{REMOTE_DIR} && tar xzf - -C ~/{REMOTE_DIR}", input_=code_tar(ROOT, PUSH), timeout=PUSH_TIMEOUT_S)
     lines = [f"{k}={os.environ[k]}" for k in VM_ENV_KEYS if os.environ.get(k)]
     # merged into the VM's .env (its own values, e.g. ARGUS_PROFILE, stay); never printed
     script = ("umask 077; cd ~/{d}; touch .env; f=$(mktemp); cat > \"$f\"; "
               "while IFS= read -r l; do k=${{l%%=*}}; grep -v \"^$k=\" .env > .env.tmp || true; mv .env.tmp .env; "
               "echo \"$l\" >> .env; done < \"$f\"; rm -f \"$f\"; chmod 600 .env").format(d=REMOTE_DIR)
     if lines:  # none at all is fine: the dataset travels with the code, HF_TOKEN is optional
-        rsh(script, input_=("\n".join(lines) + "\n").encode())
+        rsh(script, input_=("\n".join(lines) + "\n").encode(), timeout=SSH_QUERY_TIMEOUT_S)
     print(f"  code, dataset and {len(lines)} training settings copied (the VM never gets the scoring tokens or AWS "
           "credentials)")
 
@@ -338,8 +371,10 @@ def follow(max_hours: float) -> int:
     start, seen = time.time(), 0
     path = f"~/{REMOTE_DIR}/training/outputs/_logs/train.log"
     while True:
-        r = rsh(f"tail -n +{seen + 1} {path} 2>/dev/null", check=False, capture=True)
-        if r.returncode == 0 and r.stdout:
+        r = rsh(f"tail -n +{seen + 1} {path} 2>/dev/null", check=False, capture=True, timeout=SSH_QUERY_TIMEOUT_S)
+        if r.returncode == SSH_TIMED_OUT:
+            print(f"  (SSH did not answer within {SSH_QUERY_TIMEOUT_S} s; the run continues on the VM in tmux - retrying)")
+        elif r.returncode == 0 and r.stdout:
             text = r.stdout.decode(errors="replace")
             sys.stdout.write(text)
             sys.stdout.flush()
@@ -353,6 +388,18 @@ def follow(max_hours: float) -> int:
             print(f"\nOVERRUN: still training after {max_hours} h (HYPERSTACK_MAX_HOURS)")
             return 124
         time.sleep(60)
+
+
+def _run_on_vm(run: str, attempts: int = 3) -> bool:
+    """Does training/outputs/<run>/report.json exist on the VM? Only a clear "no" (test exits 1) is False: a call that
+    times out or drops (SSH 255) is tried again, and if the VM never answers the run is assumed to be there, so the
+    pipeline keeps the VM instead of deleting the only copy of a finished run."""
+    for attempt in range(1, attempts + 1):
+        r = rsh(f"test -f ~/{REMOTE_DIR}/training/outputs/{run}/report.json", check=False, timeout=SSH_QUERY_TIMEOUT_S)
+        if r.returncode in (0, 1):
+            return r.returncode == 0
+        print(f"  (no clear answer from the VM about training/outputs/{run}: attempt {attempt} of {attempts})")
+    return True
 
 
 def upload(run: str) -> None:
@@ -557,8 +604,9 @@ def pipeline(profile: str, args: list[str], run: str = "", keep_vm: bool = False
         code = train(profile, args, run=run, wait=True, resume=resume,
                      max_hours=float(setting("HYPERSTACK_MAX_HOURS") or MAX_HOURS.get(profile, 30)))
         out_run = run or rsh(f"cd ~/{REMOTE_DIR} && bash -c 'source deploy/common.sh >/dev/null; "
-                             f"run_for_profile {shlex.quote(profile)}'", capture=True).stdout.decode().strip()
-        trained = rsh(f"test -f ~/{REMOTE_DIR}/training/outputs/{out_run}/report.json", check=False).returncode == 0
+                             f"run_for_profile {shlex.quote(profile)}'", capture=True,
+                             timeout=SSH_QUERY_TIMEOUT_S).stdout.decode().strip()
+        trained = _run_on_vm(out_run)
         safe = trained and handover_set and code == 0       # train.sh uploaded it (exit code includes the upload)
         if trained and not skip_download:
             stage = "download"
@@ -595,7 +643,7 @@ def main(argv=None) -> None:
     s.add_argument("--profile", required=True, type=profile_arg, help="prod, smoke or another profile")
     s.add_argument("--run-name", default="")
     s.add_argument("--flavor", default="", type=lambda v: flavor_arg(v) if v else "",
-                   help="Hyperstack flavor (default HYPERSTACK_FLAVOR, else n3-A100x1), e.g. n3-A100x2")
+                   help="Hyperstack flavor, or several in order of preference (the first in stock is used); default HYPERSTACK_FLAVOR, else " + DEFAULT_FLAVORS)
     s.add_argument("--resume", action="store_true",
                    help="continue training/outputs/<run> of this machine from its first unfinished stage")
     s.add_argument("--keep-vm", action="store_true")

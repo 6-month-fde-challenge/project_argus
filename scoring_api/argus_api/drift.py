@@ -7,7 +7,7 @@ run, and computes the Population Stability Index per feature and on the score. P
 (the CloudWatch alarm threshold on AWS). Results: outputs/_scoring/drift/<UTC date>.json (the latest is shown by
 GET /admin/v1/drift, the platform's Stream page). `--publish` also puts the values to CloudWatch.
 
-  python -m argus_api.drift [--config configs/prod_a100.yaml] [--hours 24] [--publish]
+  python -m argus_api.drift [--config configs/prod.yaml] [--hours 24] [--publish]
 
 On the AWS GPU host a systemd timer runs it daily inside the scoring container (deploy/terraform).
 """
@@ -139,7 +139,7 @@ def publish(result: dict) -> None:
 def main() -> None:
     from argus_ft.config import load_config
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--config", default=os.environ.get("ARGUS_CONFIG", "configs/prod_a100.yaml"))
+    ap.add_argument("--config", default=os.environ.get("ARGUS_CONFIG", "configs/prod.yaml"))
     ap.add_argument("--run", default=None, help="default: the API's active run (from /v1/health), else RUN_NAME")
     ap.add_argument("--url", default="http://localhost:8080")
     ap.add_argument("--hours", type=float, default=24.0)

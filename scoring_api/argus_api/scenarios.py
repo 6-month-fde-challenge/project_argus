@@ -214,7 +214,7 @@ def run(api: Client, cfg) -> Checks:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="ARGUS scoring API scenario check (non-zero exit on any mismatch)")
-    ap.add_argument("--config", default="configs/prod_a100.yaml", help="profile: data folder and timeouts")
+    ap.add_argument("--config", default="configs/prod.yaml", help="profile: data folder and timeouts")
     ap.add_argument("--url", default="http://scoring:8080")
     args = ap.parse_args()
     cfg = load_config(args.config)

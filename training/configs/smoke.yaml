@@ -27,13 +27,14 @@ pilot:
   neg_per_pos: 4
   max_steps: 3
   val_rows: 500
+  effective_batch: 8
 
-cpt: {max_docs: 30, block_size: 384, epochs: 1, batch_size: 4, grad_accum: 2, lr: 2.0e-4, max_steps: 5}
-sft_scorer: {method: qlora, neg_per_pos: 1, epochs: 1, max_steps: 5}
-sft_explainer: {max_rows: 40, eval_rows: 8, max_steps: 5}
-dpo: {max_pairs: 16, eval_pairs: 8, grad_accum: 4}
-distill_scorer: {neg_per_pos: 1, epochs: 1, max_steps: 5, lora: {r: 32, alpha: 64}}
-distill_explainer: {max_rows: 16, grad_accum: 2, max_steps: 5, lora: {r: 32, alpha: 64}}
+cpt: {max_docs: 30, block_size: 384, epochs: 1, batch_size: 4, effective_batch: 8, lr: 2.0e-4, max_steps: 5}
+sft_scorer: {method: qlora, neg_per_pos: 1, epochs: 1, max_steps: 5, effective_batch: 16}
+sft_explainer: {max_rows: 40, eval_rows: 8, max_steps: 5, effective_batch: 16}
+dpo: {max_pairs: 16, eval_pairs: 8, effective_batch: 8}
+distill_scorer: {neg_per_pos: 1, epochs: 1, max_steps: 5, effective_batch: 16, lora: {r: 32, alpha: 64}}
+distill_explainer: {max_rows: 16, effective_batch: 16, max_steps: 5, lora: {r: 32, alpha: 64}}
 quantize: {calibration_samples: 8, awq_group_size: 64}   # SmolLM2-135M hidden 576 = 9 x 64
 memorisation: {samples: 8, prefix_tokens: 16, continuation_tokens: 16, batch_size: 8}
 acceptance: {latency_samples: 10}
