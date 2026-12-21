@@ -191,7 +191,9 @@ calibrate: {}               # temperature / Platt vs isotonic, lower ECE wins; c
 
 # 9 ------------------------------------------------------------- acceptance on the holdout (GO / NO-GO)
 acceptance:
-  targets:                  # CRD 4 success criteria, checked on the holdout at the policy thresholds
+  thresholds: policy        # judged at: policy (rules-engine REVIEW 0.60 / BLOCK 0.85, CRD 4 as written) or
+                            #   recommended (chosen on the later half of validation; the POC profile prod_poc.yaml)
+  targets:                  # CRD 4 success criteria, checked on the holdout at the judged thresholds
     recall: 0.85            # OBJ-01 fraud recall at REVIEW (also the target the recommended REVIEW cut-off aims at)
     precision_at_block: 0.70  # OBJ-02 (also the target the recommended BLOCK cut-off aims at)
     pr_auc: 0.80            # OBJ-03

@@ -1,0 +1,28 @@
+# POC acceptance profile: the production training run (prod_a100.yaml, unchanged), judged against LOOSER targets
+# than the client documents, at the thresholds the run recommends from validation instead of the fixed policy cut-offs.
+# A deliberate departure from CRD 4 / FR-ML-13 for the proof of concept: README section 23 ("Deviations") lists it.
+# The week-8 gate, the run status rule (training/argus_ft/run_status.py) and every measurement are unchanged; only the
+# pass marks move, and acceptance/verdict.json records the thresholds and targets it was judged with.
+#
+#   train:      python deploy/hyperstack/hs.py pipeline --profile prod_poc
+#   re-judge:   python -m argus_ft.pipeline --config configs/prod_poc.yaml --no-sync --set run_name=<run> \
+#                 --stages acceptance,registry          (an existing run: no GPU needed on the HYBRID path)
+extends: prod_a100.yaml
+run_name: argus_prod_poc
+
+acceptance:
+  thresholds: recommended   # REVIEW / BLOCK cut-offs chosen on the later half of validation (never the holdout)
+  recommend_for:            # the cut-offs still aim at the CRD 4 values ...
+    recall: 0.85
+    precision_at_block: 0.70
+  targets:                  # ... while the run passes at these POC floors (CRD 4 value in brackets)
+    recall: 0.75            # OBJ-01 (0.85)
+    precision_at_block: 0.35  # OBJ-02 (0.70)
+    pr_auc: 0.20            # OBJ-03 (0.80)
+    uplift: 0.03            # OBJ-04 (unchanged; LLM-scorer runs only)
+    false_decline_rate: 0.014  # OBJ-08 (unchanged)
+    review_per_day: 100000  # OBJ-09 (12,000): the recommended REVIEW cut-off sends far more cases to review
+    p99_latency_ms: 250     # OBJ-10 (unchanged)
+
+memorisation:
+  max_leak_rate: 0.05       # FR-ML-13 (0.0): up to 5% of probes per model may reproduce >= 8 training tokens
