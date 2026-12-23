@@ -11,8 +11,9 @@ variable "enabled" {
   type        = bool
 }
 
-variable "instance_type" {
-  type = string
+variable "instance_types" {
+  description = "The GPU instance types in order of preference: the host is the first AWS has in stock"
+  type        = list(string)
 }
 
 variable "serving" {
@@ -51,8 +52,9 @@ variable "drift_time" {
   type = string
 }
 
-variable "subnet_id" {
-  type = string
+variable "subnet_ids" {
+  description = "The subnets (one per availability zone) the host may be placed in, in order of preference"
+  type        = list(string)
 }
 
 variable "assign_public_ip" {

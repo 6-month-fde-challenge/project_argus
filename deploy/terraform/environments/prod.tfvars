@@ -16,10 +16,11 @@ audit_retention_days = 1827         # NFR-11: decisions kept 5 years
 db_multi_az          = false        # true in the bank's production: a standby database in the second AZ
 
 # ---------------------------------------------------------------- serving
-gpu_host_enabled  = true
-gpu_instance_type = "g6.xlarge" # 1x NVIDIA L4 24 GB: the Capacity Plan's serving GPU (any Ampere+ family: variables.tf)
-gpu_spot          = false       # on-demand: payments never fall back to fail-open because AWS took the host back
-serving_config    = "configs/prod.yaml"
+gpu_host_enabled = true
+# the first in stock, in either zone (an instant EC2 Fleet): the L4 of the Capacity Plan, then A10G, then L40S (dearer)
+gpu_instance_types = ["g6.xlarge", "g5.xlarge", "g6e.xlarge"]
+gpu_spot           = false # on-demand: payments never fall back to fail-open because AWS took the host back
+serving_config     = "configs/prod.yaml"
 
 # ---------------------------------------------------------------- network and access
 nat_mode     = "none" # cheapest; "instance" (~USD 3/month) or "gateway" moves the tasks and the GPU host to private subnets

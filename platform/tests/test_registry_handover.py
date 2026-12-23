@@ -25,7 +25,8 @@ def bucket(floci):
     s3.create_bucket(Bucket=name, CreateBucketConfiguration={"LocationConstraint": "ap-south-1"})
     put = lambda key: s3.put_object(Bucket=name, Key=key, Body=b"{}")  # noqa: E731
     for key in ("handover/rejected_run/bundle.json", "handover/rejected_run/xgboost/model.json",   # rejected: waiting
-                "handover/done_run/bundle.json", "models/done_run/bundle.json",                    # registered already
+                "models/done_run/bundle.json",                                    # registered (hand-over deleted)
+                "handover/nomlflow_run/bundle.json", "models/nomlflow_run/bundle.json",  # copied, MLflow failed
                 "handover/training_run/live/report.json"):                                         # still training
         put(key)
     yield name
@@ -61,8 +62,11 @@ def console(client, container, bucket, registrar):
 def test_only_a_handover_the_registrar_has_not_registered_is_listed(console):
     client, _ = console
     body = client.get("/api/v1/registry/handovers").json()
-    assert body["mode"] == "aws" and [h["run"] for h in body["handovers"]] == ["rejected_run"]
-    assert body["handovers"][0]["files"] == 2
+    assert body["mode"] == "aws" and [h["run"] for h in body["handovers"]] == ["nomlflow_run", "rejected_run"]
+    nomlflow, rejected = body["handovers"]
+    assert rejected["files"] == 2 and not rejected["copied"]
+    # Bug: copied to models/ while MLflow was down, the run was hidden here and could never get its MLflow entry
+    assert nomlflow["copied"]
 
 
 def test_register_again_starts_the_registrar_and_is_logged(console):

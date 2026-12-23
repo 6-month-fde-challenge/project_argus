@@ -4,9 +4,11 @@ import { History, ListX, Plus, Scale, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { api, showError } from "@/shared/api/client";
-import { keys } from "@/shared/api/queries";
+import { keys, useMe } from "@/shared/api/queries";
+import type { Approval } from "@/shared/api/types";
 import { fmt } from "@/shared/lib/utils";
 import { Badge, Button, Card, CardBody, CardHeader, EmptyState, ErrorState, Input, Label, NativeSelect, PageHeader } from "@/shared/ui/core";
+import { ApprovalFields, approvalReady, emptyApproval } from "@/shared/ui/governance";
 
 interface Thresholds { medium: number; review: number; block: number }
 interface ThresholdState { thresholds: Thresholds; mcc_thresholds: Record<string, Thresholds>; rules_version: number; threshold_version: number }
@@ -24,20 +26,18 @@ function ThresholdBar({ t }: { t: Thresholds }) {
   );
 }
 
-function ThresholdEditor({ state }: { state: ThresholdState }) {
+export function ThresholdEditor({ state }: { state: ThresholdState }) {
   const qc = useQueryClient();
   const [mcc, setMcc] = useState("");
   const base = mcc ? state.mcc_thresholds[mcc] ?? state.thresholds : state.thresholds;
   const [t, setT] = useState<Thresholds>(base);
-  const [who, setWho] = useState({ requested_by: "karthik", approved_by: "", reason: "" });
+  // the shared two-person form: signed in (AWS) the names are the sign-ins and only a reason is asked for; the change
+  // is parked for a different approver (428 APPROVAL_PENDING, shown as "Sent for approval", not as a failure)
+  const [approval, setApproval] = useState<Approval>(emptyApproval);
   useEffect(() => setT(base), [mcc, state]); // eslint-disable-line react-hooks/exhaustive-deps
   const save = useMutation({
-    mutationFn: async () => {
-      const r = await api.raw("POST", "/scoring/admin/thresholds", { ...t, mcc: mcc || null, ...who });
-      if (r.status !== 200) throw new Error((r.body as any)?.message ?? `HTTP ${r.status}`);
-      return r.body;
-    },
-    onSuccess: () => { toast.success(`Thresholds ${mcc ? `for ${mcc} ` : ""}approved`); qc.invalidateQueries({ queryKey: keys.thresholds }); qc.invalidateQueries({ queryKey: keys.changelog }); },
+    mutationFn: () => api.post("/scoring/admin/thresholds", { ...t, mcc: mcc || null, ...approval }),
+    onSuccess: () => { toast.success(`Thresholds ${mcc ? `for ${mcc} ` : ""}approved`); setApproval(emptyApproval); qc.invalidateQueries({ queryKey: keys.thresholds }); qc.invalidateQueries({ queryKey: keys.changelog }); },
     onError: (e) => showError(e),
   });
   return (
@@ -52,23 +52,25 @@ function ThresholdEditor({ state }: { state: ThresholdState }) {
               <input type="range" min={0.01} max={0.99} step={0.01} value={t[k]} onChange={(e) => setT({ ...t, [k]: +e.target.value })} className="w-full accent-cyan-400" /></div>
           ))}
         </div>
-        <div className="grid gap-3 sm:grid-cols-3">
-          <div><Label>requested by</Label><Input value={who.requested_by} onChange={(e) => setWho({ ...who, requested_by: e.target.value })} /></div>
-          <div><Label>approved by (different person)</Label><Input value={who.approved_by} onChange={(e) => setWho({ ...who, approved_by: e.target.value })} placeholder="ananya" /></div>
-          <div><Label>reason</Label><Input value={who.reason} onChange={(e) => setWho({ ...who, reason: e.target.value })} placeholder="why this change" /></div>
-        </div>
-        <Button variant="primary" onClick={() => save.mutate()} loading={save.isPending} disabled={!who.approved_by || !who.reason}>Approve and apply</Button>
+        <ApprovalFields value={approval} onChange={setApproval} why="the thresholds decide live payments" />
+        <Button variant="primary" onClick={() => save.mutate()} loading={save.isPending} disabled={!approvalReady(approval)}>Approve and apply</Button>
       </CardBody></Card>
   );
 }
 
-function ListCard({ name, title, hint }: { name: string; title: string; hint: string }) {
+export function ListCard({ name, title, hint }: { name: string; title: string; hint: string }) {
   const qc = useQueryClient();
   const { data } = useQuery({ queryKey: keys.list(name), queryFn: () => api.get<Record<string, string[]>>(`/scoring/admin/lists/${name}`), retry: false });
+  const { data: me } = useMe();
+  const signedIn = me?.auth === "alb-cognito";
   const [item, setItem] = useState("");
+  const [by, setBy] = useState("");          // without a login: who makes the change (the change log names them)
+  const [reason, setReason] = useState("");
+  const ready = !!reason.trim() && (signedIn || !!by.trim());
   const change = useMutation({
+    // signed in, the platform names the two signed-in people and parks the change for an approver
     mutationFn: ({ value, add }: { value: string; add: boolean }) =>
-      (add ? api.post : api.del)(`/scoring/admin/lists/${name}`, { item: value, by: "karthik", reason: add ? "added from the ARGUS console" : "removed from the ARGUS console" }),
+      (add ? api.post : api.del)(`/scoring/admin/lists/${name}`, { item: value, by: signedIn ? me?.user : by.trim(), reason: reason.trim() }),
     onSuccess: () => { qc.invalidateQueries({ queryKey: keys.list(name) }); qc.invalidateQueries({ queryKey: keys.changelog }); setItem(""); },
     onError: (e) => showError(e),
   });
@@ -76,11 +78,16 @@ function ListCard({ name, title, hint }: { name: string; title: string; hint: st
   return (
     <Card><CardHeader title={title} subtitle={hint} icon={<ListX className="h-4 w-4" />} actions={<Badge>{items.length}</Badge>} />
       <CardBody className="space-y-3">
+        <div className={signedIn ? "" : "grid gap-2 sm:grid-cols-2"}>
+          {!signedIn && <div><Label>your name</Label><Input value={by} onChange={(e) => setBy(e.target.value)} placeholder="your name" /></div>}
+          <div><Label>reason</Label><Input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="why this change" /></div>
+        </div>
         <div className="flex gap-2"><Input value={item} onChange={(e) => setItem(e.target.value)} placeholder={name === "blocked_devices" ? "D_…" : "C_…"} />
-          <Button onClick={() => change.mutate({ value: item, add: true })} disabled={!item}><Plus className="h-4 w-4" /></Button></div>
+          <Button onClick={() => change.mutate({ value: item, add: true })} disabled={!item || !ready} aria-label={`add to ${name}`}><Plus className="h-4 w-4" /></Button></div>
+        {signedIn && <div className="text-[11px] text-muted">Requested by you ({me?.user}); a different signed-in approver accepts it on the Approvals page.</div>}
         <div className="max-h-56 space-y-1 overflow-auto">{items.map((x) => (
           <div key={x} className="flex items-center justify-between rounded-lg bg-white/[0.02] px-3 py-1.5 font-mono text-xs">{x}
-            <button className="text-muted hover:text-bad" aria-label={`remove ${x}`} onClick={() => change.mutate({ value: x, add: false })}><Trash2 className="h-3.5 w-3.5" /></button></div>))}</div>
+            <button className="text-muted hover:text-bad disabled:opacity-40" aria-label={`remove ${x}`} disabled={!ready} onClick={() => change.mutate({ value: x, add: false })}><Trash2 className="h-3.5 w-3.5" /></button></div>))}</div>
       </CardBody></Card>
   );
 }

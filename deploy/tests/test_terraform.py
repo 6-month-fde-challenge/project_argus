@@ -51,6 +51,63 @@ def test_every_variable_a_module_is_given_is_declared_by_it():
         assert not missing, f"module.{name} is given undeclared {sorted(missing)}"
 
 
+def block_of(text: str, header: str) -> str:
+    """The body of the first `<header> {` block (to its closing brace at the same indentation)."""
+    m = re.search(rf"^(\s*){re.escape(header)} \{{(.*?)\n\1\}}", text, re.S | re.M)
+    assert m, header
+    return m.group(2)
+
+
+def test_the_gpu_hosts_zone_is_a_setting_not_the_first_subnet():
+    """A first apply in ap-south-1 waited 10 minutes on the GPU host and failed: g6.xlarge had no capacity in the
+    first zone (InsufficientInstanceCapacity) while the second had some, and the host was pinned to subnet [0].
+    Now both zones by default; gpu_zone_index still pins one."""
+    gpu = block_of(read(TF / "main.tf"), 'module "gpu_host"')
+    assert re.search(r"subnet_ids\s+= var\.gpu_zone_index == null \? module\.network\.app_subnet_ids : "
+                     r"\[module\.network\.app_subnet_ids\[var\.gpu_zone_index\]\]", gpu), gpu
+    block = block_of(read(TF / "variables.tf"), 'variable "gpu_zone_index"')
+    assert "default     = null" in block and "contains([0, 1], var.gpu_zone_index)" in block
+    network = read(TF / "modules" / "network" / "main.tf")
+    assert "slice(data.aws_availability_zones.available.names, 0, 2)" in network, "two zones: index 0 or 1"
+    assert "gpu_zone_index" not in ops.SECRET_TF_VARS | ops.STACK_TF_VARS, "TF_VAR_gpu_zone_index reaches the apply"
+
+
+def test_the_gpu_host_is_the_first_listed_type_in_stock_in_any_zone():
+    """The same morning g6.xlarge, then g5.xlarge and g6e.xlarge sold out in turn in ap-south-1a and 1b while a single
+    aws_instance retried one type in one zone for an hour. The host is now an instant EC2 Fleet over every (type,
+    subnet) pair in order of preference: AWS launches the first it has, in one call."""
+    gpu = read(TF / "modules" / "gpu_host" / "main.tf")
+    assert 'resource "aws_instance"' not in gpu, "one fixed type in one fixed subnet"
+    fleet = block_of(gpu, 'resource "aws_ec2_fleet" "gpu"')
+    assert 'type                = "instant"' in fleet and "terminate_instances = true" in fleet
+    assert 'allocation_strategy = "prioritized"' in fleet
+    # AWS refuses the provider's minimum target capacity unless the fleet is single-type (one host is one type)
+    assert "single_instance_type = true" in fleet and "min_target_capacity  = 1" in fleet
+    assert "for_each = local.placements" in fleet and "priority      = override.value.priority" in fleet
+    # types first, then subnets; priorities start at 1 (the provider drops a priority of 0)
+    assert "setproduct(var.instance_types, var.subnet_ids)" in gpu and "priority = i + 1" in gpu
+    # no instance = a clear failure (the provider itself would store an empty fleet), which ops.py up retries
+    assert "postcondition" in fleet and "NO_GPU_CAPACITY" in fleet
+    assert "replace_triggered_by = [terraform_data.gpu_spec[0]]" in fleet
+    spec = block_of(gpu, 'resource "terraform_data" "gpu_spec"')
+    assert "aws_launch_template.gpu[0].latest_version" in spec and "local.placements" in spec
+    template = block_of(gpu, 'resource "aws_launch_template" "gpu"')
+    for kept in ('http_tokens                 = "required"', "http_put_response_hop_limit = 2", "encrypted             = true",
+                 "iam_instance_profile { name = aws_iam_instance_profile.gpu.name }", "gpu_user_data.sh.tftpl",
+                 "lifecycle { ignore_changes = [image_id] }", "monitoring { enabled = true }"):
+        assert kept in template, kept
+    outputs = read(TF / "modules" / "gpu_host" / "outputs.tf")
+    for name in ("instance_id", "instance_arn", "private_ip"):    # what services, monitoring and ops.py read
+        assert re.search(rf'output "{name}" {{ value = var.enabled \? data\.aws_instance\.gpu\[0\]\.', outputs), name
+    variables = read(TF / "variables.tf")
+    default = block_of(variables, 'variable "gpu_instance_types"')
+    assert 'default     = ["g6.xlarge", "g5.xlarge", "g6e.xlarge"]' in default
+    assert 'gpu_instance_types = ["g6.xlarge", "g5.xlarge", "g6e.xlarge"]' in read(TF / "environments" / "prod.tfvars")
+    root = block_of(read(TF / "main.tf"), 'module "gpu_host"')
+    assert 'instance_types     = var.gpu_instance_type != "" ? [var.gpu_instance_type] : var.gpu_instance_types' in root
+    assert 'default     = ""' in block_of(variables, 'variable "gpu_instance_type"'), "a pin, off by default"
+
+
 @pytest.mark.parametrize("env", ["prod", "local"])
 def test_an_environment_file_sets_only_declared_variables_and_names_its_environment(env):
     values = assigned(TF / "environments" / f"{env}.tfvars")
@@ -78,7 +135,8 @@ def test_the_deploy_role_is_scoped_and_trusts_only_the_two_ci_environments():
     assert "PowerUserAccess" not in boot and "AdministratorAccess" not in boot
     assert '"aws:RequestedRegion" = var.region' in boot
     assert '[for e in ["production-plan", "production"]' in boot
-    assert set(ops.CI_ENVIRONMENTS) == {"production-plan", "production"} and ops.CI_ENVIRONMENTS["production"]
+    assert ops.CI_ENVIRONMENTS == ("production-plan", "production")
+    assert '{ "production-plan" = false, "production" = var.require_review }' in boot   # only `production` reviewed
 
 
 def test_ci_applies_only_the_plan_a_reviewer_approved():
@@ -99,6 +157,17 @@ def test_every_checkov_exception_gives_its_reason():
         for line in read(p).splitlines():
             if "checkov:skip=" in line:
                 assert re.search(r"checkov:skip=CKV2?_AWS_\d+:\S.{10,}", line), f"{p.relative_to(ROOT)}: {line.strip()}"
+
+
+def test_a_launch_template_with_metadata_hop_limit_2_carries_its_checkov_exception():
+    """Bug: Checkov checks the hop limit (CKV_AWS_341) on launch templates only, so moving the GPU host from an
+    instance to a launch template + fleet failed CI's '0 failed checks' with no change to the setting itself."""
+    for p in TF.rglob("*.tf"):
+        if ".terraform" in p.parts:
+            continue
+        for block in re.split(r'\n(?=resource ")', read(p)):
+            if block.startswith('resource "aws_launch_template"') and re.search(r"http_put_response_hop_limit\s*=\s*[2-9]", block):
+                assert "checkov:skip=CKV_AWS_341:" in block, f"{p.relative_to(ROOT)}: hop limit > 1 without its reason"
 
 
 def test_production_data_can_be_protected_and_down_respects_it():
@@ -189,7 +258,10 @@ def test_apply_refuses_without_a_saved_plan_before_touching_anything(prod, monke
 
 def test_deploy_is_plan_then_apply_of_that_plan(prod, monkeypatch):
     order = []
-    monkeypatch.setattr(ops, "plan", lambda c, tag, *a: order.append(("plan", tag)))
+    # Bug: deploy() first asks `terraform state show` whether an earlier run left the GPU fleet empty: unstubbed, this
+    # unit test died without terraform (the test image) or read the real S3 state on an initialised machine
+    monkeypatch.setattr(ops, "gpu_fleet_empty", lambda: False)
+    monkeypatch.setattr(ops, "plan", lambda c, tag, *a, **k: order.append(("plan", tag)))
     monkeypatch.setattr(ops, "apply", lambda c, *a, wait=True: order.append(("apply", wait)) or {})
     ops.deploy(prod, "t1", wait=False)
     assert order == [("plan", "t1"), ("apply", False)]
@@ -304,3 +376,109 @@ def test_images_build_without_buildkit_only_syntax(image):
     """The GPU host builds the training and scoring images with plain `docker build`, which may be the classic builder:
     no RUN --mount (BuildKit only; the scoring image had a pip cache mount that would fail the build there)."""
     assert "--mount=" not in (ROOT / image / "Dockerfile").read_text(encoding="utf-8")
+
+
+# ------------------------------------------------------------------ the GitHub side of CI/CD, owned by the bootstrap
+def test_the_bootstrap_owns_every_repository_variable_and_environment_ci_uses():
+    """Bug: ops.py set the CI variables with `gh` outside Terraform and `down --all` never removed them: after a full
+    teardown AWS_ROLE_ARN still named the deleted role. The bootstrap stack now owns them (integrations/github)."""
+    boot = read(TF / "bootstrap" / "main.tf")
+    assert re.search(r'github = \{ source = "integrations/github", version = "~> \d+\.\d+" \}', boot)   # pinned
+    used = set()
+    for wf in ("deploy.yml", "destroy.yml"):
+        used |= set(re.findall(r"vars\.([A-Z_]+)", read(ROOT / ".github" / "workflows" / wf)))
+    used -= {"ALERT_EMAIL"}                       # optional, set by hand in GitHub (SETUP.md); empty means none
+    assert used <= set(ops.GITHUB_VARIABLES), used - set(ops.GITHUB_VARIABLES)
+    for name in ops.GITHUB_VARIABLES:
+        assert re.search(rf"\b{name}\s+=", boot), f"the bootstrap does not create {name}"
+    for env in ops.CI_ENVIRONMENTS:
+        assert f'"{env}"' in boot
+    assert 'branch_pattern = "main"' in boot
+    # every GitHub object exists only with manage_github (so no call to GitHub without the operator's login)
+    for kind, name in re.findall(r'^(?:resource|data) "(github_\w+)" "(\w+)" \{', boot, re.M):
+        body = boot[boot.index(f'"{kind}" "{name}"'):].split("\n}\n", 1)[0]
+        assert re.search(r"count\s+= local\.gh|for_each\s+= (local\.ci_\w+|github_repository_environment\.ci)", body), \
+            f"{kind}.{name} is not gated on local.gh"
+    assert "local.gh ? {" in boot and "local.gh ? merge(" in boot
+    src = read(DEPLOY / "ops.py")
+    assert '"variable", "set"' not in src and "deployment-branch-policies\", \"-f\"" not in src  # no more `gh` writes
+
+
+@pytest.fixture
+def boot_calls(prod, monkeypatch, tmp_path):
+    """The bootstrap's commands on this machine: Terraform and the AWS CLI recorded, with GITHUB_TOKEN as each saw it."""
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(ops, "BOOT", tmp_path)
+    monkeypatch.setattr(ops, "BOOT_LOCAL", tmp_path / "backend_override.tf")
+    monkeypatch.setattr(ops, "boot_backend", lambda c, remote: None)
+    monkeypatch.setattr(ops, "allowed_cidrs", lambda: ["203.0.113.7/32"])
+    calls = []
+
+    def run(cmd, capture=False, **k):
+        cmd = [str(c) for c in cmd]
+        calls.append((cmd, __import__("os").environ.get("GITHUB_TOKEN")))
+        if "output" in cmd:
+            return '{"github_variables": {"value": ["AWS_ROLE_ARN", "PROJECT"]}}'
+        return "[]" if capture else ""
+    monkeypatch.setattr(ops, "run", run)
+    return calls
+
+
+def test_the_bootstrap_hands_the_gh_login_to_terraform_for_its_run_only(prod, boot_calls, monkeypatch):
+    monkeypatch.setattr(ops, "bucket_exists", lambda name: True)
+    monkeypatch.setattr(ops, "boot_state", lambda: "aws_s3_bucket.state")
+    monkeypatch.setattr(ops, "github_token", lambda c: "gho_test_token")
+    monkeypatch.setattr(ops, "adopt_github", lambda c, args: None)
+    ops.bootstrap(prod)
+    apply, token = next((c, t) for c, t in boot_calls if "apply" in c)
+    assert token == "gho_test_token"                                       # the provider reads GITHUB_TOKEN
+    assert "-var=manage_github=true" in apply and '-var=allowed_cidrs=["203.0.113.7/32"]' in apply
+    assert not any("gho_test_token" in " ".join(c) for c, _ in boot_calls)   # never on a command line (printed)
+    assert "GITHUB_TOKEN" not in __import__("os").environ                    # removed after the run
+    assert prod.github_synced
+
+
+def test_without_the_gh_login_a_bootstrap_that_owns_github_settings_stops_before_terraform(prod, boot_calls,
+                                                                                          monkeypatch):
+    monkeypatch.setattr(ops, "bucket_exists", lambda name: True)
+    monkeypatch.setattr(ops, "boot_state", lambda: 'github_actions_variable.ci["PROJECT"]')
+    monkeypatch.setattr(ops, "github_token", lambda c: "")
+    with pytest.raises(SystemExit, match="gh auth login"):
+        ops.bootstrap(prod)                                    # it would otherwise plan to delete them
+    assert not any("apply" in c for c, _ in boot_calls)
+
+
+def test_down_all_removes_the_github_settings_with_the_bootstrap(prod, boot_calls, monkeypatch, tmp_path):
+    """Bug: `down --all` left AWS_ROLE_ARN (and the other CI variables) in the repository."""
+    monkeypatch.setattr(ops, "preflight", lambda **k: None)
+    monkeypatch.setattr(ops, "bucket_exists", lambda name: False)            # the main stack is gone already
+    monkeypatch.setattr(ops, "audit", lambda c: None)
+    monkeypatch.setattr(ops, "boot_state", lambda: 'aws_iam_role.github[0]\ngithub_actions_variable.ci["AWS_ROLE_ARN"]')
+    (tmp_path / "terraform.tfstate").write_text("{}")
+    monkeypatch.setattr(ops, "github_token", lambda c: "")
+    with pytest.raises(SystemExit, match="gh auth login"):
+        ops.down(prod, all_=True, yes=True)                  # refused: Terraform could not delete them
+    assert not any("destroy" in c for c, _ in boot_calls)
+    monkeypatch.setattr(ops, "github_token", lambda c: "gho_test_token")
+    ops.down(prod, all_=True, yes=True)
+    destroy, token = next((c, t) for c, t in boot_calls if "destroy" in c)
+    assert token == "gho_test_token" and "-var=manage_github=true" in destroy
+
+
+def test_settings_an_older_ops_py_created_with_gh_are_imported_once(prod, monkeypatch):
+    calls = []
+    monkeypatch.setattr(ops, "boot_state", lambda: 'github_actions_variable.ci["AWS_REGION"]')
+
+    def sub_run(cmd, **k):                               # `gh`: PROJECT and AWS_REGION exist, only `production` does
+        ok = cmd[:3] == ["gh", "variable", "get"] and cmd[3] in ("PROJECT", "AWS_REGION") or \
+            cmd[:2] == ["gh", "api"] and cmd[2].endswith("/environments/production")
+        return __import__("subprocess").CompletedProcess(cmd, 0 if ok else 1, "", "")
+    monkeypatch.setattr(ops.subprocess, "run", sub_run)
+    monkeypatch.setattr(ops, "run", lambda cmd, capture=False, **k: calls.append([str(c) for c in cmd]) or
+                        ("42" if capture else ""))
+    ops.adopt_github(prod, ["-var=project=argus"])
+    imports = [c[-2:] for c in calls if "import" in c]
+    assert imports == [['github_actions_variable.ci["PROJECT"]', "r:PROJECT"],     # AWS_REGION: in the state already
+                       ['github_repository_environment.ci["production"]', "r:production"],
+                       ['github_repository_environment_deployment_policy.main_only["production"]', "r:production:42"]]

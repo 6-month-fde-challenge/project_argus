@@ -145,6 +145,7 @@ TYPE_TO_ENDPOINT = {
     "aws_internet_gateway": "ec2", "aws_route_table": "ec2", "aws_security_group": "ec2", "aws_subnet": "ec2",
     "aws_vpc": "ec2", "aws_availability_zones": "ec2", "aws_iam_policy_document": None,  # computed locally
     "aws_route": "ec2", "aws_eip": "ec2", "aws_nat_gateway": "ec2", "aws_instance": "ec2",
+    "aws_launch_template": "ec2", "aws_ec2_fleet": "ec2", "aws_ami": "ec2",
     "aws_acm": "acm", "aws_cognito": "cognitoidp", "aws_db": "rds", "aws_lambda": "lambda", "aws_scheduler": "scheduler",
     "aws_secretsmanager": "secretsmanager", "aws_service_discovery": "servicediscovery",
     "aws_flow_log": "ec2", "aws_default_security_group": "ec2", "aws_wafv2": "wafv2",

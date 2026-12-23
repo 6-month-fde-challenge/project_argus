@@ -126,6 +126,18 @@ def test_profile_to_config_and_run(host):
     assert r.stdout.strip() == "prod argus_prod smoke"
 
 
+def test_setup_vm_keeps_containers_on_the_gpu_across_a_systemd_reload():
+    """Bug (console run argus_smoke_live): a systemd reload mid-run cut the training container off the GPU. setup_vm.sh
+    creates NVIDIA's /dev/char symlinks (their fix for the systemd cgroup driver) before the GPU check, and stops the
+    automatic-update timers (an upgrade reloads systemd) without disabling them (disabling reloads too)."""
+    text = (DEPLOY / "hyperstack" / "setup_vm.sh").read_text(encoding="utf-8")
+    links = text.index("nvidia-ctk system create-dev-char-symlinks --create-all")
+    assert text.index("nvidia-ctk runtime configure") < links < text.index("--gpus all nvidia/cuda")
+    timers = text.index("systemctl stop apt-daily.timer apt-daily-upgrade.timer")
+    assert timers < text.index("$APT update")
+    assert "systemctl disable" not in text
+
+
 def test_setup_and_train_refuse_to_guess_a_profile(host):
     _, run = host
     for script in ("hyperstack/setup_vm.sh", "hyperstack/train.sh"):
@@ -466,6 +478,60 @@ def test_the_console_sync_shows_the_dataset_version_the_database_loads(floci, tm
     r = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stderr
     assert (tmp_path / "data" / "raw" / "manifest.json").read_bytes() == b"v0.9.0"
+
+
+def test_the_consoles_approvals_jobs_and_change_log_survive_a_new_task(floci, tmp_path):
+    """Bug: the platform's state (approvals.json, jobs.json, changes.jsonl) lived only on the task's own disk, so every
+    redeploy (each `up` rolls the console) or Fargate Spot replacement emptied the approval queue and the change log.
+    The outputs-sync container saves it to console-state/ (each round, never --delete); the state-restore container
+    of the next task brings it back, with the real AWS CLI on Floci."""
+    import re
+    models = floci.bucket("argus-models")
+    script = (DEPLOY / "terraform" / "modules" / "services" / "templates" / "outputs_sync.sh").read_text().replace("$${", "${")
+    ecs = (DEPLOY / "terraform" / "modules" / "services" / "main.tf").read_text(encoding="utf-8")
+    parts = re.search(r'name\s*=\s*"state-restore".*?command = \[join\(" ", \["(.*?)",\s*"(.*?)"\]\)\]', ecs, re.S)
+    restore = " ".join(parts.groups()).replace('\\"', '"')
+    old = tmp_path / "state"
+    (old / "ops").mkdir(parents=True)
+    (old / "approvals.json").write_text('{"items": [{"id": "a1", "status": "pending"}]}')
+    (old / "changes.jsonl").write_text('{"what": "thresholds", "by": "test-requester"}\n')
+    (old / "jobs.json").write_text("{}")
+    (old / "ops" / "heartbeat.json").write_text("{}")
+    env = {**os.environ, "BUCKET": models, "OUT": str(tmp_path / "out"), "LIVE": str(tmp_path / "live"),
+           "STATE": str(old), "ONCE": "1"}
+    r = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    assert floci.keys(models, "console-state/") == ["console-state/approvals.json", "console-state/changes.jsonl",
+                                                    "console-state/jobs.json"]
+    new = tmp_path / "new"
+    new.mkdir()
+    r = subprocess.run(["sh", "-c", restore.replace("/workspace/state/", f"{new.as_posix()}/")],
+                       env={**os.environ, "BUCKET": models}, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    assert (new / "approvals.json").read_text() == '{"items": [{"id": "a1", "status": "pending"}]}'
+    assert (new / "changes.jsonl").read_text().startswith('{"what": "thresholds"')
+    # a task that starts with nothing saved never erases the history (no --delete)
+    (old / "approvals.json").unlink()
+    r = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    assert "console-state/approvals.json" in floci.keys(models, "console-state/")
+    # nothing saved yet (a first deploy): the restore succeeds with an empty folder, so the console starts
+    r = subprocess.run(["sh", "-c", restore.replace("/workspace/state/", f"{(tmp_path / 'first').as_posix()}/")],
+                       env={**os.environ, "BUCKET": floci.bucket("argus-empty")}, capture_output=True, text=True,
+                       timeout=120)
+    assert r.returncode == 0, r.stderr
+
+
+def test_the_console_starts_only_after_its_state_is_restored_and_may_write_only_that_prefix():
+    ecs = (DEPLOY / "terraform" / "modules" / "services" / "main.tf").read_text(encoding="utf-8")
+    task = ecs[ecs.index('resource "aws_ecs_task_definition" "console"'):ecs.index('resource "aws_ecs_service" "console"')]
+    assert task.index('name       = "state-restore"') < task.index('name       = "outputs-sync"') \
+        < task.index('name        = "platform"')
+    assert task.count('dependsOn        = [{ containerName = "state-restore", condition = "SUCCESS" }]') == 2
+    assert '{ name = "STATE", value = "/workspace/state" }' in task
+    grant = '{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${var.models_bucket.arn}/console-state/*" }'
+    assert ecs.count(grant) == 1 and ecs.count("console-state/*") == 1      # its own prefix, in the console role only
+    assert "--delete" not in ecs[ecs.index('name       = "state-restore"'):ecs.index('name       = "outputs-sync"')]
 
 
 def test_the_gpu_host_moves_complete_audit_chunks_to_the_audit_bucket(floci, tmp_path):

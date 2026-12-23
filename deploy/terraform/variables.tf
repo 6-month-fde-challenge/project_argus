@@ -106,19 +106,39 @@ variable "enable_login" {
 
 # ---------------------------------------------------------------- the GPU serving host (Fraud Model API, vLLM, Redis)
 variable "gpu_host_enabled" {
-  description = "The GPU serving host (gpu_instance_type). false = no GPU cost (the stream then decides by the fail-open rule)"
+  description = "The GPU serving host (gpu_instance_types). false = no GPU cost (the stream then decides by the fail-open rule)"
   type        = bool
   default     = true
 }
 
-variable "gpu_instance_type" {
-  description = "The serving GPU. Default g6.xlarge: 1x NVIDIA L4 24 GB (native FP8), 4 vCPU, 16 GB, the Capacity Plan's serving GPU. Any family with an Ampere-or-newer NVIDIA GPU serves the FP8 scorer and the AWQ explainer (g5 A10G, g6 L4, g6e L40S, p4d A100, p5 H100); size its memory shares with gpu_serving"
-  type        = string
-  default     = "g6.xlarge"
+variable "gpu_instance_types" {
+  description = "The serving GPUs in order of preference: the host is the first AWS has in stock, in either zone (an instant EC2 Fleet, gpu_host module). Default g6.xlarge (1x NVIDIA L4 24 GB, native FP8, the Capacity Plan's serving GPU), then g5.xlarge (A10G 24 GB), then g6e.xlarge (L40S 48 GB, dearer). All three are 4 vCPU (one G/VT quota of 4 covers any of them). Any family with an Ampere-or-newer NVIDIA GPU serves the FP8 scorer and the AWQ explainer (g5, g6, g6e, p4d A100, p5 H100); the vLLM shares (gpu_serving) must fit the smallest"
+  type        = list(string)
+  default     = ["g6.xlarge", "g5.xlarge", "g6e.xlarge"]
   validation {
     # FP8 (W8A8, weight-only on Ampere) and AWQ kernels in vLLM need compute capability >= 8.0: g4dn (T4) cannot serve
-    condition     = can(regex("^(g5|g6|g6e|g6f|gr6|gr6f|g7e|p4d|p4de|p5|p5e|p5en|p6-b200|p6e-gb200)\\.", var.gpu_instance_type))
-    error_message = "gpu_instance_type: an NVIDIA Ampere-or-newer GPU instance (g5, g6, g6e, g6f, gr6, g7e, p4d, p4de, p5, p5e, p5en, p6); FP8 / AWQ serving needs compute capability >= 8.0. Add a newer family here when AWS offers one."
+    condition     = length(var.gpu_instance_types) > 0 && alltrue([for t in var.gpu_instance_types : can(regex("^(g5|g6|g6e|g6f|gr6|gr6f|g7e|p4d|p4de|p5|p5e|p5en|p6-b200|p6e-gb200)\\.", t))])
+    error_message = "gpu_instance_types: one or more NVIDIA Ampere-or-newer GPU instances (g5, g6, g6e, g6f, gr6, g7e, p4d, p4de, p5, p5e, p5en, p6); FP8 / AWQ serving needs compute capability >= 8.0. Add a newer family here when AWS offers one."
+  }
+}
+
+variable "gpu_instance_type" {
+  description = "Pin the GPU host to this one type instead of the list gpu_instance_types ('' = the list). TF_VAR_gpu_instance_type=g5.xlarge"
+  type        = string
+  default     = ""
+  validation {
+    condition     = var.gpu_instance_type == "" || can(regex("^(g5|g6|g6e|g6f|gr6|gr6f|g7e|p4d|p4de|p5|p5e|p5en|p6-b200|p6e-gb200)\\.", var.gpu_instance_type))
+    error_message = "gpu_instance_type: '' (use gpu_instance_types) or an NVIDIA Ampere-or-newer GPU instance (see gpu_instance_types)."
+  }
+}
+
+variable "gpu_zone_index" {
+  description = "Pin the GPU host to one of the stack's two availability zones: 0 = the first (ap-south-1a), 1 = the second (ap-south-1b). null (default) = either: AWS places it wherever a listed type is in stock. Nothing on the host is tied to a zone"
+  type        = number
+  default     = null
+  validation {
+    condition     = var.gpu_zone_index == null ? true : contains([0, 1], var.gpu_zone_index)
+    error_message = "gpu_zone_index: unset (either zone), 0 or 1 (the stack spans the region's first two availability zones)."
   }
 }
 

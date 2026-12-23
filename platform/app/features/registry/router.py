@@ -68,8 +68,10 @@ def _on_aws(c: Container) -> bool:
 
 
 def _pending_handovers(c: Container) -> list[dict]:
-    """handover/<run>/ folders with a bundle.json and no models/<run>/bundle.json: the registrar rejected them (a file
-    that does not match its sha256; the SNS topic said why) or never ran. Runs still training only have live/."""
+    """handover/<run>/ folders with a bundle.json: the registrar deletes a hand-over once the run is copied AND in
+    MLflow, so one still here was rejected (a file that does not match its sha256; the SNS topic said why), never
+    processed, or copied to models/ while MLflow refused or was unreachable (`copied`: only the MLflow entry is
+    missing). Runs still training only have live/."""
     import boto3
     s3, bucket = boto3.client("s3", region_name=c.settings.aws_region), c.settings.model_bucket
     try:
@@ -81,9 +83,8 @@ def _pending_handovers(c: Container) -> list[dict]:
                     for o in page.get("Contents", []) if "/live/" not in o["Key"]]
             if not any(o["Key"] == f"handover/{run}/bundle.json" for o in keys):
                 continue
-            if s3.list_objects_v2(Bucket=bucket, Prefix=f"models/{run}/bundle.json").get("KeyCount"):
-                continue
-            out.append({"run": run, "files": len(keys), "bytes": sum(o["Size"] for o in keys),
+            copied = bool(s3.list_objects_v2(Bucket=bucket, Prefix=f"models/{run}/bundle.json").get("KeyCount"))
+            out.append({"run": run, "files": len(keys), "bytes": sum(o["Size"] for o in keys), "copied": copied,
                         "uploaded": max(o["LastModified"] for o in keys).isoformat(timespec="seconds")})
         return out
     except Exception as e:  # noqa: BLE001 - botocore errors alike

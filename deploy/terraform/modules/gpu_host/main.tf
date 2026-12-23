@@ -1,4 +1,5 @@
-# The GPU serving host (F1, F2, F6), when enabled (gpu_host_enabled): one var.instance_type (default g6.xlarge, 1x NVIDIA L4 24 GB) running Docker Compose:
+# The GPU serving host (F1, F2, F6), when enabled (gpu_host_enabled): one instance of the first of var.instance_types AWS
+# has in stock (default g6.xlarge, 1x NVIDIA L4 24 GB, then g5.xlarge, g6e.xlarge) in any of var.subnet_ids, running Docker Compose:
 #   scoring    :8080  the Fraud Model API (FastAPI), built on the host from the serving code in S3
 #   vllm-scorer vLLM  the run's FP8 student scorer (LLM branch only), dynamic batching
 #   explainer  :8000  vLLM, the run's AWQ explainer
@@ -92,43 +93,122 @@ locals {
   })
 }
 
-resource "aws_instance" "gpu" {
-  count                       = var.enabled ? 1 : 0
-  ami                         = var.ami_id != "" ? var.ami_id : data.aws_ssm_parameter.dlami[0].value
-  instance_type               = var.instance_type
-  subnet_id                   = var.subnet_id
-  vpc_security_group_ids      = [var.security_group_id]
-  associate_public_ip_address = var.assign_public_ip # outbound only (images, Hugging Face); the group accepts nothing from the internet
-  iam_instance_profile        = aws_iam_instance_profile.gpu.name
-  monitoring                  = true # 1-minute EC2 metrics: the status-check alarm reacts in minutes
-  ebs_optimized               = true
+# One host, placed by AWS (Capacity Plan: the serving GPU; NFR availability): GPUs sell out per type and zone, so the
+# host is not one fixed type in one fixed subnet but an instant EC2 Fleet over every (instance type, subnet) pair,
+# tried in order (instance_types first, then subnets): AWS launches the first pair it has in stock, in one call. When
+# it has none, the postcondition below fails the apply with a clear message and `ops.py up` tries again (deploy()).
+locals {
+  ami_id = var.enabled ? (var.ami_id != "" ? var.ami_id : data.aws_ssm_parameter.dlami[0].value) : ""
+  # priority 1, 2, ... (the provider drops a priority of 0): types in order of preference, each in every subnet
+  placements = [for i, p in setproduct(var.instance_types, var.subnet_ids) : { type = p[0], subnet = p[1], priority = i + 1 }]
+}
+
+data "aws_ami" "gpu" {
+  #checkov:skip=CKV_AWS_386:the image is named by id (the DLAMI's SSM parameter or ami_id); read only for its root device
+  count = var.enabled ? 1 : 0
+  filter {
+    name   = "image-id"
+    values = [local.ami_id]
+  }
+}
+
+resource "aws_launch_template" "gpu" {
+  #checkov:skip=CKV_AWS_341:hop limit 2 so the scoring and drift containers (bridge network, one hop more) reach IMDSv2 for the host role; tokens stay required
+  count                  = var.enabled ? 1 : 0
+  name                   = "${var.name}-gpu"
+  image_id               = local.ami_id
+  ebs_optimized          = true
+  update_default_version = true
+  iam_instance_profile { name = aws_iam_instance_profile.gpu.name }
+  monitoring { enabled = true } # 1-minute EC2 metrics: the status-check alarm reacts in minutes
+  network_interfaces {
+    device_index                = 0
+    security_groups             = [var.security_group_id]
+    associate_public_ip_address = var.assign_public_ip # outbound only (images, Hugging Face); the group accepts nothing from the internet
+    delete_on_termination       = true
+  }
   metadata_options {
+    http_endpoint               = "enabled"
     http_tokens                 = "required"
     http_put_response_hop_limit = 2 # the scoring container's drift job publishes CloudWatch metrics with the instance role
   }
-  root_block_device {
-    volume_type           = "gp3"
-    volume_size           = var.root_gb
-    encrypted             = true
-    delete_on_termination = true
+  block_device_mappings {
+    device_name = data.aws_ami.gpu[0].root_device_name
+    ebs {
+      volume_type           = "gp3"
+      volume_size           = var.root_gb
+      encrypted             = true
+      delete_on_termination = true
+    }
   }
-  dynamic "instance_market_options" {
+  user_data = base64gzip(templatefile("${path.module}/templates/gpu_user_data.sh.tftpl", {
+    compose = local.gpu_compose, refresh = local.gpu_refresh, drift_time = var.drift_time
+  }))
+  tag_specifications {
+    resource_type = "instance"
+    tags          = { Name = "${var.name}-gpu" }
+  }
+  tag_specifications {
+    resource_type = "volume"
+    tags          = { Name = "${var.name}-gpu" }
+  }
+  lifecycle { ignore_changes = [image_id] } # a newer AMI is picked up on the next replacement, not by itself
+}
+
+# What the host is: a change (boot script -> template version, the type list, the subnets, spot) means a fresh host,
+# like user_data_replace_on_change on a single instance (the models come back from S3).
+resource "terraform_data" "gpu_spec" {
+  count = var.enabled ? 1 : 0
+  input = { template_version = aws_launch_template.gpu[0].latest_version, placements = local.placements, spot = var.spot }
+}
+
+resource "aws_ec2_fleet" "gpu" {
+  count               = var.enabled ? 1 : 0
+  type                = "instant"
+  terminate_instances = true # destroying or replacing the fleet terminates its host
+  target_capacity_specification {
+    default_target_capacity_type = var.spot ? "spot" : "on-demand"
+    total_target_capacity        = 1
+  }
+  on_demand_options {
+    allocation_strategy = "prioritized"
+    # the provider always sends a minimum target capacity, which AWS accepts only with a single instance type: one
+    # host is one type anyway (AWS still picks which type and subnet from the overrides); minimum 1 = all or nothing
+    single_instance_type = true
+    min_target_capacity  = 1
+  }
+  dynamic "spot_options" {
     for_each = var.spot ? [1] : []
-    content {
-      market_type = "spot"
-      spot_options {
-        spot_instance_type             = "persistent"
-        instance_interruption_behavior = "stop"
+    content { allocation_strategy = "capacityOptimizedPrioritized" } # same order of preference; interrupted = terminated
+  }
+  launch_template_config {
+    launch_template_specification {
+      launch_template_id = aws_launch_template.gpu[0].id
+      version            = aws_launch_template.gpu[0].latest_version
+    }
+    dynamic "override" {
+      for_each = local.placements
+      content {
+        instance_type = override.value.type
+        subnet_id     = override.value.subnet
+        priority      = override.value.priority
       }
     }
   }
-  user_data_base64 = base64gzip(templatefile("${path.module}/templates/gpu_user_data.sh.tftpl", {
-    compose = local.gpu_compose, refresh = local.gpu_refresh, drift_time = var.drift_time
-  }))
-  user_data_replace_on_change = true # a changed boot script means a fresh host (the models come back from S3)
-  tags                        = { Name = "${var.name}-gpu" }
-  lifecycle { ignore_changes = [ami] } # a newer AMI is picked up on the next replacement, not by itself
+  tags = { Name = "${var.name}-gpu" }
+  lifecycle {
+    replace_triggered_by = [terraform_data.gpu_spec[0]]
+    postcondition {
+      condition     = try(length(flatten(self.fleet_instance_set[*].instance_ids)) > 0, false)
+      error_message = "NO_GPU_CAPACITY: AWS has none of ${join(", ", var.instance_types)} in stock in the host's subnets right now. python deploy/ops.py up tries again (ARGUS_GPU_WAIT_MIN); by hand: run up again later."
+    }
+  }
   depends_on = [terraform_data.egress_ready]
+}
+
+data "aws_instance" "gpu" {
+  count       = var.enabled ? 1 : 0
+  instance_id = one(flatten(aws_ec2_fleet.gpu[0].fleet_instance_set[*].instance_ids)) # the postcondition: exactly one
 }
 
 # the host downloads images and models at boot: it starts once its outbound path (S3 endpoint, NAT route) exists

@@ -24,7 +24,7 @@ ARGUS runs in five ways. Pick yours, then follow its route; each step links to i
 | **S1** | **Laptop only** | this machine's GPU, test profile `smoke` | this machine | the stream's small local Kinesis (Floci) | http://localhost:3000 | none | ₹0 |
 | **S2** | **Laptop + the AWS stack rehearsed on Floci** | as S1 | this machine | **the real Terraform applied to Floci**; both AWS flows below rehearsed (hand-over, training from the console), checked, then destroyed | localhost, and the emulated AWS console on http://127.0.0.1:8015 | none | ₹0 |
 | **S3** | **Hyperstack training + serving on this machine with Floci** | **Hyperstack A100**, production profile | this machine | Floci, as S2 | localhost | Hyperstack, SSH key | ≈ ₹1,000–1,500 (Hyperstack) |
-| **S4a** | **Real AWS, training started from this machine** (Hyperstack → laptop copy → hand-over) | Hyperstack A100, started by `hs.py` / Operations | **AWS EC2 GPU host** (g6.xlarge, L4) | **AWS ap-south-1** | AWS console (ALB + Cognito login) | all of part 0 | Hyperstack as S3 + AWS ≈ ₹105/h while up |
+| **S4a** | **Real AWS, training started from this machine** (Hyperstack → laptop copy → hand-over) | Hyperstack A100, started by `hs.py` / Operations | **AWS EC2 GPU host** (g6.xlarge L4, or g5 / g6e: the first in stock) | **AWS ap-south-1** | AWS console (ALB + Cognito login) | all of part 0 | Hyperstack as S3 + AWS ≈ ₹105/h while up |
 | **S4b** | **Real AWS first, training started from the AWS console** | Hyperstack A100, started by the retrain Lambda | as S4a | as S4a | as S4a | as S4a | as S4a |
 
 Floci is an open-source AWS emulator that runs in a container on this machine: no AWS account, nothing billed. The
@@ -264,7 +264,8 @@ your key is elsewhere: `HYPERSTACK_SSH_KEY=<path>` in `.env` (the `.pub` next to
      Security credentials → Create access key**), then `aws configure`. Delete the key when you are done (F4).
 3. **Region:** everything runs in **Asia Pacific (Mumbai) `ap-south-1`**, enabled by default.
 4. **GPU quota (do this first, it can take a day or more):** new accounts may launch **0** GPU instances. The GPU host
-   is a `g6.xlarge` (4 vCPUs):
+   is the first of `g6.xlarge`, `g5.xlarge`, `g6e.xlarge` that AWS has in stock (4 vCPUs each). The quota lets you
+   launch one; it does not mean one is in stock: see E2, *What to expect*.
    - Console → **Service Quotas** → region **Mumbai** → **AWS services → Amazon Elastic Compute Cloud (Amazon EC2)** →
      **Running On-Demand G and VT instances** → **Request increase at account level** → **4** (or more).
    - Or: `aws service-quotas request-service-quota-increase --service-code ec2 --quota-code L-DB2E81BA --desired-value 4 --region ap-south-1`
@@ -279,7 +280,14 @@ your key is elsewhere: `HYPERSTACK_SSH_KEY=<path>` in `.env` (the `.pub` next to
   log in with a web browser. `up` creates two GitHub environments, both limited to `main`: `production-plan` (builds
   the images and saves the plan) and `production` (applies it), with you as the required reviewer of `production`.
   A push to `main` therefore stops after the plan until you open the run and press **Review deployments → Approve**.
-  Required reviewers need a public repository or a paid GitHub plan; without them the apply follows at once.
+  Required reviewers need a public repository or a paid GitHub plan. On a private repository with a free plan, set
+  `GITHUB_REQUIRE_REVIEW=false` in `.env` before `up` (GitHub would refuse the reviewer); the apply then follows at once.
+  The environments and the repository variables CI reads (`AWS_ROLE_ARN`, `AWS_REGION`, `PROJECT`, `ENVIRONMENT`,
+  `ALLOWED_CIDRS`, `TF_VARS`) are Terraform resources of the bootstrap stack (provider `integrations/github`), so
+  `down --all` deletes them too. Terraform uses your `gh` login for that run only; no GitHub token is stored. Keep
+  `gh` logged in for every `up`, `bootstrap` and `down --all` after that: without it `ops.py` stops and asks for
+  `gh auth login`, rather than letting Terraform delete the settings. Variables that an older `ops.py` created with
+  `gh` are imported into the state automatically on the first run.
 - **The UI's AWS deployment page** (deploy / destroy from the console) runs the repository's GitHub workflows with a
   **fine-grained token**: GitHub → **Settings → Developer settings → Personal access tokens → Fine-grained tokens →
   Generate new token** → *Repository access: Only select repositories* → this repository → *Repository permissions*:
@@ -953,7 +961,7 @@ production run. To rehearse flow S4b as well, use `aws-local up --keep`, then `u
 
 | Piece | On real AWS (part E) | Here |
 |---|---|---|
-| Scoring API, vLLM scorer and explainer, Redis | the EC2 GPU host (g6.xlarge, L4) | `docker compose` on this machine's GPU |
+| Scoring API, vLLM scorer and explainer, Redis | the EC2 GPU host (g6.xlarge L4, or g5 / g6e) | `docker compose` on this machine's GPU |
 | The UI | ECS behind the ALB + Cognito login | `docker compose`, http://localhost:3000, no login, every page |
 | Kinesis, Firehose, S3, SNS, SQS, Secrets Manager, alarms, schedules, Lambdas | AWS | Floci (C7): the same Terraform files, checked, then destroyed |
 | Cost | ≈ $1.2/h (part E) | ₹0 |
@@ -1045,6 +1053,37 @@ by the bootstrap), never on this machine, so another machine (or CI) continues f
 console URL at the end; the GPU host keeps building its images for some minutes after that. Until a run is promoted
 (E5) the GPU host has no active run (`ops.py status` shows none): promote one before you start the stream (E6).
 
+**What to expect (first deployments hit these):**
+
+- **The GPU can be out of stock.** The quota (K5) allows one GPU host; AWS may still have none of the three types in
+  either zone. `up` then asks again every 30 s for up to `ARGUS_GPU_WAIT_MIN` minutes (default 60), printing each
+  attempt, and builds the rest of the stack once it has one. Mumbai often had no g6 for hours; a g5.xlarge came first.
+  If the wait runs out, run `up` again later: only the GPU host is asked for again.
+- **Windows: `docker login` to ECR fails with `error storing credentials ... The stub received bad data`.** The ECR
+  login token is too long for the Windows Credential Manager when you sign in through an assumed role or SSO (an
+  access-key login usually works). Give Docker a config of its own for this one command, in the **same** PowerShell
+  window (your own `~/.docker` is not changed):
+  ```powershell
+  $d = "$env:TEMP\argus-docker"; Copy-Item -Recurse "$env:USERPROFILE\.docker" $d -Force
+  $c = Get-Content "$d\config.json" -Raw | ConvertFrom-Json
+  $c | Add-Member -Force -NotePropertyName credHelpers -NotePropertyValue @{ "<account id>.dkr.ecr.ap-south-1.amazonaws.com" = "" }
+  $c | ConvertTo-Json -Depth 10 | Set-Content -Encoding ascii "$d\config.json"
+  $env:DOCKER_CONFIG = $d; python deploy/ops.py up; Remove-Item Env:DOCKER_CONFIG
+  Remove-Item -Recurse -Force $d      # it holds the ECR token (valid 12 h)
+  ```
+  An empty `credHelpers` entry keeps that registry's login in the file instead of the Credential Manager.
+  `docker logout` does not help, and neither does removing `credsStore`: Docker adds it back at login.
+- **A later `up` while the GPU host serves: read the plan first.** `up` applies its plan straight away. A change to the
+  GPU host's user data, launch template, `gpu_instance_types` order or `gpu_serving` **replaces** the host, and the
+  replacement may find no GPU in stock (above). On a running stack use plan → check → apply instead:
+  ```powershell
+  python deploy/ops.py plan
+  terraform -chdir=deploy/terraform show -no-color deploy/terraform/tfplan | Select-String "module.gpu_host"   # must print nothing
+  python deploy/ops.py apply
+  ```
+  A normal code change rebuilds the 4 images, rolls the 3 ECS services and updates the Lambdas; the GPU host only
+  rebuilds its images from the new code (scoring restarts for a few minutes; same machine, same model).
+
 **The dataset.** `up` (and every `deploy`) ingests the dataset in two steps, both printed as they run:
 
 1. `argus_sample_data/ingest.py` checks the files against the manifest and uploads them to the data bucket
@@ -1089,9 +1128,21 @@ python deploy/ops.py user list
 ```
 
 Groups: `analyst`, `approver`, `support`, `mlops`. Each user gets a temporary password by e-mail; the first sign-in
-sets a password and an authenticator app (MFA). A change that needs two people is approved by a **different** user on
-the **Approvals** page, so create at least two users: one in `mlops` (Launch → Train on Hyperstack, Promote, Activate,
-Dataset need it) and a second in `approver` or `mlops` (accepts the promotion, E5).
+sets a password and an authenticator app (MFA). Signing in the first time:
+
+1. Open the `console_url` from `up` (or `ops.py status`). The browser warns that the connection is not private: the
+   load balancer has a self-signed certificate (no domain of yours is needed). Continue to the site (*Advanced* →
+   *Proceed*).
+2. Every page, MLflow (`/mlflow`) and the stream's docs (`/live/docs`) go through the same Cognito sign-in page. The
+   user name is the e-mail you added; the password is the temporary one from the e-mail (from
+   `no-reply@verificationemail.com`: check spam). Then set your own password and scan the QR code with an
+   authenticator app.
+3. The top bar shows your e-mail and groups. Approvals and the change log are kept in S3 (`console-state/` in the
+   model bucket), so they survive a console restart and every `deploy`.
+
+A change that needs two people is approved by a **different** user on the **Approvals** page, so create at least two
+users: one in `mlops` (Launch → Train on Hyperstack, Promote, Activate, Dataset need it) and a second in `approver` or
+`mlops` (accepts the promotion, E5).
 
 ### E4. Hand the trained run over to AWS
 
@@ -1130,6 +1181,14 @@ set on the version in the MLflow UI (Registry → Open MLflow): the GPU host's `
 only for a candidate, and tags the version `promotion: active since ...` or `refused: ...`; or, from the command line
 (optional), `python deploy/ops.py serve argus_prod` (the same candidate check and SSM active run, then waits for
 the host's health; it does not move the MLflow alias).
+
+What you see once it is live: Registry shows the version with `candidate` and `production`; a `test` version (a
+`smoke` run) has **Promote** greyed out. The System page lists the services of the GPU host: with a **HYBRID** run (the
+week-8 gate chose XGBoost as the scorer: the run's report says so) the vLLM *scorer* is **down by design** and the
+XGBoost scorer runs inside the API; the *explainer* (vLLM) is up. Health then reads
+`{"status":"ok","scorer":"ok","explainer":"ok"}`. MLflow (Model training → Model registry) holds the registered model
+and its versions (tags `run`, `status`); the stages, metrics and loss charts of a run are on the console's **Runs**
+page, not in MLflow.
 
 Only a `candidate` is accepted. Activation records the run in the SSM active-run parameter. If the GPU host already
 has the run loaded, the API switches at once. Otherwise the console answers "installing": the host downloads the run,
@@ -1187,6 +1246,20 @@ until you promote, so you may deploy with `TF_VAR_gpu_host_enabled=false` for th
 3. It uploads the bundle to `handover/<run>/`; the registrar checks it, registers it in MLflow and e-mails you.
 4. The reaper deletes the VM (and its `.env`) within 30 minutes.
 5. Promote it: [E5](#e5-promote-the-candidate-from-the-console).
+
+**What you see while the VM boots.** The Training VMs list shows the VM (`argus-train-<run>`, `_` written as `-`) with
+its run, profile and machine, CREATING, then ACTIVE. Hyperstack's console (**Virtual Machines** → the VM → **Console
+Logs**) shows the boot: `[argus] downloading the code, the dataset and the .env`, then `[argus] setup and training
+start when cloud-init has finished (systemd unit argus-train)`, then the image's own boot steps (Hyperstack's image
+disables `nvidia-fabricmanager` there) and `Cloud-init ... finished`. Only then do setup (Docker, the NVIDIA toolkit,
+the training image: a few minutes) and training start, and **Runs** shows the run. The wait is
+deliberate: a boot step reloads systemd, and a reload during training cuts the running container off the GPU (a run
+then fails with `No CUDA GPUs are available` although the VM has one). The boot log never shows the presigned links.
+A `smoke` run on an L40 takes about 35 minutes from ACTIVE to the hand-over; `prod` 6-8 hours.
+
+**Run names.** Use a new run name for each start. A name that failed shows under *Runs to resume*: **Resume this run**
+continues it from its first unfinished stage; for a fresh start give another name (the failed run's `FAILED` report
+and finished stages stay in S3 for 14 days).
 
 The same from the command line (optional):
 
@@ -1261,15 +1334,29 @@ python deploy/ops.py audit            # must list nothing tagged Project=argus
 - `down` empties the Object Lock audit bucket (with the GOVERNANCE bypass), then `terraform destroy` removes the
   whole stack: GPU host, console, ALB, Cognito users, MLflow and its database, Kinesis, Firehose, Lambdas, alarms,
   secrets, registries, models and the audit archive.
-- `--all` then also removes the bootstrap: the Terraform state bucket and the GitHub CI role (its state is moved
-  out of the bucket first).
+- `--all` then also removes the bootstrap: the Terraform state bucket, the GitHub CI role, and the repository's two
+  CI environments and Actions variables (its state is moved out of the bucket first). Stay logged in with `gh` for
+  this: if it holds GitHub settings and `gh` is not logged in, `down --all` stops before the bootstrap and asks for
+  `gh auth login`; log in and run the same command again.
 - A stack deployed with `protect_data = true` is refused: set it to `false`, deploy, then destroy.
 - Without `--all`, the state bucket stays (a few cents a month) and the next `ops.py up` is faster.
+- **It takes 20-40 minutes, and the end looks stuck.** The ECS services drain first (3-6 min), then RDS, the load
+  balancer and the GPU host (`shutting-down` for several minutes). Last, Terraform repeats `Still destroying...` on the
+  subnets, security groups and internet gateway: AWS releases the network interfaces of the deleted Lambdas only after
+  20-40 minutes, and nothing in the VPC can go before that. Leave the window open and do not press Ctrl+C. Everything
+  that bills by the hour is gone by then. If Terraform gives up (`DependencyViolation` or a timeout), run the same
+  `python deploy/ops.py down --all` again a little later: it deletes only what is left.
+- After `--all`, nothing of ARGUS is left in GitHub's settings either. What `down` never removes: the AWS identity
+  you deploy with (created by hand, and Terraform runs as it: delete its access key as in F4), the default VPC and its
+  three subnets (172.31.0.0/16, one per zone; AWS creates them in every region, free), and the account's own roles.
+- Delete the AWS access key you used (F4) only after `down` and `audit` finished: they need it.
 - AWS keeps the KMS key "pending deletion" for 7 days (its minimum), and `audit` may show deleted resources for a few
   minutes while the tag index catches up. Run `audit` again later if it lists anything.
 - With `TF_VAR_audit_lock_mode=COMPLIANCE`, AWS refuses to delete locked audit objects until their retention ends: that
   is the point of COMPLIANCE. Use it only for a real production stack.
-- Check the bill: AWS console → **Billing and Cost Management → Bills** for the current month.
+- Check the bill: AWS console → **Billing and Cost Management → Bills** for the current month. Bills, Cost Explorer
+  and the credits balance lag 8-24 hours: credits that still show unused on the day are normal. For the hourly rates
+  while the stack is up see [E](#e-aws-serve-and-stream) (cost).
 
 ### F2. Hyperstack (stops the GPU bill)
 
@@ -1468,5 +1555,15 @@ Global options: `--region` (default `ap-south-1`), `--project` (`argus`), `--env
 | AWS: `VcpuLimitExceeded` / G/VT quota 0 | the GPU quota (K5, step 4) |
 | AWS: no alarm e-mails | confirm the SNS subscription e-mail (K7) |
 | AWS: `check` reports a name clash or a quota | follow its message; see [deploy/README.md, section 10](deploy/README.md#10-troubleshooting) |
+| AWS, Windows: `up` / `plan` stops at `docker login` with `The stub received bad data` | the ECR token is too long for the Windows Credential Manager: run it with a Docker config of its own ([E2](#e2-check-then-bring-it-up), *What to expect*) |
+| AWS: `up` keeps printing GPU attempts (no capacity) | none of `gpu_instance_types` is in stock in either zone right now: it retries every 30 s for `ARGUS_GPU_WAIT_MIN` minutes; afterwards run `up` again (E2) |
+| AWS CLI on Windows: `'charmap' codec can't encode character` | the output holds a character the console's code page lacks (log lines, emoji): `$env:PYTHONIOENCODING = "utf-8"` in that window |
+| AWS CLI in Git Bash: `ParameterNotFound` for `/argus-prod/...` | Git Bash rewrote the leading `/` into a Windows path: `export MSYS_NO_PATHCONV=1`, or use PowerShell |
+| Console: the browser says the connection is not private | the load balancer's self-signed certificate: continue to the site (E3) |
+| Console: System page shows the vLLM scorer *down* | expected for a HYBRID run: XGBoost scores inside the API and only the explainer uses vLLM (E5) |
+| Console training: the run fails at its first GPU stage with `No CUDA GPUs are available` | a systemd reload on the VM cut the container off the GPU. The current retrain Lambda starts training only after the VM's boot has finished: `python deploy/ops.py deploy` so the stack has the current code, then **Resume this run** (E7) |
+| Console training: the VM is ACTIVE but **Runs** shows nothing for 10+ minutes | Hyperstack console → the VM → **Console Logs**: the `[argus]` lines show how far it got; a setup error ends in `handover/<run>/FAILED` and the alert e-mail (E7) |
+| AWS: `ops.py down` repeats `Still destroying...` on subnets and security groups | AWS frees the deleted Lambdas' network interfaces after 20-40 minutes: wait; if it stops with an error, run `down` again (F1) |
+| AWS: the credits / bill have not moved after a day of use | Billing and Cost Explorer lag 8-24 hours (F1) |
 
 More: [README.md, section 20](README.md#20-troubleshooting).

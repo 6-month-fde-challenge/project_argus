@@ -18,7 +18,8 @@ deploy/terraform/
 │   ├── prod.tfvars      production's values (reviewed in git like the code)
 │   └── local.tfvars     the local rehearsal's values (Floci, the AWS emulator)
 ├── modules/<name>/      main.tf, variables.tf, outputs.tf (+ templates/ or src/ where a module ships files)
-└── bootstrap/           created once before everything else: the state bucket and the GitHub deploy role
+└── bootstrap/           created once before everything else: the state bucket, the GitHub deploy role, the CI
+                         environments and repository variables
 ```
 
 | # | Module | What it creates | Notable inputs → outputs |
@@ -31,7 +32,7 @@ deploy/terraform/
 | 6 | `notifications` | SNS alerts (e-mail) and fraud actions topics | `alert_email` → topic ARNs |
 | 7 | `edge` | WAF (managed rules, rate limit, logging), HTTPS load balancer (access logs), certificate, Cognito login | `waf_enabled`, `enable_login`, `domain_name` → console URL, target groups |
 | 8 | `registry` | ECR repositories (immutable tags, scan on push, keep 10) | → repository URLs |
-| 9 | `gpu_host` | the g6.xlarge GPU host: Fraud Model API, vLLM, Redis (user data in `templates/`). Its `refresh.sh` (every 5 min) syncs the registered models, follows MLflow's `production` alias (`promote()`: a candidate only) and applies the active run. IAM: reads `models/`, `code/`, the dataset archive, the app secret and both SSM parameters; writes only the `active-run` parameter and the audit chunks | `gpu_host_enabled`, `gpu_instance_type`, `mlflow_url`, `model_name` → instance id, address |
+| 9 | `gpu_host` | the GPU host (an instant EC2 Fleet: the first of `gpu_instance_types` in stock in either zone, on demand): Fraud Model API, vLLM, Redis (user data in `templates/`). Its `refresh.sh` (every 5 min) syncs the registered models, follows MLflow's `production` alias (`promote()`: a candidate only) and applies the active run. IAM: reads `models/`, `code/`, the dataset archive, the app secret and both SSM parameters; writes only the `active-run` parameter and the audit chunks | `gpu_host_enabled`, `gpu_instance_types`, `mlflow_url`, `model_name` → instance id, address |
 | 10 | `functions` | Lambdas registrar (started by the hand-over's S3 event), retrain (training VMs from the console or the schedule, and the 30-minute reaper), dataset, weekly report (code in `src/`), their schedules and the S3 trigger | `retrain_enabled`, `hyperstack` → function names, ARNs |
 | 11 | `services` | ECS Fargate cluster: stream, console (+ S3 sync sidecar), MLflow; task roles; Cloud Map names. The console's role may invoke the retrain, dataset and registrar Lambdas (`functions` map; `ARGUS_REGISTRAR_FUNCTION` for *Register again*), write the `active-run` parameter and send the refresh command to the GPU host (Promote / Activate) | `image_tag`, sizes, `functions`, `gpu_host` → cluster, service names |
 | 12 | `monitoring` | CloudWatch alarms (to the alerts topic) and the dashboard | `latency_p99_ms` → dashboard name |
@@ -49,7 +50,7 @@ wait for something it does not reference, it receives a ready marker (`egress_re
 
 | Value | prod | local (rehearsal) |
 |---|---|---|
-| `gpu_host_enabled` | `true` (g6.xlarge, on-demand) | `false`: the stream calls the local Fraud Model API |
+| `gpu_host_enabled` | `true` (the first of `gpu_instance_types` in stock, on-demand) | `false`: the stream calls the local Fraud Model API |
 | `enable_login` / `waf_enabled` | `true` / `true` | `false` / `false` (the emulator has neither) |
 | `protect_data`, `db_multi_az` | `false` while being tried out; `true` for the bank's production | `false` |
 | `audit_lock_mode` / `_days` | `GOVERNANCE` / 1 (`COMPLIANCE` / 1827 for the bank: NFR-11) | defaults |
@@ -111,9 +112,13 @@ terraform destroy -var-file=environments/prod.tfvars                            
 2. **apply** (environment `production`, which requires a reviewer) waits until the reviewer approves what step 1
    printed, then applies exactly that plan. Terraform refuses the plan if the state changed in between.
 
-The deploy role trusts only these two environments. `ops.py bootstrap` restricts both to `main` and makes you the
-reviewer of `production`. Required reviewers need a public repository or a paid GitHub plan; without them the apply
-follows the plan immediately. The role is scoped: only the stack's services, only in `var.region`, S3 only for
+The deploy role trusts only these two environments. The bootstrap stack creates both (`github_repository_environment`,
+restricted to `main` by `github_repository_environment_deployment_policy`), makes you the reviewer of `production`, and
+creates the repository variables the workflows read (`github_actions_variable`: AWS_ROLE_ARN, AWS_REGION, PROJECT,
+ENVIRONMENT, ALLOWED_CIDRS, TF_VARS). `ops.py` passes your `gh` login as `GITHUB_TOKEN` for that run only; without a
+login it manages no GitHub resource (`manage_github = false`), and it refuses to run against a state that holds some.
+`down --all` destroys them with the rest of the bootstrap. Required reviewers need a public repository or a paid
+GitHub plan: `GITHUB_REQUIRE_REVIEW=false` leaves them out, and the apply then follows the plan immediately. The role is scoped: only the stack's services, only in `var.region`, S3 only for
 `<project>-*` buckets, IAM only for `<project>-*` names, and never its own role.
 
 `ci.yml` checks every push: `terraform fmt -check -recursive`, `validate` (root and bootstrap), and **Checkov**

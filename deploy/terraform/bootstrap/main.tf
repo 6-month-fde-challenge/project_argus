@@ -6,15 +6,20 @@
 #                                                   `down --all`) works from the same state
 #   - GitHub Actions OIDC provider (only if the account has none yet)
 #   - the IAM role GitHub Actions assumes to plan and deploy: only from this repository's `production-plan` (builds and
-#     plans) and `production` (applies the reviewed plan) environments, which ops.py restricts to the main branch.
+#     plans) and `production` (applies the reviewed plan) environments, which this stack restricts to the main branch.
 #     It may use only the AWS services the stack is made of, only in var.region, S3 only for the project's buckets,
 #     and IAM only for names starting with "<project>-". No AWS keys live in GitHub.
+#   - the GitHub side of CI/CD (when var.manage_github): the two environments (main branch only, `production` waits for
+#     a reviewer) and the repository variables deploy.yml / destroy.yml read (AWS_ROLE_ARN, AWS_REGION, PROJECT,
+#     ENVIRONMENT, ALLOWED_CIDRS, TF_VARS). ops.py passes the operator's `gh` login as GITHUB_TOKEN for the run only:
+#     no GitHub token is stored anywhere. So `up` creates them and `down --all` removes them, like every other resource.
 # Destroy it last: `python deploy/ops.py down --all` (moves this state back to a local file first: the bucket goes too).
 
 terraform {
   required_version = ">= 1.10"
   required_providers {
-    aws = { source = "hashicorp/aws", version = "~> 6.70" }
+    aws    = { source = "hashicorp/aws", version = "~> 6.70" }
+    github = { source = "integrations/github", version = "~> 6.6" }
   }
   backend "s3" {} # bucket / key / region from deploy/ops.py (the first run: a local state, moved here right after)
 }
@@ -32,6 +37,31 @@ variable "github_repo" {
   type        = string
   default     = ""
 }
+variable "manage_github" {
+  description = "true: this stack owns the repository's CI environments and variables (ops.py: when `gh` is logged in)"
+  type        = bool
+  default     = false
+}
+variable "environment" {
+  description = "the main stack's environment CI deploys (repository variable ENVIRONMENT)"
+  type        = string
+  default     = "prod"
+}
+variable "allowed_cidrs" {
+  description = "JSON list of who may open the console, as `up` used it (repository variable ALLOWED_CIDRS)"
+  type        = string
+  default     = ""
+}
+variable "tf_vars" {
+  description = "JSON object of the operator's other TF_VAR_* values, so CI deploys with the same settings (TF_VARS)"
+  type        = string
+  default     = "{}"
+}
+variable "require_review" {
+  description = "`production` waits for a reviewer (the operator). Needs a public repository or a paid GitHub plan"
+  type        = bool
+  default     = true
+}
 variable "create_oidc_provider" {
   description = "false when the account already has token.actions.githubusercontent.com (ops.py detects this)"
   type        = bool
@@ -45,11 +75,19 @@ provider "aws" {
   }
 }
 
+# token: GITHUB_TOKEN, set by ops.py from `gh auth token` for this run only. Without manage_github nothing here calls
+# GitHub (no resource, no data source, no owner to look up), so the stack also plans with no token at all.
+provider "github" {
+  owner = local.gh ? split("/", var.github_repo)[0] : ""
+}
+
 data "aws_caller_identity" "me" {}
 
 locals {
   account = data.aws_caller_identity.me.account_id
   ci      = var.github_repo != ""
+  gh      = local.ci && var.manage_github
+  repo    = local.ci ? split("/", var.github_repo)[1] : ""
   oidc_arn = var.create_oidc_provider ? aws_iam_openid_connect_provider.github[0].arn : (
   "arn:aws:iam::${local.account}:oidc-provider/token.actions.githubusercontent.com")
 }
@@ -124,8 +162,8 @@ resource "aws_iam_role" "github" {
       Principal = { Federated = local.oidc_arn }
       Action    = "sts:AssumeRoleWithWebIdentity"
       Condition = {
-        # only jobs of the `production-plan` and `production` environments (deploy.yml, destroy.yml); ops.py
-        # restricts both to the main branch, so a workflow on another branch or a pull request can never assume it
+        # only jobs of the `production-plan` and `production` environments (deploy.yml, destroy.yml); this stack
+        # restricts both to the main branch (below), so a workflow on another branch or a pull request can never assume it
         StringEquals = {
           "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
         }
@@ -236,6 +274,57 @@ resource "aws_iam_role_policy" "iam_scoped" {
   })
 }
 
+# ---------------------------------------------------------------- GitHub: CI environments and repository variables
+# Industry practice: the CI wiring is code too, so `down --all` leaves nothing behind in GitHub (before, ops.py set
+# these with `gh` and nothing removed them).
+locals {
+  ci_environments = local.gh ? { "production-plan" = false, "production" = var.require_review } : {} # name -> reviewed
+  # the role's ARN is known only after apply: it is merged in, never filtered, so for_each's keys are always known
+  ci_variables = local.gh ? merge({ AWS_ROLE_ARN = aws_iam_role.github[0].arn }, { for k, v in {
+    AWS_REGION    = var.region
+    PROJECT       = var.project
+    ENVIRONMENT   = var.environment
+    ALLOWED_CIDRS = var.allowed_cidrs
+    TF_VARS       = var.tf_vars
+  } : k => v if v != "" }) : {} # GitHub refuses an empty variable
+}
+
+data "github_user" "operator" { # the reviewer of `production`: whoever runs `up` (the `gh` login)
+  count    = local.gh ? 1 : 0
+  username = ""
+}
+
+resource "github_repository_environment" "ci" {
+  for_each    = local.ci_environments
+  repository  = local.repo
+  environment = each.key
+  dynamic "reviewers" {
+    for_each = each.value ? [1] : []
+    content {
+      users = [tonumber(data.github_user.operator[0].id)]
+    }
+  }
+  deployment_branch_policy {
+    protected_branches     = false
+    custom_branch_policies = true
+  }
+}
+
+resource "github_repository_environment_deployment_policy" "main_only" {
+  for_each       = github_repository_environment.ci
+  repository     = local.repo
+  environment    = each.value.environment
+  branch_pattern = "main"
+}
+
+resource "github_actions_variable" "ci" {
+  for_each      = local.ci_variables
+  repository    = local.repo
+  variable_name = each.key
+  value         = each.value
+}
+
 output "state_bucket" { value = aws_s3_bucket.state.bucket }
 output "github_role_arn" { value = local.ci ? aws_iam_role.github[0].arn : "" }
 output "region" { value = var.region }
+output "github_variables" { value = sort(keys(local.ci_variables)) }

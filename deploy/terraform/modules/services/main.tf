@@ -70,6 +70,9 @@ locals {
     console = concat(local.models_read, [
       # the progress of runs still training (live_upload.sh on the VM): the live/ folders only, never a hand-over
       { Effect = "Allow", Action = ["s3:GetObject"], Resource = "${var.models_bucket.arn}/handover/*/live/*" },
+      # the platform's own state (approvals, jobs, change log): restored at start, saved every minute; its prefix only
+      { Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${var.models_bucket.arn}/console-state/*" },
+      { Effect = "Allow", Action = ["kms:GenerateDataKey"], Resource = var.kms_key_arn },
       # the dataset's reference files and validation transactions (the Dataset page, the scoring samples)
       { Effect = "Allow", Action = ["s3:ListBucket"], Resource = var.data_bucket.arn },
       { Effect = "Allow", Action = ["s3:GetObject"], Resource = "${var.data_bucket.arn}/dataset/*" },
@@ -296,23 +299,40 @@ resource "aws_ecs_task_definition" "console" {
   }
   # outputs: the registered runs' small files (reports, metrics, bundle.json), synced from S3 by the sidecar;
   # data: the dataset's reference files (the Dataset page, the scoring samples), synced from the data bucket;
-  # state: the platform's own files (jobs, approvals). All task storage: gone with the task, rebuilt from S3.
+  # state: the platform's own files (jobs, approvals, the change log), restored from s3://<models>/console-state/ before
+  # the platform starts and saved back every 60 s and at stop, so a redeploy or a Spot replacement keeps them.
+  # All task storage: gone with the task, rebuilt from S3.
   volume { name = "outputs" }
   volume { name = "data" }
   volume { name = "state" }
   container_definitions = jsonencode([
+    {
+      # runs once and exits; a failed restore stops the task (ECS starts another) rather than open an empty console
+      # whose saves would then overwrite the history
+      name       = "state-restore"
+      image      = var.aws_cli_image
+      essential  = false
+      entryPoint = ["sh", "-c"]
+      command = [join(" ", ["aws s3 sync \"s3://$BUCKET/console-state/\" /workspace/state/ --exclude '*'",
+      "--include '*.json' --include '*.jsonl' --exclude 'ops/*' --only-show-errors --no-progress"])]
+      environment      = [{ name = "AWS_REGION", value = var.region }, { name = "BUCKET", value = var.models_bucket.name }]
+      mountPoints      = [{ sourceVolume = "state", containerPath = "/workspace/state" }]
+      logConfiguration = local.logs["console"]
+    },
     {
       name       = "outputs-sync"
       image      = var.aws_cli_image
       essential  = false
       entryPoint = ["sh", "-c"]
       # registered runs (models/), runs still training on Hyperstack (handover/<run>/live/) and the dataset's
-      # reference files (dataset/), every 60 s
+      # reference files (dataset/), every 60 s; the platform's state back to console-state/ (never before it is restored)
       command = [templatefile("${path.module}/templates/outputs_sync.sh", {})]
       environment = [{ name = "AWS_REGION", value = var.region }, { name = "BUCKET", value = var.models_bucket.name },
-      { name = "DATA_BUCKET", value = var.data_bucket.name }]
+      { name = "DATA_BUCKET", value = var.data_bucket.name }, { name = "STATE", value = "/workspace/state" }]
       mountPoints = [{ sourceVolume = "outputs", containerPath = "/workspace/outputs" },
-      { sourceVolume = "data", containerPath = "/workspace/data" }]
+        { sourceVolume = "data", containerPath = "/workspace/data" },
+      { sourceVolume = "state", containerPath = "/workspace/state", readOnly = true }]
+      dependsOn        = [{ containerName = "state-restore", condition = "SUCCESS" }]
       logConfiguration = local.logs["console"]
     },
     {
@@ -327,6 +347,7 @@ resource "aws_ecs_task_definition" "console" {
         { sourceVolume = "data", containerPath = "/workspace/data", readOnly = true },
         { sourceVolume = "state", containerPath = "/workspace/state" },
       ]
+      dependsOn        = [{ containerName = "state-restore", condition = "SUCCESS" }]
       healthCheck      = local.http_check["platform"]
       logConfiguration = local.logs["console"]
     },

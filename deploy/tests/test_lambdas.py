@@ -128,6 +128,24 @@ def test_registrar_refuses_paths_outside_the_run(aws):
     assert aws.keys(aws.models, "models/") == []
 
 
+def test_registrar_keeps_the_handover_when_mlflow_fails_so_it_can_register_again(aws, monkeypatch):
+    """Bug: on an MLflow error the registrar deleted handover/<run>/ anyway, so the re-run it advised could not read
+    bundle.json and the run stayed copied but never registered (no Promote button)."""
+    reg = registrar(aws)
+    handover(aws, "argus_m", {"report.json": b"{}", "a.bin": b"1"})
+
+    def down(run, bundle):
+        raise RuntimeError("MLflow registered-models/create: <urlopen error timed out>")
+    monkeypatch.setattr(reg, "_register", down)
+    out = reg.handler({"run": "argus_m"}, None)["results"][0]
+    assert not out["ok"] and "MLflow" in out["error"]
+    assert "handover/argus_m/bundle.json" in aws.keys(aws.models, "handover/")         # kept for the retry
+    assert "NOT registered" in aws.messages(aws.queue)[-1]["Subject"]
+    monkeypatch.setattr(reg, "_register", lambda run, bundle: "MLflow argus version 1")  # MLflow back
+    assert reg.handler({"run": "argus_m"}, None)["results"][0]["ok"]
+    assert aws.keys(aws.models, "handover/") == []
+
+
 def test_registrar_retry_skips_files_already_copied(aws):
     reg = registrar(aws)
     handover(aws, "argus_r", {"a.bin": b"1", "b.bin": b"2"})
@@ -256,8 +274,9 @@ def test_scheduled_run_names_get_the_month(retrain):
 
 
 def test_reaper_deletes_finished_and_overrun_vms_only(retrain, aws):
+    an_hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S")
     FakeHyperstack.vms_now = [
-        {"id": 1, "name": "argus-train-argus-a", "status": "ACTIVE", "created_at": "2099-01-01T00:00:00"},
+        {"id": 1, "name": "argus-train-argus-a", "status": "ACTIVE", "created_at": an_hour_ago},
         {"id": 2, "name": "argus-train-argus-b", "status": "ACTIVE", "created_at": "2000-01-01T00:00:00"},
         {"id": 3, "name": "argus-train-argus-c", "status": "ACTIVE", "created_at": "2099-01-01T00:00:00"},
     ]
@@ -286,6 +305,46 @@ def test_a_setup_error_on_the_vm_is_reported_as_failed_by_its_user_data(retrain)
     assert ud.index("trap ") < ud.index("setup_vm.sh")
 
 
+def test_the_user_data_never_traces_its_commands_so_no_presigned_url_reaches_the_console_log(retrain):
+    """Bug: `set -eux` printed every command, presigned URLs included (the .env with the hand-over key), to the
+    Hyperstack serial console, which anyone with the project's console access can read."""
+    retrain.handler(dict(START), None)
+    ud = FakeHyperstack.created[0]["user_data"]
+    assert "X-Amz-Signature" in ud                                              # the URLs are there...
+    sets = [line for line in ud.splitlines() if line.startswith("set -")]
+    assert sets and not any("x" in s.split()[1] for s in sets), sets            # ...and never echoed
+    assert "set -o xtrace" not in ud and "bash -x" not in ud
+
+
+def test_setup_and_training_start_only_after_cloud_init_has_finished(retrain):
+    """Bug (console run argus_smoke_live): train.sh started its container inside cloud-init; the image's next boot step
+    (disabling nvidia-fabricmanager) reloaded systemd, and the running container lost the GPU ("No CUDA GPUs are
+    available"). Setup and training now run in a systemd unit of their own that first waits for cloud-init."""
+    retrain.handler(dict(START), None)
+    ud = FakeHyperstack.created[0]["user_data"]
+    inner = ud[ud.index("<<'ARGUS_TRAIN'\n"):ud.index("\nARGUS_TRAIN\n")]       # quoted heredoc: written, not run
+    assert inner.index("cloud-init status --wait") < inner.index("setup_vm.sh") < inner.index("train.sh")
+    assert "trap '" in inner and "report_failure.sh argus_202612 $c" in inner   # a setup error still reports FAILED
+    outer = ud.replace(inner, "")
+    commands = "\n".join(line for line in outer.splitlines() if not line.startswith("#")).replace(".argus_train.sh", "")
+    assert "setup_vm.sh" not in commands and "train.sh" not in commands      # nothing starts inside cloud-init
+    launch = next(line.strip() for line in outer.splitlines() if line.strip().startswith("systemd-run "))
+    assert "--unit=argus-train" in launch and "KillMode=process" in launch and launch.endswith(".argus_train.sh")
+    assert outer.index("cat > .argus_train.sh") < outer.index("chown -R ubuntu") < outer.index("systemd-run ")
+    # no systemd (the rehearsal's VM stand-in container): the same script runs in place, its exit code kept
+    assert "if [ -d /run/systemd/system ]" in outer and "  bash /home/ubuntu/argus/.argus_train.sh || exit $?" in outer
+    assert "while sudo -u ubuntu tmux has-session -t train" in inner            # the unit lives as long as training
+
+
+def test_the_console_shows_the_profile_when_the_vm_list_returns_no_labels(retrain):
+    """Bug: the VM list came back without the labels the VM was created with, and the console's Training VMs table
+    showed no profile. The start keeps them in retrain/<run>/meta.json too."""
+    assert retrain.handler({**START, "profile": "smoke", "flavor": "n3-A100x2"}, None)["ok"]
+    FakeHyperstack.vms_now = [{"id": 7, "name": "argus-train-argus-202612", "status": "ACTIVE", "created_at": _ago(1)}]
+    vm = retrain.handler({"action": "status"}, None)["vms"][0]
+    assert (vm["run_name"], vm["profile"], vm["flavor"], vm["resume"]) == ("argus_202612", "smoke", "n3-A100x2", False)
+
+
 def _ago(hours):
     return (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%S")
 
@@ -300,6 +359,16 @@ def test_reaper_deletes_a_vm_that_reported_a_failure_and_mails_its_log_lines(ret
     mail = aws.messages(aws.queue)[-1]
     assert "argus-train-argus-d" in mail["Subject"] and "CUDA out of memory" in mail["Message"]
     assert "handover/argus_d/FAILED" in aws.keys(aws.models, "handover/")       # the record stays
+
+
+def test_reaper_ignores_a_bundle_older_than_the_vm(retrain, aws):
+    """Bug: the reaper took ANY bundle.json of the run's name as "landed", so retraining a name whose earlier hand-over
+    was rejected (kept 14 days) got the fresh VM deleted at the next pass (<= 30 min) and the run was lost."""
+    aws.put(aws.models, "handover/argus_g/bundle.json", b"{}")                       # an earlier, rejected hand-over
+    FakeHyperstack.vms_now = [{"id": 7, "name": "argus-train-argus-g", "status": "ACTIVE",
+                               "created_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S")}]
+    assert retrain.handler({"action": "reap"}, None)["deleted"] == []
+    assert [v["id"] for v in FakeHyperstack.vms_now] == [7]
 
 
 def test_reaper_ignores_a_failure_report_older_than_the_vm(retrain, aws):

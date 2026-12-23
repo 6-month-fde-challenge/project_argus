@@ -113,13 +113,20 @@ def reason_of(body: bytes) -> str:
     return str(a.get("reason") or data.get("reason") or "").strip()
 
 
+# Answered without a sign-in: the container's own health check (ECS, Docker HEALTHCHECK) calls it from inside the task,
+# where no ALB adds a Cognito identity. It returns only {"status": "ok", "service": ...}, no data.
+OPEN_PATHS = frozenset({"/api/v1/health"})
+
+
 def install(app, settings, queue: ApprovalQueue, verifier: AlbCognitoVerifier | None) -> None:
-    """The sign-in middleware: every /api request gets a verified identity (alb-cognito) and a RequestContext."""
+    """The sign-in middleware: every /api request but OPEN_PATHS gets a verified identity (alb-cognito) and a
+    RequestContext."""
 
     @app.middleware("http")
     async def sign_in(request: Request, call_next):
         path = request.url.path
-        if not path.startswith("/api/") or settings.auth != "alb-cognito":
+        if not path.startswith("/api/") or settings.auth != "alb-cognito" or \
+                (request.method == "GET" and path in OPEN_PATHS):
             return await call_next(request)
         body = await request.body()
         replay = request.headers.get(REPLAY_HEADER)

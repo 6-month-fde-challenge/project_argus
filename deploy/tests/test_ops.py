@@ -7,6 +7,7 @@ import argparse
 import io
 import json
 import os
+import subprocess
 import sys
 import tarfile
 import time
@@ -535,3 +536,110 @@ def test_the_code_tarball_never_enters_a_skipped_folder(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "stat", stat)
     with tarfile.open(fileobj=io.BytesIO(code_tar(tmp_path, ("training",))), mode="r:gz") as tar:
         assert tar.getnames() == ["training/argus_ft/x.py"]
+
+
+def fake_deploy(monkeypatch, applies, requests=(), empty=True, left_empty=False):
+    """ops.deploy with plan/apply/the GPU request replaced: `applies` is what each apply does (an exception to raise,
+    or a result), `requests` what each lone GPU request answers (True: placed). `empty`: whether a failed apply leaves
+    the fleet empty (no capacity); `left_empty`: an earlier run left it so. Returns the calls, in order."""
+    calls, results, answers, fleet = [], iter(applies), iter(requests), {"empty": left_empty}
+    monkeypatch.setattr(ops, "plan", lambda c, tag, replace=(): calls.append(
+        "plan -replace" if replace == (ops.GPU_FLEET,) else "plan"))
+
+    def apply(c, wait=True):
+        calls.append("apply")
+        r = next(results)
+        if isinstance(r, BaseException):
+            fleet["empty"] = empty
+            raise r
+        return r
+    monkeypatch.setattr(ops, "apply", apply)
+    monkeypatch.setattr(ops, "gpu_request", lambda c, tag: calls.append("gpu") or next(answers))
+    monkeypatch.setattr(ops, "gpu_fleet_empty", lambda: fleet["empty"])
+    monkeypatch.setattr(ops.time, "sleep", lambda s: None)
+    return calls
+
+
+def test_up_tries_again_while_no_listed_gpu_is_in_stock(monkeypatch):
+    """Bug: g6/g5/g6e.xlarge sold out in turn in both zones; `up` failed and had to be run again by hand, each time
+    for one type in one zone. Now the GPU is asked for again until a host is placed, then the rest is applied."""
+    monkeypatch.setenv("ARGUS_GPU_WAIT_MIN", "60")
+    calls = fake_deploy(monkeypatch, [SystemExit("NO_GPU_CAPACITY"), {"ok": 1}], requests=[False, False, True])
+    assert ops.deploy(object(), "t1") == {"ok": 1}
+    assert calls == ["plan", "apply", "gpu", "gpu", "gpu", "plan", "apply"]
+
+
+def test_up_after_a_run_that_ran_out_of_time_asks_for_the_gpu_again(monkeypatch):
+    """Bug: an `up` stopped while waiting left the fleet empty in the state; the next `up` planned it unchanged, so
+    its postcondition (a host was placed) failed the plan itself before any retry. The first plan now replaces it."""
+    monkeypatch.setenv("ARGUS_GPU_WAIT_MIN", "60")
+    calls = fake_deploy(monkeypatch, [{"ok": 1}], left_empty=True)
+    assert ops.deploy(object(), "t1") == {"ok": 1}
+    assert calls == ["plan -replace", "apply"]
+    calls = fake_deploy(monkeypatch, [SystemExit("NO_GPU_CAPACITY"), {"ok": 1}], requests=[True], left_empty=True)
+    ops.deploy(object(), "t1")
+    assert calls == ["plan -replace", "apply", "gpu", "plan", "apply"]          # after the GPU is placed: a plain plan
+
+
+def test_a_retry_asks_for_the_gpu_alone_not_the_whole_stack(monkeypatch):
+    """Bug: each retry re-ran init, the registries, the images and a whole plan (~3.5 min a round, the GPU asked for
+    5 s of it), so a GPU that freed up for a minute was missed. A retry is now the fleet request alone, every 30 s."""
+    monkeypatch.setenv("ARGUS_GPU_WAIT_MIN", "60")
+    gpu_request = ops.gpu_request
+    calls = fake_deploy(monkeypatch, [SystemExit("NO_GPU_CAPACITY"), {"ok": 1}], requests=[False] * 5 + [True])
+    ops.deploy(object(), "t1")
+    assert calls.count("plan") == 2 and calls.count("gpu") == 6
+    assert ops.GPU_RETRY_S <= 30
+    seen = {}
+    monkeypatch.setattr(ops, "tf_vars", lambda c, tag: ["-var=image_tag=" + tag])
+    monkeypatch.setattr(ops.subprocess, "run", lambda cmd, **k: seen.setdefault("cmd", cmd) and
+                        subprocess.CompletedProcess(cmd, 1, "", "NO_GPU_CAPACITY: AWS has none ..."))
+    assert gpu_request(object(), "t1") is False
+    assert seen["cmd"][2:] == ["apply", "-auto-approve", "-input=false", f"-target={ops.GPU_FLEET}",
+                               f"-replace={ops.GPU_FLEET}", "-var=image_tag=t1"]
+    monkeypatch.setattr(ops.subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, "", ""))
+    assert gpu_request(object(), "t1") is True
+    monkeypatch.setattr(ops.subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 1, "", "denied"))
+    with pytest.raises(SystemExit, match="the GPU request failed"):                   # not a capacity failure: stop
+        gpu_request(object(), "t1")
+
+
+def test_up_does_not_retry_other_failures_or_past_its_wait(monkeypatch):
+    monkeypatch.setenv("ARGUS_GPU_WAIT_MIN", "60")
+    calls = fake_deploy(monkeypatch, [SystemExit("access denied")], empty=False)    # not a capacity failure
+    with pytest.raises(SystemExit, match="access denied"):
+        ops.deploy(object(), "t1")
+    assert calls == ["plan", "apply"]
+    monkeypatch.setenv("ARGUS_GPU_WAIT_MIN", "0")                                   # no time left to wait
+    calls = fake_deploy(monkeypatch, [SystemExit("NO_GPU_CAPACITY")])
+    with pytest.raises(SystemExit):
+        ops.deploy(object(), "t1")
+    assert calls == ["plan", "apply"]
+    monkeypatch.setenv("ARGUS_GPU_WAIT_MIN", "1")                                   # waits, then gives up
+    calls = fake_deploy(monkeypatch, [SystemExit("NO_GPU_CAPACITY")], requests=[False] * 100)
+    clock = iter(range(0, 10_000, 10))
+    monkeypatch.setattr(ops.time, "time", lambda: next(clock))
+    with pytest.raises(SystemExit, match="NO_GPU_CAPACITY"):
+        ops.deploy(object(), "t1")
+    assert calls[:2] == ["plan", "apply"] and set(calls[2:]) == {"gpu"} and "plan" not in calls[2:]
+
+
+def test_an_empty_gpu_fleet_is_told_apart_from_a_placed_one(monkeypatch):
+    shown = {"text": ""}
+    monkeypatch.setattr(ops, "run", lambda cmd, **k: shown["text"])
+    assert not ops.gpu_fleet_empty()                                                # no fleet in the state
+    shown["text"] = 'resource "aws_ec2_fleet" "gpu" {\n    fleet_instance_set = []\n}'
+    assert ops.gpu_fleet_empty()
+    shown["text"] = 'fleet_instance_set = [\n {\n instance_ids = [\n "i-0123456789abcdef0",\n ]\n }\n ]'
+    assert not ops.gpu_fleet_empty()
+
+
+def test_the_quota_check_names_the_gpu_types_this_deploy_may_get(monkeypatch):
+    """Bug: the check said "the g6.xlarge GPU host" while TF_VAR_gpu_instance_type=g5.xlarge was deployed."""
+    for k in ("TF_VAR_gpu_instance_type", "TF_VAR_gpu_instance_types"):
+        monkeypatch.delenv(k, raising=False)
+    assert ops.gpu_types_text("prod") == "g6.xlarge, g5.xlarge, g6e.xlarge"         # environments/prod.tfvars
+    monkeypatch.setenv("TF_VAR_gpu_instance_types", '["g5.xlarge"]')
+    assert ops.gpu_types_text("prod") == "g5.xlarge"
+    monkeypatch.setenv("TF_VAR_gpu_instance_type", "g6e.xlarge")                    # a pin wins
+    assert ops.gpu_types_text("prod") == "g6e.xlarge"

@@ -28,9 +28,14 @@ Actions). Needs: aws, terraform, docker (+ gh for CI wiring).
     python deploy/ops.py user list
     python deploy/ops.py status                   URLs, services, GPU host, active run, alarms
     python deploy/ops.py down [--all] [-y]        destroy EVERYTHING of the stack (empties the locked audit bucket
-                                                  first) [--all: + the bootstrap state bucket and CI role, last]
+                                                  first) [--all: + the bootstrap state bucket, CI role and the
+                                                  repository's CI environments and variables, last]
     python deploy/ops.py audit                    any AWS resource still tagged Project=<project>
 
+GitHub (CI/CD): with `gh` logged in, the bootstrap stack owns the repository's CI environments and Actions variables
+(Terraform, provider integrations/github; the `gh` login is passed as GITHUB_TOKEN for the run only), so `down --all`
+removes them too. GITHUB_REQUIRE_REVIEW=false: `production` without a required reviewer (a private repository on a
+free GitHub plan cannot have one).
 Settings: deploy/terraform/environments/<ENVIRONMENT>.tfvars (reviewed in git) holds an environment's values. The
 environment or the git-ignored .env next to docker-compose.yml adds:
   AWS_REGION (ap-south-1), PROJECT (argus), ENVIRONMENT (prod), GITHUB_REPO (owner/repo, default: the git remote)
@@ -148,6 +153,7 @@ class Ctx:
         self.region, self.project, self.env = a.region, a.project, a.environment
         self.name = f"{self.project}-{self.env}"
         self.repo = a.github_repo
+        self.github_synced = False   # the bootstrap (CI variables) was applied by this command already
         os.environ["AWS_REGION"] = os.environ["AWS_DEFAULT_REGION"] = self.region
         os.environ["TF_VAR_region"], os.environ["TF_VAR_project"], os.environ["TF_VAR_environment"] = \
             self.region, self.project, self.env
@@ -280,7 +286,7 @@ def check(c: Ctx) -> bool:
     if shutil.which("docker") and subprocess.run(["docker", "info"], capture_output=True).returncode != 0:
         bad.append("Docker is not running")
     if shutil.which("gh") and subprocess.run(["gh", "auth", "status"], capture_output=True).returncode == 0:
-        good("GitHub CLI logged in: CI/CD variables will be set")
+        good("GitHub CLI logged in: the bootstrap stack manages the CI environments and variables")
     else:
         warn.append("GitHub CLI not logged in (`gh auth login`): AWS deploys, but CI/CD is not wired to GitHub")
 
@@ -319,7 +325,7 @@ def check(c: Ctx) -> bool:
             bad.append(f"{vpcs}/{quota} VPCs used in {c.region}: raise the quota (this project needs its own VPC)")
         else:
             good(f"VPC quota: {vpcs}/{quota} used; this project adds its own VPC")
-        # G and VT instances (g6.xlarge = 4 vCPU): the on-demand quota is 0 on new accounts
+        # G and VT instances (g6/g5/g6e.xlarge = 4 vCPU each, one shared quota): 0 on new accounts
         if os.getenv("TF_VAR_gpu_host_enabled", "true").lower() != "false":
             spot = os.getenv("TF_VAR_gpu_spot", "false").lower() == "true"
             gq = aws("service-quotas", "get-service-quota", "--service-code", "ec2", "--quota-code",
@@ -328,7 +334,7 @@ def check(c: Ctx) -> bool:
                 bad.append(f"EC2 {'spot' if spot else 'on-demand'} G/VT vCPU quota is {gq} in {c.region}: request 4+ "
                            "(Service Quotas -> EC2 -> Running On-Demand G and VT instances) or set TF_VAR_gpu_host_enabled=false")
             elif gq and gq != "None":
-                good(f"EC2 G/VT vCPU quota {float(gq):.0f} (the g6.xlarge GPU host needs 4)")
+                good(f"EC2 G/VT vCPU quota {float(gq):.0f} (the GPU host needs 4: one of {gpu_types_text(c.env)})")
         if not deployed:
             clashes = []
             if c.name in [a.rsplit("/", 1)[-1] for a in aws("ecs", "list-clusters", "--query", "clusterArns").stdout.split()]:
@@ -385,6 +391,23 @@ def tf_vars(c: Ctx, tag: str | None = None) -> list[str]:
     return [f"-var-file=environments/{c.env}.tfvars"] + [f"-var={k}={v}" for k, v in sorted(over.items())]
 
 
+def gpu_types_text(env: str) -> str:
+    """The GPU types the host may get, as this deploy passes them: TF_VAR_gpu_instance_type (a pin), else
+    TF_VAR_gpu_instance_types, else the environment file's gpu_instance_types (else variables.tf's default)."""
+    if pin := os.getenv("TF_VAR_gpu_instance_type", "").strip():
+        return pin
+    listed = os.getenv("TF_VAR_gpu_instance_types", "")
+    if not listed:
+        values = INFRA / "environments" / f"{env}.tfvars"
+        m = re.search(r"^gpu_instance_types\s*=\s*(\[[^\]]*\])", values.read_text(encoding="utf-8"), re.M) \
+            if values.exists() else None
+        listed = m.group(1) if m else '["g6.xlarge", "g5.xlarge", "g6e.xlarge"]'
+    try:
+        return ", ".join(json.loads(listed))
+    except ValueError:
+        return listed
+
+
 def tf_outputs() -> dict:
     out = run(["terraform", f"-chdir={INFRA}", "output", "-json"], capture=True, check=False, quiet=True)
     try:
@@ -430,10 +453,47 @@ def detect_repo() -> str:
     return m.group(1) if m else ""
 
 
+def boot_state() -> str:
+    """`terraform state list` of the bootstrap ('' before its first apply)."""
+    r = subprocess.run(["terraform", f"-chdir={BOOT}", "state", "list"], capture_output=True, text=True)
+    return r.stdout or ""
+
+
 def owns_oidc() -> bool:
     """True if the GitHub OIDC provider is in the bootstrap state (created by this project)."""
-    r = subprocess.run(["terraform", f"-chdir={BOOT}", "state", "list"], capture_output=True, text=True)
-    return "aws_iam_openid_connect_provider.github" in (r.stdout or "")
+    return "aws_iam_openid_connect_provider.github" in boot_state()
+
+
+def owns_github() -> bool:
+    """True if the bootstrap state holds GitHub resources (CI environments, Actions variables)."""
+    return any(line.startswith(("github_", "data.github_")) for line in boot_state().splitlines())
+
+
+def github_token(c: Ctx) -> str:
+    """The operator's `gh` login, for the bootstrap's GitHub provider: '' in CI (it never runs the bootstrap), without
+    a repository or without `gh auth login`. Never printed, never written to a file."""
+    if os.getenv("GITHUB_ACTIONS") == "true" or not c.repo or not shutil.which("gh"):
+        return ""
+    r = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+class github_login:
+    """GITHUB_TOKEN set for the bootstrap's Terraform commands only (the GitHub provider reads it), then removed."""
+    def __init__(self, token: str):
+        self.token, self.before = token, None
+
+    def __enter__(self):
+        self.before = os.environ.get("GITHUB_TOKEN")
+        if self.token:
+            os.environ["GITHUB_TOKEN"] = self.token
+        return self
+
+    def __exit__(self, *exc):
+        if self.before is None:
+            os.environ.pop("GITHUB_TOKEN", None)
+        else:
+            os.environ["GITHUB_TOKEN"] = self.before
 
 
 def bucket_exists(name: str) -> bool:
@@ -458,66 +518,80 @@ def boot_backend(c: Ctx, remote: bool) -> None:
             (BOOT / f).unlink(missing_ok=True)
 
 
-def boot_vars(c: Ctx, create_oidc: bool) -> list[str]:
-    return [f"-var=project={c.project}", f"-var=region={c.region}", f"-var=github_repo={c.repo}",
-            f"-var=create_oidc_provider={'true' if create_oidc else 'false'}"]
+def boot_vars(c: Ctx, create_oidc: bool, manage_github: bool = False) -> list[str]:
+    """The bootstrap's values. With manage_github, also what CI deploys with (the repository variables): the allow-list
+    and TF_VARS of this machine, so the next push never redeploys with older ones. No secret goes to GitHub."""
+    tf = lambda v: "true" if v else "false"  # noqa: E731
+    out = [f"-var=project={c.project}", f"-var=region={c.region}", f"-var=github_repo={c.repo}",
+           f"-var=create_oidc_provider={tf(create_oidc)}", f"-var=manage_github={tf(manage_github)}"]
+    if manage_github:
+        out += [f"-var=environment={c.env}", f"-var=allowed_cidrs={json.dumps(allowed_cidrs())}",
+                f"-var=tf_vars={json.dumps(saved_tf_vars())}",
+                f"-var=require_review={tf(os.getenv('GITHUB_REQUIRE_REVIEW', 'true').lower() != 'false')}"]
+    return out
+
+
+GITHUB_VARIABLES = ("AWS_ROLE_ARN", "AWS_REGION", "PROJECT", "ENVIRONMENT", "ALLOWED_CIDRS", "TF_VARS")
+CI_ENVIRONMENTS = ("production-plan", "production")   # the deploy role trusts only these (bootstrap/main.tf)
+
+
+def adopt_github(c: Ctx, args: list[str]) -> None:
+    """Earlier versions set the CI variables and environments with `gh`, outside Terraform: what already exists in the
+    repository is imported into the bootstrap state once (creating it again would fail), then Terraform owns it."""
+    state, repo = boot_state(), c.repo.split("/")[1]
+
+    def adopt(address: str, ident: str) -> None:
+        if address not in state:
+            run(["terraform", f"-chdir={BOOT}", "import", "-input=false", *args, address, ident], check=False)
+
+    for name in GITHUB_VARIABLES:
+        if subprocess.run(["gh", "variable", "get", name, "-R", c.repo], capture_output=True).returncode == 0:
+            adopt(f'github_actions_variable.ci["{name}"]', f"{repo}:{name}")
+    for env in CI_ENVIRONMENTS:
+        if subprocess.run(["gh", "api", f"repos/{c.repo}/environments/{env}"], capture_output=True).returncode != 0:
+            continue
+        adopt(f'github_repository_environment.ci["{env}"]', f"{repo}:{env}")
+        policy = run(["gh", "api", f"repos/{c.repo}/environments/{env}/deployment-branch-policies", "--jq",
+                      '.branch_policies[] | select(.name == "main") | .id'], capture=True, check=False, quiet=True)
+        if policy.isdigit():
+            adopt(f'github_repository_environment_deployment_policy.main_only["{env}"]', f"{repo}:{env}:{policy}")
 
 
 # ------------------------------------------------------------------ bootstrap + GitHub
+GH_LOGIN_NEEDED = ("the bootstrap stack holds this repository's CI environments and variables: log in to GitHub "
+                   "(`gh auth login`) and run the command again, so Terraform can {} them")
+
+
 def bootstrap(c: Ctx) -> dict:
-    log("Bootstrap: Terraform state bucket + GitHub Actions OIDC deploy role")
+    """The state bucket, the GitHub OIDC deploy role and, with `gh` logged in, the GitHub side of CI/CD: the two
+    environments (main only, `production` waits for a reviewer) and the Actions variables, as code like the
+    rest of the stack, so `down --all` removes them. Local runs only: CI never applies the bootstrap."""
+    log("Bootstrap: Terraform state bucket + GitHub Actions OIDC deploy role + the repository's CI settings")
     remote = bucket_exists(c.state_bucket)
     boot_backend(c, remote)
     providers = run(["aws", "iam", "list-open-id-connect-providers", "--output", "json"], capture=True, quiet=True)
     create = owns_oidc() or "token.actions.githubusercontent.com" not in providers  # never take over someone else's
-    run(["terraform", f"-chdir={BOOT}", "apply", "-auto-approve", "-input=false", *boot_vars(c, create)])
+    token = github_token(c)
+    if not token and owns_github():
+        sys.exit(GH_LOGIN_NEEDED.format("update"))   # without the login Terraform would plan to remove them
+    args = boot_vars(c, create, manage_github=bool(token))
+    with github_login(token):
+        if token:
+            adopt_github(c, args)
+        run(["terraform", f"-chdir={BOOT}", "apply", "-auto-approve", "-input=false", *args])
+    c.github_synced = True
     if not remote:
         log(f"The bootstrap's state -> s3://{c.state_bucket}/{c.project}/bootstrap/ (the bucket it just created)")
         boot_backend(c, True)
     out = {k: v["value"] for k, v in json.loads(run(["terraform", f"-chdir={BOOT}", "output", "-json"],
                                                     capture=True, quiet=True)).items()}
-    if out.get("github_role_arn"):
-        protect_environment(c)
-        sync_github(c, {"AWS_ROLE_ARN": out["github_role_arn"], "AWS_REGION": c.region, "PROJECT": c.project,
-                        "ENVIRONMENT": c.env})
+    if out.get("github_variables"):
+        print(f"  GitHub repo {c.repo}: environments {', '.join(CI_ENVIRONMENTS)} (main only) and variables "
+              f"{', '.join(out['github_variables'])}")
+    elif c.repo:
+        print("  gh not logged in: the repository's CI environments and variables were not set (`gh auth login`, "
+              "then `python deploy/ops.py bootstrap`)")
     return out
-
-
-# the deploy role trusts only these GitHub environments: one plans (builds images, saves the plan), one applies it
-CI_ENVIRONMENTS = {"production-plan": False, "production": True}   # name -> needs a reviewer's approval
-
-
-def protect_environment(c: Ctx) -> None:
-    """Both environments deploy from main only; `production` also waits for a reviewer (the operator who ran `up`),
-    who approves the plan the `production-plan` job printed. Required reviewers need a public repository or a paid
-    GitHub plan: without them the apply runs right after the plan."""
-    if not c.repo or not shutil.which("gh"):
-        print("  gh not available: in Settings -> Environments, restrict `production-plan` and `production` to the "
-              "main branch, and add a required reviewer to `production`")
-        return
-    me = run(["gh", "api", "user", "--jq", ".id"], capture=True, check=False, quiet=True)
-    for env, reviewed in CI_ENVIRONMENTS.items():
-        log(f"GitHub repo {c.repo}: environment `{env}` deploys from main only"
-            + (", after a reviewer approves" if reviewed else ""))
-        body = {"deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True}}
-        if reviewed and me.isdigit():
-            body["reviewers"] = [{"type": "User", "id": int(me)}]
-        run(["gh", "api", "-X", "PUT", f"repos/{c.repo}/environments/{env}", "--input", "-"], check=False,
-            input_=json.dumps(body), capture=True, quiet=True)
-        run(["gh", "api", "-X", "POST", f"repos/{c.repo}/environments/{env}/deployment-branch-policies",
-             "-f", "name=main", "-f", "type=branch"], check=False, quiet=True, capture=True)  # exists already: fine
-
-
-def sync_github(c: Ctx, extra: dict | None = None) -> None:
-    """The settings CI deploys with - allow-list, TF_VARS - set to what this machine just used, so the next push never
-    redeploys with older ones. Local runs only: CI cannot (and must not) write them. No secret goes to GitHub."""
-    if os.getenv("GITHUB_ACTIONS") == "true" or not c.repo or not shutil.which("gh"):
-        return
-    log(f"GitHub repo {c.repo}: Actions variables")
-    for k, v in {**(extra or {}), "ALLOWED_CIDRS": json.dumps(allowed_cidrs()),
-                 "TF_VARS": json.dumps(saved_tf_vars())}.items():
-        if v:
-            run(["gh", "variable", "set", k, "--body", v, "-R", c.repo], check=False)
 
 
 # ------------------------------------------------------------------ images, code, datasets, secrets
@@ -665,10 +739,11 @@ def handover_env(c: Ctx, write: bool) -> None:
 
 
 # ------------------------------------------------------------------ deploy: plan -> (review) -> apply
-def plan(c: Ctx, tag: str, plan_file: Path = PLAN) -> dict:
+def plan(c: Ctx, tag: str, plan_file: Path = PLAN, replace: tuple[str, ...] = ()) -> dict:
     """Everything a plan needs, then the plan itself, saved. The registries come first (one targeted apply, a no-op
     once they exist) because the services name images that must be in ECR. Writes plan_file and plan_file.json (the
-    plan as JSON: what Checkov scans and the summary reads). Returns the counts of the planned changes."""
+    plan as JSON: what Checkov scans and the summary reads). Returns the counts of the planned changes.
+    replace: resource addresses planned as replaced (-replace): the GPU fleet an earlier run left empty."""
     preflight()
     os.environ["TF_VAR_allowed_cidrs"] = json.dumps(allowed_cidrs())
     tf_init(c)
@@ -677,7 +752,8 @@ def plan(c: Ctx, tag: str, plan_file: Path = PLAN) -> dict:
          *tf_vars(c, tag)])
     build_push(c, tag)
     log(f"terraform plan -> {plan_file.relative_to(ROOT)}")
-    run(["terraform", f"-chdir={INFRA}", "plan", "-input=false", f"-out={plan_file}", *tf_vars(c, tag)])
+    run(["terraform", f"-chdir={INFRA}", "plan", "-input=false", f"-out={plan_file}",
+         *[f"-replace={r}" for r in replace], *tf_vars(c, tag)])
     shown = run(["terraform", f"-chdir={INFRA}", "show", "-json", plan_file], capture=True, quiet=True)
     plan_file.with_suffix(".json").write_text(shown, encoding="utf-8")
     counts = plan_counts(json.loads(shown))
@@ -728,20 +804,82 @@ def apply(c: Ctx, plan_file: Path = PLAN, wait: bool = True) -> dict:
                            "--services", *out["services"]]).returncode != 0:
             print("  (not stable yet: `python deploy/ops.py status`)")
     summary(out)
-    sync_github(c)
+    if not c.github_synced and github_token(c):   # '' in CI: it never applies the bootstrap
+        bootstrap(c)   # the CI variables follow this machine's allow-list and TF_VARS (`up` applied them already)
     return out
 
 
+GPU_FLEET = "module.gpu_host.aws_ec2_fleet.gpu[0]"
+GPU_RETRY_S = 30
+
+
+def gpu_fleet_empty() -> bool:
+    """True when the GPU fleet is in the state without an instance: AWS had none of gpu_instance_types in stock in
+    the host's subnets (the fleet's postcondition failed the apply). Any other failure leaves this False."""
+    shown = run(["terraform", f"-chdir={INFRA}", "state", "show", "-no-color", GPU_FLEET],
+                capture=True, check=False, quiet=True)
+    return bool(shown) and not re.search(r'"i-[0-9a-f]{8,17}"', shown)
+
+
+def gpu_request(c: Ctx, tag: str) -> bool:
+    """One more GPU fleet request and nothing else: a targeted apply that replaces the empty fleet (with only what it
+    depends on, all in place already: launch template, network, IAM). About 20 s, where a whole plan + apply round
+    takes minutes. True when AWS placed a host; False when none of the listed types was in stock; any other failure
+    stops (SystemExit, with Terraform's output)."""
+    cmd = ["terraform", f"-chdir={INFRA}", "apply", "-auto-approve", "-input=false", f"-target={GPU_FLEET}",
+           f"-replace={GPU_FLEET}", *tf_vars(c, tag)]
+    r = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True)
+    if r.returncode == 0:
+        return True
+    if "NO_GPU_CAPACITY" in (r.stdout or "") + (r.stderr or ""):
+        return False
+    sys.stderr.write((r.stderr or "") + (r.stdout or ""))
+    sys.exit(f"the GPU request failed ({r.returncode}): {' '.join(cmd[:4])} ...")
+
+
+def wait_for_gpu(c: Ctx, tag: str, deadline: float) -> None:
+    """Ask AWS for the GPU host again every GPU_RETRY_S seconds (the fleet request alone) until one is placed, or stop
+    at the deadline."""
+    until = time.strftime("%H:%M", time.localtime(deadline))
+    log(f"No GPU in stock in any listed type and zone: asking again every {GPU_RETRY_S} s, the GPU request alone "
+        f"(until {until}; ARGUS_GPU_WAIT_MIN sets how long)")
+    tries = 0
+    while time.time() + GPU_RETRY_S <= deadline:
+        time.sleep(GPU_RETRY_S)
+        tries += 1
+        if gpu_request(c, tag):
+            log(f"GPU host placed (request {tries}): now the rest of the stack")
+            return
+        print(f"  {time.strftime('%H:%M:%S')} request {tries}: none in stock", flush=True)
+    sys.exit(f"NO_GPU_CAPACITY: no listed GPU came into stock until {until}: run python deploy/ops.py up again later "
+             "(ARGUS_GPU_WAIT_MIN sets how long it waits)")
+
+
 def deploy(c: Ctx, tag: str, wait: bool = True) -> dict:
-    """Plan, then apply that plan: what an operator runs by hand (CI runs the two apart, with a review between)."""
-    plan(c, tag)
-    return apply(c, wait=wait)
+    """Plan, then apply that plan: what an operator runs by hand (CI runs the two apart, with a review between).
+    GPUs sell out (Capacity Plan: the serving GPU): when AWS has none of the listed types in stock in either zone, the
+    apply fails on the GPU fleet and the rest stays applied. Then only the GPU request is sent again, every
+    GPU_RETRY_S seconds until ARGUS_GPU_WAIT_MIN (default 60) minutes have passed, so a GPU that frees up is taken
+    within seconds; once one is placed, a whole plan + apply brings up the rest (the services that wait on it)."""
+    deadline = time.time() + float(os.getenv("ARGUS_GPU_WAIT_MIN", "60")) * 60
+    # An earlier `up` that ran out of time left the fleet empty in the state: its postcondition would fail the plan
+    # itself, so the first plan asks for the GPU again.
+    replace: tuple[str, ...] = (GPU_FLEET,) if gpu_fleet_empty() else ()
+    while True:
+        plan(c, tag, replace=replace)
+        replace = ()
+        try:
+            return apply(c, wait=wait)
+        except SystemExit:
+            if not gpu_fleet_empty() or time.time() + GPU_RETRY_S > deadline:
+                raise
+        wait_for_gpu(c, tag, deadline)
 
 
 def summary(out: dict) -> None:
     log("ARGUS on AWS")
     for k in ("console_url", "mlflow_url", "stream_api_docs", "cloudwatch_dashboard", "gpu_instance_id",
-              "model_bucket", "audit_bucket", "retrain_function"):
+              "gpu_instance_type", "model_bucket", "audit_bucket", "retrain_function"):
         if out.get(k):
             print(f"  {k:22s} {out[k]}")
     print("  Next: python deploy/ops.py user add <email> mlops   (console login: password + authenticator app)\n"
@@ -958,11 +1096,16 @@ def down(c: Ctx, all_: bool = False, yes: bool = False) -> None:
     else:
         print(f"state bucket {c.state_bucket} not found: the main stack is already gone")
     if all_:
-        log("Destroying the bootstrap stack (state bucket + CI role), last")
+        log("Destroying the bootstrap stack (state bucket, CI role, the repository's CI environments and "
+            "variables), last")
         if remote or (BOOT / "terraform.tfstate").exists():
             boot_backend(c, remote=False)  # the state leaves the bucket first: the bucket is destroyed with it
-            run(["terraform", f"-chdir={BOOT}", "destroy", "-auto-approve", "-input=false",
-                 *boot_vars(c, owns_oidc())])
+            token = github_token(c)
+            if not token and owns_github():
+                sys.exit(GH_LOGIN_NEEDED.format("remove"))   # the main stack is gone; rerun `down --all` after login
+            with github_login(token):
+                run(["terraform", f"-chdir={BOOT}", "destroy", "-auto-approve", "-input=false",
+                     *boot_vars(c, owns_oidc(), manage_github=bool(token))])
             for f in (BOOT_LOCAL, BOOT / "terraform.tfstate", BOOT / "terraform.tfstate.backup"):
                 f.unlink(missing_ok=True)
         else:

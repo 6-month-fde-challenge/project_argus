@@ -117,7 +117,7 @@ module "gpu_host" {
   name               = local.name
   region             = var.region
   enabled            = var.gpu_host_enabled
-  instance_type      = var.gpu_instance_type
+  instance_types     = var.gpu_instance_type != "" ? [var.gpu_instance_type] : var.gpu_instance_types
   serving            = var.gpu_serving
   spot               = var.gpu_spot
   ami_id             = var.gpu_ami_id
@@ -125,7 +125,7 @@ module "gpu_host" {
   vllm_image         = var.vllm_image
   serving_config     = var.serving_config
   drift_time         = var.drift_time
-  subnet_id          = module.network.app_subnet_ids[0]
+  subnet_ids         = var.gpu_zone_index == null ? module.network.app_subnet_ids : [module.network.app_subnet_ids[var.gpu_zone_index]]
   assign_public_ip   = module.network.assign_public_ip
   security_group_id  = module.network.security_group_ids["gpu"]
   egress_ready       = module.network.egress_ready

@@ -51,7 +51,7 @@ takes the same solution to real infrastructure (Plan D):
 | Where | What | Notes |
 |---|---|---|
 | Hyperstack VM (n3-A100x1 by default; x2 / x4 on request) | `training` image: the argus_ft ladder for `PROFILE=prod` (configs/prod.yaml), `smoke` (the test profile) or another profile of `training/configs/` | created per run, deleted after it (`pipeline` always deletes unless `KEEP_VM=1`; it keeps the VM, loudly, only if the run would otherwise be lost). With 2+ GPUs independent stages run side by side |
-| AWS EC2 g6.xlarge (NVIDIA L4 24 GB), public subnet, no inbound from the internet | Docker Compose: `scoring` (Fraud Model API), `vllm-scorer` (the run's FP8 scorer), `explainer` (AWQ), `redis` | Deep Learning AMI; builds `argus-training` / `argus-scoring` from the code tarball in S3; syncs `s3://…-models/models/` every 5 min; daily drift job (`argus_api.drift --publish`) |
+| AWS EC2, the first of g6.xlarge (NVIDIA L4 24 GB), g5.xlarge (A10G 24 GB), g6e.xlarge (L40S 48 GB) in stock, public subnet, no inbound from the internet | Docker Compose: `scoring` (Fraud Model API), `vllm-scorer` (the run's FP8 scorer), `explainer` (AWQ), `redis` | Deep Learning AMI; builds `argus-training` / `argus-scoring` from the code tarball in S3; syncs `s3://…-models/models/` every 5 min; daily drift job (`argus_api.drift --publish`) |
 | AWS Fargate | `console` (frontend nginx + platform + an S3 sync sidecar), `mlflow`, `stream` | console and MLflow on Fargate Spot; the stream on-demand |
 | AWS managed | WAF, ALB + ACM, Cognito, RDS PostgreSQL 17 (db.t4g.micro: databases `mlflow` and `argus_data`), Kinesis ×2, Firehose, S3 ×4, KMS, Secrets Manager, SSM, ECR ×4, Lambda ×4, EventBridge Scheduler, SNS, CloudWatch | everything in Terraform state, everything destroyed by `down` |
 | Laptop | `training/outputs/<run>` copies of every run trained from this machine (S4a); `deploy/ops.py`, `deploy/hyperstack/hs.py` | the only place a model survives a full destroy (a run started from the AWS console, S4b, has no laptop copy) |
@@ -101,7 +101,7 @@ tier are left out (all small at test traffic).
 
 | Item | Size | ≈ USD / hour while up |
 |---|---|---|
-| GPU host | g6.xlarge on-demand (`gpu_spot = true`: ~60% less, may be interrupted) | 1.00 |
+| GPU host | g6.xlarge on-demand (g5.xlarge: about US$ 1.21 / h when it is the one in stock) (`gpu_spot = true`: ~60% less, may be interrupted) | 1.00 |
 | GPU host disk | 150 GB gp3 | 0.02 |
 | Fargate | stream 0.5 vCPU / 1 GB on-demand; console + MLflow 0.5 vCPU / 1 GB each on Spot | 0.05 |
 | Load balancer | ALB + ~1 LCU | 0.03 |
@@ -166,7 +166,9 @@ for 7 days (the AWS minimum; free in that state). Only a COMPLIANCE-mode audit l
   environments use the same key; the VPC's traffic is recorded in flow logs; the default security group allows nothing.
 - CI: GitHub OIDC role, usable only by the `production-plan` (builds, plans) and `production` (applies after a
   reviewer's approval) environments, both restricted to `main`. The role may use only the stack's services, only in
-  the stack's region, and IAM only for names starting with `<project>-`.
+  the stack's region, and IAM only for names starting with `<project>-`. Those environments and the repository
+  variables CI reads are Terraform resources of the bootstrap stack (provider `integrations/github`, with the
+  operator's `gh` login for the run only, never stored), so `down --all` removes them like the rest.
 - Checked on every push by Checkov (`bridgecrew/checkov`, pinned): 0 failed checks; each deliberate exception carries
   its reason in the code (`#checkov:skip=<id>:<reason>`), and the plan job scans the saved plan again.
 
@@ -342,7 +344,13 @@ The retrain Lambda creates these VMs: from the console (Launch → *Train on Hyp
 retrain start --profile prod [--flavor F] [--set k=v ...] [--resume]`, or on a schedule. **Scheduled retraining**
 (`TF_VAR_retrain_enabled=true`, then `python deploy/ops.py deploy`, which also copies the Hyperstack key to
 `<name>/training`): EventBridge starts the Lambda monthly (`argus_<yyyymm>`) and quarterly (`argus_<yyyymm>_q`). The VM
-gets a cloud-init script that trains and uploads; the reaper (every 30 min) deletes the VM once `bundle.json` landed,
+gets a cloud-init script that trains and uploads. It only downloads (code, dataset, `.env`, through presigned links it
+never prints), then hands setup and training to a systemd unit of their own (`argus-train`) that waits for cloud-init
+to finish: the image's last boot steps (on Hyperstack, disabling `nvidia-fabricmanager`) reload systemd, and a reload
+cuts a running container off the GPU. `setup_vm.sh` adds NVIDIA's `/dev/char` symlinks (a container then keeps the GPU
+across a reload) and stops the automatic-update timers. Without systemd (the local rehearsal's VM container) the same
+script runs in place. The run's profile, machine and resume flag are kept in `retrain/<run>/meta.json` as well (the VM
+list does not return the labels) and deleted with the VM's `.env`. The reaper (every 30 min) deletes the VM once `bundle.json` landed,
 once the VM reported a failure (`handover/<run>/FAILED`: exit code + the last 100 log lines, e-mailed with the alert),
 or after `training_max_hours` (30). These VMs accept no SSH: the `FAILED` file and the e-mail show why a run failed.
 One training VM at a time.
@@ -549,11 +557,17 @@ calls the real API. On AWS none of these is set.
       MLflow UI is picked up by the GPU host's `promote()` within 5 minutes (it reaches MLflow's Cloud Map name on 5000:
       rule `gpu-mlflow`) and the version shows the `promotion` tag. (Rehearsed on Floci only with `test` runs, which
       are refused; the success path is covered by Floci tests: `platform/tests/test_aws_serving.py`,
-      `deploy/tests/test_promote.py`.)
+      `deploy/tests/test_promote.py`.) Confirmed 2026-12-23 for Registry → *Promote* with two signed-in users: the
+      GPU host installed the `candidate` and serves it; the MLflow-UI alias path is not yet confirmed.
 - [ ] Registry → *Register again* invokes the registrar asynchronously and the hand-over leaves the waiting list.
-- [ ] Launch → *Train on Hyperstack* from the real console: the retrain Lambda creates the VM through the real
-      Hyperstack API (rehearsed against a stand-in) and the run appears live on Runs.
-- [ ] ALB → Cognito sign-in with the self-signed certificate; the platform reads the groups. (The load balancer calls
+- [x] Launch → *Train on Hyperstack* from the real console: the retrain Lambda creates the VM through the real
+      Hyperstack API (rehearsed against a stand-in) and the run appears live on Runs. Confirmed 2026-12-23: a `smoke`
+      run on n3-L40x1 trained all 17 stages, live on Runs, handed over, registered (MLflow version, status `test`,
+      Promote refused), and the reaper deleted the VM. The first attempt had failed at its first stage (`No CUDA GPUs
+      are available`: the image's boot reloaded systemd after training had started); training now waits for
+      cloud-init ([section 5](#training-started-from-aws-the-console-or-the-schedule)).
+- [x] ALB → Cognito sign-in with the self-signed certificate; the platform reads the groups. Confirmed 2026-12-23
+      (two users, `mlops` + `approver`, MFA). (The load balancer calls
       Cognito's token endpoint itself: its group allows HTTPS out for that, rule "HTTPS to the Cognito login endpoints".)
 - [ ] WAF: the managed rule groups allow the console's normal use (rule drafts, approvals; the body-size rule only
       counts) and the rate limit blocks a flood from one address; blocked requests appear in `aws-waf-logs-<name>`.
@@ -564,8 +578,16 @@ calls the real API. On AWS none of these is set.
 - [ ] The first `ops.py up` moves the bootstrap's state into the state bucket (`argus/bootstrap/terraform.tfstate`),
       and a push to `main` stops at the `production` environment until the reviewer approves the plan.
 - [ ] The BLOCK-rate anomaly alarm on a metric-math expression (it needs about a day of traffic to learn).
-- [ ] The GPU instance type is offered in the zone of the first private subnet (the quota alone is not enough):
-      `aws ec2 describe-instance-type-offerings --location-type availability-zone --filters Name=instance-type,Values=<gpu_instance_type> --region ap-south-1`.
+- [x] At least one of `gpu_instance_types` is offered in one of the two zones (the quota alone is not enough).
+      Confirmed 2026-12-23: Mumbai had no g6.xlarge for hours; the retries got a g5.xlarge (A10G) in ap-south-1a,
+      which served a HYBRID run (XGBoost scorer + AWQ explainer, about 10 GB of GPU memory). To check offerings:
+      `aws ec2 describe-instance-type-offerings --location-type availability-zone --filters Name=instance-type,Values=g6.xlarge,g5.xlarge,g6e.xlarge --region ap-south-1`.
+      Offered is not in stock: one instant EC2 Fleet request asks for every listed type in both zones, and while
+      none is in stock `ops.py up` asks for the GPU host alone again every 30 s (`ARGUS_GPU_WAIT_MIN`, default 60
+      minutes), then builds the rest of the stack. Spot is not used (the account's policy refuses it).
+- [ ] Never approve a plan (CI or local) that replaces or destroys `module.gpu_host` while the host serves: a
+      replacement deletes the running host before AWS is asked for a new one. A change to its user data, launch
+      template, `gpu_instance_types` order or `gpu_serving` replaces it.
       The subnets use the region's own zones only (never an opted-in Local Zone).
 - [ ] The vLLM image (`vllm_image`) runs on the Deep Learning AMI's NVIDIA driver (its CUDA version), with the flags
       the GPU host passes (`--convert classify`, the pooler config): the same tag runs on this machine's GPU.
@@ -576,8 +598,9 @@ calls the real API. On AWS none of these is set.
       raise `gpu_root_gb`).
 - [ ] A brand-new account's first `ops.py up` may stop on IAM propagation or "unable to assume the ECS service-linked
       role": run it again (Terraform continues where it stopped).
-- [ ] `ops.py down`: the network interfaces of the Lambdas in the VPC take 20-40 minutes to be released, so
-      `terraform destroy` waits on their security groups and subnets; that is AWS, not a hang.
+- [x] `ops.py down`: the network interfaces of the Lambdas in the VPC take 20-40 minutes to be released, so
+      `terraform destroy` waits on their security groups and subnets; that is AWS, not a hang. Seen on 2026-12-23:
+      four Lambda interfaces (dataset, registrar) held the private subnets after the functions were gone.
 - [ ] The first real `ops.py down --all`: the audit bucket empties (GOVERNANCE only), `terraform destroy` completes,
       `ops.py audit` lists nothing, the KMS key shows "pending deletion" (7 days, no cost) and no ARGUS VM is left.
 
@@ -598,5 +621,11 @@ calls the real API. On AWS none of these is set.
 | A run failed half way | resume it ([section 5](#resume-a-failed-run)): `hs.py pipeline --profile P --run-name R --resume` / console Launch → Runs to resume |
 | "unknown override" before a VM starts | the key is not a setting of that profile: check `training/configs/<profile>.yaml` (and `base.yaml`) |
 | `down` leaves the audit bucket | a COMPLIANCE lock: it cannot be deleted before the retention ends (by design) |
+| `down` repeats `Still destroying...` on subnets / security groups, or stops with `DependencyViolation` | the deleted Lambdas' network interfaces: AWS frees them after 20-40 minutes. Wait, or run `down` again later (it deletes only what is left) |
+| `up` / `plan` on Windows: `docker login` → `The stub received bad data` | the ECR token (long with an assumed role or SSO) does not fit the Windows Credential Manager: a Docker config of its own with `credHelpers` for the registry ([SETUP.md, E2](../SETUP.md#e2-check-then-bring-it-up)) |
+| Console training: `No CUDA GPUs are available` at the first GPU stage (`Can't initialize NVML` before it) | a systemd reload while training ran. The retrain Lambda waits for cloud-init now ([section 5](#training-started-from-aws-the-console-or-the-schedule)); with older code deployed: `ops.py deploy`, then resume the run |
+| Console training: VM ACTIVE, nothing on Runs | Hyperstack console → the VM → Console Logs (`[argus]` lines; setup itself logs to `/var/log/argus-train.log` and the journal of unit `argus-train`); a setup error writes `handover/<run>/FAILED` |
+| Console: Training VMs shows no profile | a VM started by older code (no `retrain/<run>/meta.json`); later starts show it |
+| Console: System page shows the vLLM scorer down | a HYBRID run (XGBoost scorer in-process): by design; health shows `scorer: ok` |
 | `hs.py handover` says `upload failed (3 attempts)` | the network or this machine dropped the upload three times: run the same `hs.py handover <run>` again; it sends only what is missing, and `bundle.json` (the registrar's trigger) goes last |
 | Rehearsal: `Cannot allocate memory` in the hand-over, or the emulator exits 137 | the Docker VM is full (both vLLM servers + the stack + a ~3 GB upload): the stream needs only the scorer, so `docker compose stop explainer` before `aws-local up`, or give Docker more memory (WSL: `memory=` in `%UserProfile%\.wslconfig`). The emulator keeps S3 objects on disk, not in memory |

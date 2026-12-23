@@ -29,6 +29,9 @@ ok "disk for the repo ($ROOT): ${FREE_GB} GB free"
 step "2/5 Docker, NVIDIA Container Toolkit, tmux"
 SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
 APT="$SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600"
+# no automatic package updates on a training VM: an upgrade mid-run reloads systemd, which cuts a running container off
+# the GPU. Stopped, not disabled: disabling reloads systemd itself, and the VM lives for one run only.
+$SUDO systemctl stop apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
 need=(); for p in tmux curl ca-certificates gnupg python3; do dpkg -s "$p" >/dev/null 2>&1 || need+=("$p"); done
 [ ${#need[@]} -eq 0 ] || { $APT update -y && $APT install -y "${need[@]}"; }
 if ! command -v docker >/dev/null || ! docker compose version >/dev/null 2>&1; then
@@ -42,6 +45,11 @@ if ! dpkg -s nvidia-container-toolkit >/dev/null 2>&1; then
   $APT update -y && $APT install -y nvidia-container-toolkit
   $SUDO nvidia-ctk runtime configure --runtime=docker && $SUDO systemctl restart docker
 fi
+# NVIDIA's fix for "Failed to initialize NVML" / "No CUDA GPUs are available" after a systemd daemon-reload (Docker's
+# systemd cgroup driver): /dev/char symlinks for the NVIDIA devices let a running container keep the GPU. Seen on a
+# console-started VM: the image's boot steps disabled nvidia-fabricmanager just after training had started.
+$SUDO nvidia-ctk system create-dev-char-symlinks --create-all >/dev/null 2>&1 \
+  || info "nvidia-ctk could not create /dev/char symlinks (an older toolkit): a systemd reload during training may cut the GPU"
 id -nG "$USER" | grep -qw docker || { $SUDO usermod -aG docker "$USER"; info "added $USER to the docker group (new SSH sessions use docker without sudo)"; }
 if docker info >/dev/null 2>&1; then DOCKER="docker"; else DOCKER="sudo docker"; fi
 DOCKER_ROOT=$($DOCKER info --format '{{.DockerRootDir}}')

@@ -127,8 +127,14 @@ def register(run: str) -> dict:
     total = sum(int(f["bytes"]) for f in files)
     try:
         reg = _register(run, bundle)
-    except Exception as e:  # noqa: BLE001 - the copy succeeded; registration can be retried with a manual invoke
-        reg = f"MLflow registration FAILED ({e}); re-run: aws lambda invoke ... --payload '{{\"run\": \"{run}\"}}'"
+    except Exception as e:  # noqa: BLE001 - the files are copied; only the MLflow entry is missing
+        # the hand-over stays: a retry reads its bundle.json (copies already made are skipped by their sha256), from
+        # the console (Registry: register again) or `python deploy/ops.py register <run>`
+        _notify(f"ARGUS run NOT registered in MLflow: {run}",
+                f"{len(files)} files verified and copied to s3://{BUCKET}/models/{run}/, but MLflow refused or was "
+                f"unreachable: {e}. The hand-over is kept: register it again from the console (Registry) or with "
+                f"python deploy/ops.py register {run}.")
+        return {"ok": False, "run": run, "error": f"MLflow registration failed: {e}"}
     _delete_handover(run)
     _notify(f"ARGUS run registered: {run}", f"{len(files)} files ({total / 1024 ** 3:.2f} GiB) verified (sha256) and "
             f"copied to s3://{BUCKET}/models/{run}/. Run status: {bundle.get('status')}. {reg}. "

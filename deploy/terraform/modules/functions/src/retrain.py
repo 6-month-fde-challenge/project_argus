@@ -127,8 +127,7 @@ def _failure(run_names: set[str], since: datetime | None) -> tuple[str, datetime
 def _forget_env(run_names: set[str]) -> None:
     """Delete retrain/<run>/env (the VM's .env: upload key, optional HF token) with every version: the bucket is versioned,
     and a plain delete would only hide it. The VM downloaded it at boot; nothing needs it afterwards."""
-    for n in run_names:
-        key = f"retrain/{n}/env"
+    for key in [f"retrain/{n}/{f}" for n in run_names for f in ("env", "meta.json")]:   # meta.json: see _meta
         try:
             listed = s3.list_object_versions(Bucket=BUCKET, Prefix=key)
         except s3.exceptions.ClientError:          # versions not listable: a plain delete is all that is possible
@@ -160,11 +159,25 @@ def _labels(vm: dict) -> dict:
     return out
 
 
+def _meta(run: str) -> dict:
+    """retrain/<run>/meta.json, written at start: the VM list does not always return the labels the VM was created
+    with (the console then showed no profile), so the run's profile / flavor / resume are kept in S3 as well."""
+    for n in (run, run.replace("-", "_")):
+        try:
+            return json.loads(s3.get_object(Bucket=BUCKET, Key=f"retrain/{n}/meta.json")["Body"].read())
+        except (s3.exceptions.ClientError, ValueError):
+            continue
+    return {}
+
+
 def _describe(vm: dict, prefix: str = PREFIX) -> dict:
     labels = _labels(vm)
+    run = labels.get("run") or run_of(prefix, vm.get("name", ""))
+    meta = {} if labels.get("profile") else _meta(run)
     return {"id": vm.get("id"), "name": vm.get("name"), "status": vm.get("status"), "created_at": vm.get("created_at"),
-            "run_name": labels.get("run") or run_of(prefix, vm.get("name", "")), "profile": labels.get("profile"),
-            "flavor": labels.get("flavor") or (vm.get("flavor") or {}).get("name"), "resume": labels.get("resume") == "1"}
+            "run_name": meta.get("run") or run, "profile": labels.get("profile") or meta.get("profile"),
+            "flavor": labels.get("flavor") or meta.get("flavor") or (vm.get("flavor") or {}).get("name"),
+            "resume": labels.get("resume") == "1" or meta.get("resume") is True}
 
 
 def _profiles() -> list[str]:
@@ -210,23 +223,47 @@ def _user_data(code_url: str, dataset_url: str, env_url: str, profile: str, run:
                   f"for i in 1 2 3 4 5; do curl -fsSL {shlex.quote(partial_url)} | sudo -u ubuntu tar xf - -C training/outputs "
                   "&& break || sleep 20; done\n"
                   f"test -f training/outputs/{run}/report.json\n")
+    report = (f"c=$?; [ -f deploy/hyperstack/report_failure.sh ] && sudo -u ubuntu bash deploy/hyperstack/report_failure.sh "
+              f"{run} $c /var/log/argus-train.log")
     return f"""#!/bin/bash
 # ARGUS scheduled training (cloud-init). Log: /var/log/argus-train.log
+# No `set -x`: the presigned URLs below (code, dataset, the .env with the hand-over key) must never reach the console log.
 exec > >(tee -a /var/log/argus-train.log) 2>&1
-set -eux
+set -eu
 mkdir -p /home/ubuntu/argus && cd /home/ubuntu/argus
 # a setup error is reported to s3://<bucket>/handover/<run>/FAILED (as ubuntu: no root-owned files); the reaper then
 # deletes this VM within 30 minutes. Training itself reports its own failures (train.sh).
-trap 'c=$?; [ -f deploy/hyperstack/report_failure.sh ] && sudo -u ubuntu bash deploy/hyperstack/report_failure.sh {run} $c /var/log/argus-train.log' ERR
+trap '{report}' ERR
+echo "[argus] downloading the code, the dataset and the .env"
 for i in 1 2 3 4 5; do curl -fsSL '{code_url}' | tar xz && break || sleep 20; done
 # the dataset (argus_sample_data/data): the trainer reads it from here, no credentials needed
 mkdir -p argus_sample_data
 for i in 1 2 3 4 5; do curl -fsSL '{dataset_url}' | tar xz -C argus_sample_data && break || sleep 20; done
 test -f argus_sample_data/data/manifest.json
 curl -fsSL '{env_url}' -o .env && chmod 600 .env
-chown -R ubuntu:ubuntu /home/ubuntu/argus
+# Setup and training start only once cloud-init has finished: the image's own boot steps after this script (on
+# Hyperstack: disabling nvidia-fabricmanager) reload systemd, and a reload cuts a running container off the GPU
+# ("No CUDA GPUs are available" mid-run). They run in a unit of their own that lives as long as the training.
+cat > .argus_train.sh <<'ARGUS_TRAIN'
+#!/bin/bash
+exec > >(tee -a /var/log/argus-train.log) 2>&1
+set -eu
+cd /home/ubuntu/argus
+trap '{report}' ERR
+cloud-init status --wait >/dev/null 2>&1 || true
+systemctl is-system-running --wait >/dev/null 2>&1 || true   # every boot job done ("degraded" counts)
+echo "[argus] cloud-init finished: setup, then training"
 {resume}sudo -u ubuntu env PROFILE={profile} bash deploy/hyperstack/setup_vm.sh
 sudo -u ubuntu env PROFILE={profile} RUN_NAME={run} FORCE=1{' RESUME=1' if partial_url else ''} bash deploy/hyperstack/train.sh{(' ' + args) if args else ''}
+while sudo -u ubuntu tmux has-session -t train 2>/dev/null; do sleep 60; done
+ARGUS_TRAIN
+chown -R ubuntu:ubuntu /home/ubuntu/argus
+if [ -d /run/systemd/system ] && command -v systemd-run >/dev/null; then
+  systemd-run --unit=argus-train --collect -p KillMode=process bash /home/ubuntu/argus/.argus_train.sh
+  echo "[argus] setup and training start when cloud-init has finished (systemd unit argus-train)"
+else   # no systemd (the local rehearsal's VM stand-in, no cloud-init either): run it here; it reports its own failure
+  bash /home/ubuntu/argus/.argus_train.sh || exit $?
+fi
 """
 
 
@@ -293,7 +330,9 @@ def start(event: dict) -> dict:
     if sec.get("HYPERSTACK_SSH_PUBLIC_KEY"):
         api.ensure_keypair(HS["keypair"], HS["environment"], sec["HYPERSTACK_SSH_PUBLIC_KEY"])
     name = vm_name(PREFIX, run)
-    labels = ["argus", f"run={run}", f"profile={profile}", f"flavor={flavor}"] + (["resume=1"] if resume else [])
+    meta = {"run": run, "profile": profile, "flavor": flavor, "resume": bool(resume)}
+    s3.put_object(Bucket=BUCKET, Key=f"retrain/{run}/meta.json", Body=json.dumps(meta).encode())
+    labels =["argus", f"run={run}", f"profile={profile}", f"flavor={flavor}"] + (["resume=1"] if resume else [])
     vm = api.create_vm(name, HS["environment"], flavor, HS["image"], HS["keypair"],
                        user_data=_user_data(code_url, dataset_url, env_url, profile, run, overrides, partial_url), labels=labels)
     who = f"requested by {event.get('requested_by', '?')}, approved by {event.get('approved_by', '?')}"
@@ -327,7 +366,9 @@ def _reap_scheduled(api, vm: dict, now: datetime) -> dict | None:
     run, created = d["run_name"], _created(vm)
     # without labels the run comes back from the VM name (every "-" read as "_"): try both spellings
     names = {run, run.replace("_", "-")}
-    landed = _landed(names, None) is not None
+    # only a bundle this VM uploaded (newer than the VM): a rejected hand-over or a registered run of the same name
+    # from before (kept 14 days / for good) must not get a fresh VM of that name deleted at the next pass
+    landed = _landed(names, created) is not None
     hours = (now - created).total_seconds() / 3600 if created else 0.0
     failed = (vm.get("status") or "").upper() == "ERROR"
     report = None if landed else _failure(names, created)

@@ -8,11 +8,23 @@
 #                          transactions, into DATA/raw: the Dataset page and the scoring playground's samples (never
 #                          the training files or the tables)
 # A live run's folder is excluded from the models/ sync, whose --delete would otherwise remove its files each minute.
+#   STATE -> s3://<models bucket>/console-state/   the platform's own files (approvals.json, jobs.json, changes.jsonl),
+#                          saved each round and once more when the task stops; the state-restore container brings them
+#                          back into a new task, so a redeploy or a Fargate Spot replacement loses no approval, job or
+#                          change-log line (FR-RE-03/04 change history). Never with --delete: a task that started empty
+#                          can not erase what an earlier one saved.
 # Environment: BUCKET (the models bucket), DATA_BUCKET (the data bucket; unset: no dataset), OUT (default
-# /workspace/outputs), DATA (default /workspace/data), LIVE (staging, default /tmp/live), ONCE=1 (one round, for tests).
+# /workspace/outputs), DATA (default /workspace/data), LIVE (staging, default /tmp/live), STATE (the platform's state
+# folder; unset: not saved), ONCE=1 (one round, for tests).
 OUT="$${OUT:-/workspace/outputs}"
 DATA="$${DATA:-/workspace/data}"
 LIVE="$${LIVE:-/tmp/live}"
+save_state() {
+  [ -n "$${STATE:-}" ] || return 0
+  aws s3 sync "$STATE/" "s3://$BUCKET/console-state/" --exclude '*' --include '*.json' --include '*.jsonl' \
+    --exclude 'ops/*' --only-show-errors --no-progress
+}
+trap 'save_state; exit 0' TERM INT                # the task stops: the last minute's changes too
 while true; do
   if [ -n "$${DATA_BUCKET:-}" ]; then
     pre=$(aws s3 cp "s3://$DATA_BUCKET/dataset/current.json" - 2>/dev/null \
@@ -41,6 +53,7 @@ while true; do
   done
   aws s3 sync "s3://$BUCKET/models/" "$OUT/" --exclude '*' --include '*.json' --include '*.md' --include '*.jsonl' \
     --include '*.log' --delete "$@" --only-show-errors --no-progress
+  save_state
   [ "$${ONCE:-0}" = "1" ] && break
-  sleep 60
+  sleep 60 & wait $!                              # interruptible: a stop runs the trap at once
 done

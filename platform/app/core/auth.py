@@ -98,9 +98,10 @@ class AlbCognitoVerifier:
         header = json.loads(_b64(parts[0]))
         if header.get("alg") != "ES256" or header.get("signer") != self.alb_arn:
             raise Unauthenticated("the sign-in token was not issued by this console's load balancer")
-        unpadded = ".".join(p.rstrip("=") for p in parts)
         try:
-            claims = jwt.decode(unpadded, self._alb_key(header["kid"]), algorithms=["ES256"],
+            # verified exactly as sent: the ALB signs its PADDED header.payload, so stripping the '=' first changes the
+            # signed bytes and every real token fails (AWS's own example passes the token unchanged)
+            claims = jwt.decode(token, self._alb_key(header["kid"]), algorithms=["ES256"],
                                 options={"verify_aud": False, "verify_exp": False})
         except jwt.PyJWTError as e:
             raise Unauthenticated(f"invalid sign-in token: {e}") from e
@@ -128,7 +129,9 @@ class AlbCognitoVerifier:
         if user.get("sub") != token.get("sub"):
             raise Unauthenticated("the sign-in token and the access token belong to different users")
         groups = tuple(g for g in token.get("cognito:groups", []) if g in ROLES)
-        return Identity(user=str(token.get("username") or user.get("username") or user["sub"]),
+        # the e-mail first: the pool signs in by e-mail (username_attributes), so Cognito's `username` is a generated
+        # id (a UUID) that would stand for the person in the change log, the approvals and the top bar
+        return Identity(user=str(user.get("email") or token.get("username") or user.get("username") or user["sub"]),
                         email=user.get("email"), groups=groups)
 
 

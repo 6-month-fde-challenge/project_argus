@@ -21,6 +21,10 @@ output "cognito_groups" { value = module.edge.cognito.groups }
 # ---------------------------------------------------------------- serving
 output "gpu_instance_id" { value = module.gpu_host.instance_id }
 output "gpu_private_ip" { value = module.gpu_host.private_ip }
+output "gpu_instance_type" {
+  description = "The GPU AWS placed the host on (the first of gpu_instance_types in stock) and its zone"
+  value       = module.gpu_host.instance_type == "" ? "" : "${module.gpu_host.instance_type} in ${module.gpu_host.availability_zone}"
+}
 output "scoring_url" { value = local.scoring_url }
 output "active_run_parameter" { value = module.config.active_run_param.name }
 output "code_parameter" { value = module.config.code_param.name }
